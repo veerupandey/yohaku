@@ -43,7 +43,10 @@ globalThis.fetch = async (url, options) => {
   if (method === "sendMediaGroup") {
     const media = JSON.parse(body.get("media"));
     const pages = await Promise.all(media.map(({ media }) => body.get(media.slice(9)).arrayBuffer()));
-    assert.ok(pages.every((page) => new Uint8Array(page).slice(0, 3).join(",") === "255,216,255"));
+    assert.ok(pages.every((page) => {
+      const bytes = Buffer.from(page);
+      return bytes.subarray(1, 4).toString() === "PNG" && Math.max(bytes.readUInt32BE(16), bytes.readUInt32BE(20)) === 1800;
+    }));
     record = { method, pages: pages.length, distinctPages: new Set(pages.map((page) => digest(Buffer.from(page)))).size,
       text: media[0].caption, replyTo: JSON.parse(body.get("reply_parameters"))?.message_id };
   } else if (method === "sendMessage") {

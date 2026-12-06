@@ -362,7 +362,8 @@ test("Telegram posts one verified result after a relay restart and accepts follo
   assert.equal((await service.submit(3, "What did the job produce?")).status, 200);
   assert.equal((await service.submit(4, "/result")).status, 200);
   await service.publish();
-  assert.deepEqual(replies.slice(3), ["A fixture result.", replies[2]]);
+  assert.deepEqual(replies.slice(3), ["A fixture result.", "Here’s the original file."]);
+  assert.equal(files[4].original, true);
 
   phase = "failed";
   assert.equal((await service.submit(5, task)).status, 200);
@@ -471,6 +472,7 @@ test("Telegram keeps overlapping requests and quoted status replies attached to 
   const updates = [];
   const replies = [];
   const phases = new Map();
+  const invitation = Buffer.from("GIF89a original artwork");
   const digest = (id) => createHash("sha256").update("telegram:" + id).digest("hex");
   let latest;
   let expectedScope;
@@ -502,7 +504,7 @@ test("Telegram keeps overlapping requests and quoted status replies attached to 
         return { error: "This chat already has an active run" };
       case "chat_open": return { run_id: latest };
       case "status": return { id: run_id, phase: phases.get(run_id) };
-      case "artifact": return Buffer.from("Finished " + run_id);
+      case "artifact": return run_id === "invitation" ? invitation : Buffer.from("Finished " + run_id);
       default: assert.fail(`Unexpected worker action ${action}`);
     }
   };
@@ -510,7 +512,7 @@ test("Telegram keeps overlapping requests and quoted status replies attached to 
     async telegramUpdates() { return updates.splice(0); },
     async chatReply(channel, key, reply, file, replyTo) {
       const message_id = 1000 + replies.length;
-      replies.push({ message_id, reply, replyTo });
+      replies.push({ message_id, reply, replyTo, file });
       return { message_id };
     },
   });
@@ -541,8 +543,13 @@ test("Telegram keeps overlapping requests and quoted status replies attached to 
   assert.match(await send(18, "/result", 10), /Finished carousel/);
   phases.set("invitation", "succeeded");
   await service.publish();
+  const animation = replies.at(-1);
   await service.publish();
-  assert.deepEqual(replies.filter(({ reply }) => reply.startsWith("Finished ")).map(({ replyTo }) => replyTo), [10, 11]);
+  assert.equal(replies.at(-1), animation);
+  assert.equal(animation.replyTo, 11);
+  assert.equal(animation.file.original, undefined);
+  assert.equal(await send(19, "/result", animation.message_id), "Here’s the original file.");
+  assert.deepEqual(replies.at(-1).file, { filename: "result.gif", bytes: invitation, original: true });
 });
 
 test("Telegram retries a deferred result after restart and fences an unconfirmed send", async (t) => {
@@ -720,10 +727,16 @@ test("Telegram renders readable chat and uses native media methods", async (t) =
     assert.equal(request.method, "/" + method);
     assert.equal(request.body.get(field).name, filename);
     assert.deepEqual(Buffer.from(await request.body.get(field).arrayBuffer()), bytes);
-    assert.equal(request.body.get("caption"), "Verified result");
+    assert.equal(request.body.get("caption"), ["photo", "video"].includes(field)
+      ? "Verified result\n\nReply with /result for the original file." : "Verified result");
     if (field === "voice") assert.deepEqual(JSON.parse(request.body.get("reply_parameters")),
       { message_id: 17, allow_sending_without_reply: true });
   }
+  const gif = Buffer.from("GIF89a original artwork");
+  await sendTelegramChat(endpoint, 42, "Original", { ...artifactFormat(gif).file, original: true });
+  assert.equal(requests.at(-1).method, "/sendDocument");
+  assert.equal(requests.at(-1).body.get("disable_content_type_detection"), "true");
+  assert.deepEqual(Buffer.from(await requests.at(-1).body.get("document").arrayBuffer()), gif);
 });
 
 test("Telegram sends marked slides as one album and preserves ordinary PDFs", {
@@ -759,13 +772,22 @@ test("Telegram sends marked slides as one album and preserves ordinary PDFs", {
   await sendTelegramChat(endpoint, 42, "**Your slides**", carousel, 17);
   assert.deepEqual(calls.map(({ method }) => method), ["/sendMediaGroup"]);
   const form = calls[0].body;
-  assert.deepEqual(JSON.parse(form.get("media")), [{ type: "photo", media: "attach://slide1", caption: "Your slides",
+  assert.deepEqual(JSON.parse(form.get("media")), [{ type: "photo", media: "attach://slide1",
+    caption: "Your slides\n\nReply with /result for the original PDF.",
     caption_entities: [{ type: "bold", offset: 0, length: 11 }] }, { type: "photo", media: "attach://slide2" }]);
   assert.deepEqual(JSON.parse(form.get("reply_parameters")), { message_id: 17, allow_sending_without_reply: true });
   const [first, second] = await Promise.all(["slide1", "slide2"].map(async (field) =>
     Buffer.from(await form.get(field).arrayBuffer())));
-  for (const slide of [first, second]) assert.deepEqual(slide.subarray(0, 3), Buffer.from([255, 216, 255]));
+  for (const slide of [first, second]) {
+    assert.equal(slide.subarray(1, 4).toString(), "PNG");
+    assert.equal(slide.readUInt32BE(16), 1500);
+    assert.equal(slide.readUInt32BE(20), 1800);
+  }
   assert.notDeepEqual(first, second);
+
+  await sendTelegramChat(endpoint, 42, "Original slides", { ...carousel, original: true }, 17);
+  assert.equal(calls.at(-1).method, "/sendDocument");
+  assert.deepEqual(Buffer.from(await calls.at(-1).body.get("document").arrayBuffer()), carousel.bytes);
 
   await sendTelegramChat(endpoint, 42, "Document", artifactFormat(pdf("Ordinary PDF")).file);
   assert.equal(calls.at(-1).method, "/sendDocument");

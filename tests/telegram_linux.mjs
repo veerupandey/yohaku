@@ -45,7 +45,8 @@ globalThis.fetch = async (url, options) => {
   const frames = await Promise.all(media.map(async ({ type, media }) => {
     assert.equal(type, "photo");
     const bytes = Buffer.from(await options.body.get(media.slice("attach://".length)).arrayBuffer());
-    assert.deepEqual(bytes.subarray(0, 3), Buffer.from([255, 216, 255]));
+    assert.equal(bytes.subarray(1, 4).toString(), "PNG");
+    assert.equal(Math.max(bytes.readUInt32BE(16), bytes.readUInt32BE(20)), 1800);
     return bytes.toString("base64");
   }));
   assert.equal(new Set(frames).size, 5);

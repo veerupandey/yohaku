@@ -14,7 +14,7 @@ To give jobs web access and enable image and PDF tools, use `~/.local/bin/yohaku
 
 ## Run a task and follow up in Telegram
 
-Describe the outcome in your own words or use `/run TASK` to start a job directly. The installed worker checks that text is readable and that supported images and PDFs can open when their tools are installed. For task-specific checks, [configure a verifier](quickstart.md#verify-results-you-cannot-predict) or use `/run --sha256 EXPECTED_DIGEST TASK` when you know the exact result bytes. Use `/status` while Yohaku works and `/result` to read the outcome again.
+Describe the outcome in your own words or use `/run TASK` to start a job directly. The installed worker checks that text is readable and that supported images and PDFs can open when their tools are installed. For task-specific checks, [configure a verifier](quickstart.md#verify-results-you-cannot-predict) or use `/run --sha256 EXPECTED_DIGEST TASK` when you know the exact result bytes. Use `/status` while Yohaku works. Reply to an image, animation, or carousel with `/result` to download its original file at full quality.
 
 Yohaku posts the outcome as a reply to the original Telegram request when the job finishes. It keeps that delivery scheduled if you leave the chat or restart the relay.
 

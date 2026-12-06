@@ -352,7 +352,7 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
     WHERE state IN ('sent','uncertain') AND (media IS NOT NULL OR attachment IS NOT NULL OR transcript IS NOT NULL)`);
   const insert = db.prepare("INSERT OR IGNORE INTO chat_inbox (key,channel,session,text,deadline,media,message_id,reply_to) VALUES (?,?,?,?,?,?,?,?)");
   const pending = db.prepare("SELECT * FROM chat_inbox WHERE state='ready' AND reply IS NULL AND channel IN (?,?) ORDER BY rowid LIMIT 32");
-  const outbox = db.prepare("SELECT key,reply,filename,attachment,media,transcript,retry_at,deadline,message_id,run_id FROM chat_inbox WHERE state='ready' AND channel=? AND reply IS NOT NULL ORDER BY rowid LIMIT 32");
+  const outbox = db.prepare("SELECT key,text AS request,reply,filename,attachment,media,transcript,retry_at,deadline,message_id,run_id FROM chat_inbox WHERE state='ready' AND channel=? AND reply IS NOT NULL ORDER BY rowid LIMIT 32");
   const setRun = db.prepare("UPDATE chat_inbox SET run_id=? WHERE key=?");
   const started = db.prepare("UPDATE chat_inbox SET started=1 WHERE key=?");
   const saveTranscript = db.prepare("UPDATE chat_inbox SET transcript=? WHERE key=?");
@@ -435,7 +435,8 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
     const retrieve = "Full result: yohaku artifact " + run.id;
     if (channel === "telegram") {
       const { content, file } = artifactFormat(bytes);
-      if (file) return { text: run.request?.input_run ? "Here’s the updated file." : "Here’s the finished file.", file };
+      if (file) return { text: includeRunId ? "Here’s the original file."
+        : run.request?.input_run ? "Here’s the updated file." : "Here’s the finished file.", file };
       return includeRunId ? heading + "\n\n" + content : content;
     }
     let result;
@@ -697,7 +698,7 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
         github.runFor(session, key), original?.message_id ?? null);
     });
     await Promise.all(enabled.map(async (channel) => {
-      for (const { key, reply, filename, attachment, media, transcript, retry_at, deadline, message_id, run_id } of outbox.all(channel)) {
+      for (const { key, request, reply, filename, attachment, media, transcript, retry_at, deadline, message_id, run_id } of outbox.all(channel)) {
         if (retry_at > now()) break;
         if (!claim.run(key).changes) continue;
         try {
@@ -706,6 +707,7 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
             text = text.slice(0, 15900).replace(/[\uD800-\uDBFF]$/, "") + "\n\nOpen Yohaku to read the full reply.";
           }
           const file = filename ? { filename, bytes: Buffer.from(attachment) } : undefined;
+          if (file && channel === "telegram" && request === "/result") file.original = true;
           const replyTo = (deadline === 0 || run_id ? message_id : null)
             ?? (transcript && media ? JSON.parse(media).message_id : undefined);
           const receipt = await delivery.chatReply(channel, key, text, file, replyTo);

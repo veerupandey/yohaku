@@ -242,16 +242,16 @@ export async function sendTelegramChat(endpoint, chatId, text, file, replyTo) {
   const [kind, extension, mime] = mediaType(file.bytes, file.filename) ??
     ["document", "", ({ json: "application/json", csv: "text/csv", txt: "text/plain" })[file.filename.split(".").at(-1)] ??
       "application/octet-stream"];
-  const caption = telegramText(text, 1024);
-  if (extension === "pdf") {
+  if (!file.original && extension === "pdf") {
     const pages = await carouselPages(file.bytes);
     if (pages) {
+      const caption = telegramText(text + "\n\nReply with /result for the original PDF.", 1024);
       const form = new FormData();
       form.set("chat_id", String(chatId));
       if (replyParameters) form.set("reply_parameters", JSON.stringify(replyParameters));
       const media = pages.map((bytes, i) => {
         const field = `slide${i + 1}`;
-        form.set(field, new Blob([bytes], { type: "image/jpeg" }), `${field}.jpg`);
+        form.set(field, new Blob([bytes], { type: "image/png" }), `${field}.png`);
         return { type: "photo", media: "attach://" + field,
           ...(i === 0 ? { caption: caption.text, caption_entities: caption.entities } : {}) };
       });
@@ -262,17 +262,21 @@ export async function sendTelegramChat(endpoint, chatId, text, file, replyTo) {
     }
   }
   async function upload(field) {
+    const preview = ["photo", "animation", "video"].includes(field);
+    const caption = telegramText(preview ? text + "\n\nReply with /result for the original file." : text, 1024);
     const form = new FormData();
     form.set("chat_id", String(chatId));
     form.set(field, new Blob([file.bytes], { type: mime }), file.filename);
     form.set("caption", caption.text);
     if (caption.entities.length) form.set("caption_entities", JSON.stringify(caption.entities));
     if (replyParameters) form.set("reply_parameters", JSON.stringify(replyParameters));
+    if (file.original) form.set("disable_content_type_detection", "true");
     if (field === "video") form.set("supports_streaming", "true");
     return send(telegramMediaMethods[field], form);
   }
-  let result = await upload(kind);
-  if (kind !== "document" && [400, 413].includes(result?.status)) result = await upload("document");
+  const field = file.original ? "document" : kind;
+  let result = await upload(field);
+  if (field !== "document" && [400, 413].includes(result?.status)) result = await upload("document");
   if (!result || result.status) throw telegramSendFailure(result?.status, "Telegram rejected the attachment");
   return result;
 }
@@ -306,13 +310,13 @@ async function carouselPages(bytes) {
       return null;
     }
     await runMediaTool(dir, "/usr/bin/pdftoppm", [
-      "-f", "1", "-l", String(count), "-scale-to", "1350", "-jpeg", "-jpegopt", "quality=88",
+      "-f", "1", "-l", String(count), "-scale-to", "1800", "-png",
       "/input/carousel.pdf", "/output/slide",
     ], { mounts: ["--bind", dir, "/output"] });
     const width = String(count).length;
     const pages = await Promise.all(Array.from({ length: count }, (_, i) =>
-      readFile(join(dir, `slide-${String(i + 1).padStart(width, "0")}.jpg`))));
-    return pages.every((page) => startsWith(page, [255, 216, 255])) ? pages : null;
+      readFile(join(dir, `slide-${String(i + 1).padStart(width, "0")}.png`))));
+    return pages.every((page) => mediaType(page)?.[1] === "png") ? pages : null;
   } catch {
     // Rendering is local and precedes delivery. A verified PDF is still usable.
     return null;
