@@ -12,28 +12,16 @@ import tempfile
 
 from release_layout import (
     ARCHITECTURES,
-    BROWSER_PATCHES,
     ENTRYPOINTS,
-    KAGEHA_BROWSER_REVISION,
-    KAGEHA_REPOSITORY,
     ROOT,
     VIDEOS,
-    binary_names,
-    browser_source,
     check_elf,
     checkout_files,
     checksum,
     release_name,
     source_revision,
+    worker_name,
 )
-
-
-def build_binary(workspace, target_dir, target, binary):
-    subprocess.run([
-        "cargo", "build", "--locked", "--release", "--target", target,
-        "--target-dir", str(target_dir), "--package", binary, "--bin", binary,
-    ], cwd=workspace, check=True)
-    return (target_dir / target / "release" / binary).read_bytes()
 
 
 def build_from_source(arch, sources):
@@ -43,36 +31,26 @@ def build_from_source(arch, sources):
     with tempfile.TemporaryDirectory(prefix="yohaku-build-") as scratch:
         work = Path(scratch)
         worker = work / "yohaku"
-        browser = work / "kageha"
         for name, contents in sources.items():
             path = worker / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(contents)
-        subprocess.run(["git", "init", "--quiet", str(browser)], check=True)
-        subprocess.run([
-            "git", "fetch", "--quiet", "--no-tags", "--depth=1", KAGEHA_REPOSITORY, KAGEHA_BROWSER_REVISION,
-        ], cwd=browser, check=True)
-        subprocess.run(["git", "checkout", "--quiet", "--detach", "FETCH_HEAD"], cwd=browser, check=True)
-        for _, patch in BROWSER_PATCHES:
-            subprocess.run(["git", "apply", "-"], cwd=browser, input=sources[patch], check=True)
         target_dir = work / "target"
-        worker_binary = build_binary(worker, target_dir, target, "yohaku")
-        browser_binary = build_binary(browser, target_dir, target, "kageha-browser")
-        return worker_binary, browser_binary, (browser / "LICENSE").read_bytes()
+        subprocess.run([
+            "cargo", "build", "--locked", "--release", "--target", target,
+            "--target-dir", str(target_dir), "--bin", "yohaku",
+        ], cwd=worker, check=True)
+        return (target_dir / target / "release" / "yohaku").read_bytes()
 
 
-def create_release(arch, output, sources, revision, worker, browser, license_bytes):
+def create_release(arch, output, sources, revision, worker):
     name = release_name(arch, sources["Cargo.toml"])
-    worker_name, browser_name = binary_names(arch)
-    executables = {*ENTRYPOINTS, worker_name, browser_name}
-    check_elf(worker[:20], arch, worker_name)
-    check_elf(browser[:20], arch, browser_name)
+    binary = worker_name(arch)
+    executables = {*ENTRYPOINTS, binary}
+    check_elf(worker[:20], arch, binary)
     entries = {
         **sources,
-        worker_name: worker,
-        browser_name: browser,
-        "KAGEHA_BROWSER_SOURCE": browser_source(sources),
-        "KAGEHA-LICENSE": license_bytes,
+        binary: worker,
         "SOURCE_REVISION": revision,
     }
     entries["SHA256SUMS"] = b"".join(checksum(entries[path], path) for path in sorted(entries))
@@ -104,34 +82,20 @@ def create_release(arch, output, sources, revision, worker, browser, license_byt
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=ARCHITECTURES, help="Target architecture (defaults to the current machine)")
-    parser.add_argument("--build", action="store_true", help="Build both binaries from their pinned source")
-    parser.add_argument("--worker", type=Path)
-    parser.add_argument("--browser", type=Path)
-    parser.add_argument("--browser-source", type=Path)
-    parser.add_argument("--kageha-license", type=Path)
+    build = parser.add_mutually_exclusive_group(required=True)
+    build.add_argument("--build", action="store_true", help="Build the Linux worker")
+    build.add_argument("--worker", type=Path, help="Use a prebuilt Linux worker")
     parser.add_argument("--output", type=Path, default=ROOT / "dist" / "release")
     args = parser.parse_args()
     machine = platform.machine()
     arch = args.arch or {suffix: name for name, (suffix, _) in ARCHITECTURES.items()}.get(machine, machine)
     if arch not in ARCHITECTURES:
         parser.error("Use --arch to select arm64 or x86_64")
-    prebuilt = (args.worker, args.browser, args.browser_source, args.kageha_license)
-    if args.build and any(prebuilt):
-        parser.error("Choose --build by itself or supply the prebuilt files")
-    if not args.build and not all(prebuilt):
-        parser.error("Use --build or supply --worker, --browser, --browser-source and --kageha-license")
     try:
         sources = {name: path.read_bytes() for name, path in checkout_files().items()}
         revision = source_revision(sources)
-        if args.build:
-            worker, browser, license_bytes = build_from_source(arch, sources)
-        else:
-            if args.browser_source.read_bytes() != browser_source(sources):
-                raise ValueError("Browser source metadata does not match the pinned commit and patches")
-            worker = args.worker.read_bytes()
-            browser = args.browser.read_bytes()
-            license_bytes = args.kageha_license.read_bytes()
-        create_release(arch, args.output, sources, revision, worker, browser, license_bytes)
+        worker = build_from_source(arch, sources) if args.build else args.worker.read_bytes()
+        create_release(arch, args.output, sources, revision, worker)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Package failed: {error}\n")
 

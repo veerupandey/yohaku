@@ -380,6 +380,7 @@ export async function attachmentContext(file, bytes) {
   const isVideo = ["video", "video_note", "animation"].includes(file.kind)
     || ["mp4", "webm", "gif"].includes(extension);
   const isImage = file.kind === "photo" || ["jpg", "jpeg", "png", "webp"].includes(extension);
+  const originalImage = !isVideo && ["jpg", "png", "webp"].includes(kind?.[1]);
   const format = isPdf ? "PDF" : isVideo ? "video" : isImage ? "image"
     : ["audio", "voice"].includes(file.kind) || ["mp3", "m4a", "wav", "ogg"].includes(extension) ? "audio file" : "file";
   const label = file.filename ? format + " named “" + file.filename + "”" : format;
@@ -422,9 +423,10 @@ export async function attachmentContext(file, bytes) {
       if (jpeg.length) frames.push(jpeg);
     }
     const images = imageUrls(frames);
-    return { label, images, context: isVideo ? "These are sampled video frames. The audio was not analyzed." : undefined };
+    return { label, images, originalImage,
+      context: isVideo ? "These are sampled video frames. The audio was not analyzed." : undefined };
   } catch {
-    return { label };
+    return { label, originalImage };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

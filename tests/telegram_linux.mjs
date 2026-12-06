@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { awayService, workerClient } from "../integrations/away.mjs";
 import { sendTelegramChat } from "../integrations/telegram-chat.mjs";
 
-const [root, socket, checkout, revision, id, stage, prompt] = process.argv.slice(2);
+const [root, socket, checkout, revision, id, stage, prompt, attachment] = process.argv.slice(2);
 const db = new DatabaseSync(join(root, "telegram.sqlite"));
 const receipt = join(root, "draft.json");
 const url = "https://github.com/owner/fixture/pull/2";
@@ -54,6 +54,10 @@ globalThis.fetch = async (url, options) => {
   return Response.json({ ok: true, result: media.map((_, i) => ({ message_id: i + 10 })) });
 };
 const service = awayService(config, db, workerClient(socket), {
+  async telegramDownload({ id }) {
+    assert.equal(id, "test-reference");
+    return readFileSync(attachment);
+  },
   async chatReply(channel, key, text, file) {
     assert.equal(channel, "telegram");
     replies.push(text);
@@ -67,7 +71,10 @@ try {
   const response = await fetch("http://127.0.0.1:" + service.server.address().port + "/telegram", {
     method: "POST", headers: { "X-Telegram-Bot-Api-Secret-Token": config.telegram.webhook_secret },
     body: JSON.stringify({ message: { message_id: Number(id), from: { id: 42 },
-      chat: { id: 42, type: "private" }, text: prompt } }),
+      chat: { id: 42, type: "private" },
+      ...(attachment ? { caption: prompt,
+        document: { file_id: "test-reference", file_name: "reference.png", mime_type: "image/png" },
+      } : { text: prompt }) } }),
   });
   assert.equal(response.status, 200);
   // The fixture writes the draft receipt before the publisher records its retry.

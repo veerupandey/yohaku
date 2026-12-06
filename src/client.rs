@@ -38,6 +38,8 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_bytes: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         execution: Option<StartRequest>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         github: Option<GitHubTarget>,
@@ -164,6 +166,7 @@ impl Client {
             turn_id: turn_id.to_owned(),
             prompt: prompt.to_owned(),
             images: images.to_vec(),
+            image_bytes: None,
             execution,
             github: None,
             telegram_delivery: None,
@@ -353,7 +356,8 @@ pub fn read_message<T: DeserializeOwned>(reader: impl Read, limit: usize) -> Res
     read_buffered_message(&mut BufReader::new(reader), limit)
 }
 
-fn read_buffered_message<T: DeserializeOwned>(
+#[doc(hidden)]
+pub fn read_buffered_message<T: DeserializeOwned>(
     reader: &mut impl BufRead,
     limit: usize,
 ) -> Result<T> {

@@ -35,17 +35,12 @@ python3 scripts/package-release.py --build
 python3 scripts/check-release.py --arch arm64 --decode-video  # Use x86_64 on 64-bit Intel or AMD.
 ~~~
 
-The build captures the packaged source files, builds Yohaku with `Cargo.lock`, and fetches and patches the pinned Kageha browser companion. It writes the archive, checksum, and demo videos to `dist/release`. The archive records the base Git commit and a digest of the packaged source files. Build from a clean tagged checkout for a public release.
+The build captures the packaged source files and builds the Yohaku worker with `Cargo.lock`. It writes the archive, checksum, and demo videos to `dist/release`. The archive records the base Git commit and a digest of the packaged source files. Build from a clean tagged checkout for a public release. The [signed-in browser helper](browser-execution.md#existing-signed-in-browser) has a separate source setup.
 
-The packager also accepts existing Linux binaries and their browser source metadata. Both binaries must match `--arch`, and the source record must match the pinned Kageha commit and bundled patches.
+The packager also accepts a prebuilt Linux worker from the same source. The worker must match `--arch`.
 
 ~~~sh
-python3 scripts/package-release.py \
-  --arch arm64 \
-  --worker /path/to/yohaku \
-  --browser /path/to/kageha-browser \
-  --browser-source /path/to/KAGEHA_BROWSER_SOURCE \
-  --kageha-license /path/to/KAGEHA-LICENSE
+python3 scripts/package-release.py --arch arm64 --worker /path/to/yohaku
 ~~~
 
 Release qualification includes an install under a clean Linux account, provider setup, and a verified run. See [verification](verification.md) for what has been exercised.

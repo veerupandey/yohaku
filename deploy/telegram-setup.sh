@@ -78,6 +78,7 @@ if "$web"; then
     [[ -x /usr/bin/rootlesskit ]] || missing+=(rootlesskit)
     [[ -x /usr/bin/slirp4netns ]] || missing+=(slirp4netns)
     [[ -x /usr/bin/curl ]] || missing+=(curl)
+    [[ -x /usr/bin/ffmpeg && -x /usr/bin/ffprobe ]] || missing+=(ffmpeg)
     [[ -x /usr/bin/pdfinfo && -x /usr/bin/pdftoppm ]] || missing+=(poppler-utils)
     /usr/bin/python3 -c 'import PIL' 2>/dev/null || missing+=(python3-pil)
     if (( ${#missing[@]} )); then

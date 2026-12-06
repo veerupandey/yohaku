@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import pty
 import re
+from random import Random
 import select
 import shlex
 import socket
@@ -22,6 +23,7 @@ import tempfile
 import termios
 import threading
 import time
+import zlib
 
 
 SESSION = "chat-fixture"
@@ -57,6 +59,17 @@ NOTIFY_SENT = "Telegram already has the result."
 IMAGE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/a49ZigAAAABJRU5ErkJggg=="
 IMAGE_PROMPT = "What was attached here?"
 IMAGE_FOLLOW_UP = "Does the same attachment remain available?"
+
+
+def telegram_reference():
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    pixels = Random(41).randbytes(600 * 600)
+    raster = b"".join(b"\x00" + pixels[i:i+600] for i in range(0, len(pixels), 600))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 600, 600, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raster)) + chunk(b"IEND", b""))
+
 STOP_TASK = "Wait in the fixture sandbox"
 BLOCK_TASK = "Use the missing fixture input"
 BLOCK_NOTE = "Needs input: Attach the missing fixture file."
@@ -230,12 +243,17 @@ def knowledge_turn(prompt, messages, names, reply):
         else:
             assert json.loads(results[-1])["exit_code"] == 0, results
             done("The polished carousel is ready.")
-    elif prompt == REFINE_WITH_IMAGE:
+    elif prompt.startswith(REFINE_WITH_IMAGE):
+        original = prompt != REFINE_WITH_IMAGE
         if "start_run" in names:
-            assert messages[-1]["content"][1]["image_url"]["url"] == IMAGE
+            preview = messages[-1]["content"][1]["image_url"]["url"]
+            if original:
+                assert preview.startswith("data:image/jpeg;base64,") and len(preview) < 200 * 1024
+            else:
+                assert preview == IMAGE
             call("start_run", task=prompt, use_previous_result=True)
         elif not results:
-            expected = hashlib.sha256(b64decode(IMAGE.split(",", 1)[1])).hexdigest()
+            expected = hashlib.sha256(telegram_reference() if original else b64decode(IMAGE.split(",", 1)[1])).hexdigest()
             call("shell", command=(
                 "set -e\n"
                 f"printf '%s  %s\\n' '{expected}' \"$YOHAKU_REFERENCES/image-1.png\" | sha256sum --check\n"
@@ -343,7 +361,7 @@ def provider(gate, requests, specialist_finish, specialist_stop):
                 prompt = SPECIALIST_TASK
             requests[prompt] += 1
             names = [spec["function"]["name"] for spec in body.get("tools", [])]
-            if prompt in (FIRST_TELEGRAM_TASK, KEEP_STYLE, CORRECT_STYLE, KEEP_CHECK, REFINE_CAROUSEL, REFINE_WITH_IMAGE) or prompt.startswith("Recall verified lesson ") or (
+            if prompt in (FIRST_TELEGRAM_TASK, KEEP_STYLE, CORRECT_STYLE, KEEP_CHECK, REFINE_CAROUSEL) or prompt.startswith(("Recall verified lesson ", REFINE_WITH_IMAGE)) or (
                 CAROUSEL_TASK in prompt or DRAFT_TASK in prompt
             ):
                 return knowledge_turn(prompt, messages, names, self.json_reply)
@@ -1083,10 +1101,10 @@ def exercise(binary, cgroup, root):
         subprocess.run(["git", "-C", shallow, "fetch", "-q", "--depth=1", checkout, revision], check=True)
         subprocess.run(["git", "-C", shallow, "checkout", "-q", "--detach", "FETCH_HEAD"], check=True)
 
-        def relay(id, stage, prompt):
+        def relay(id, stage, prompt, attachment=None):
             result = subprocess.run(
                 ["node", Path(__file__).with_name("telegram_linux.mjs"), root, path,
-                 shallow, revision, str(id), stage, prompt],
+                 shallow, revision, str(id), stage, prompt, *([attachment] if attachment else [])],
                 capture_output=True, text=True, timeout=25,
             )
             assert result.returncode == 0, result
@@ -1155,6 +1173,13 @@ def exercise(binary, cgroup, root):
                                         "--image", str(photo), "--prompt", REFINE_WITH_IMAGE)
         assert revised_with_attachment.stdout == carousel_pdf(polished=True)
         print("PASS  A current reference image reached the revision workspace as an exact read-only file.")
+        original = root / "Telegram original.png"
+        original.write_bytes(telegram_reference())
+        assert original.stat().st_size > 256 * 1024
+        assert relay(7, "carousel", REFINE_WITH_IMAGE, original)["album"] == 1
+        original_run = rpc("chat_open", session_id="telegram-knowledge", create=False)["run_id"]
+        assert (state / "runs" / original_run / "references/image-1.png").read_bytes() == original.read_bytes()
+        print("PASS  Telegram sent a compact preview to chat and the full original to the work session.")
 
         assert "I’ll remember" in call("chat", "--resume", "cli-knowledge", "--prompt", KEEP_CHECK).stdout
         assert "send the draft here" in " ".join(relay(3, "create", DRAFT_TASK)["replies"])

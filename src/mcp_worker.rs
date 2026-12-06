@@ -12,7 +12,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -22,6 +22,7 @@ struct Server {
     config: Config,
     fingerprint: String,
     tools: BTreeMap<String, String>,
+    workspace: bool,
     catalog: Mutex<Option<Arc<McpTools>>>,
 }
 
@@ -63,7 +64,14 @@ impl Server {
         config
             .validate()
             .with_context(|| format!("Validate MCP server {id}"))?;
-        let fingerprint = digest(&json!([definition, entry.write_tools]).to_string());
+        let mut registration = json!([definition, entry.write_tools]);
+        if entry.workspace {
+            registration
+                .as_array_mut()
+                .expect("registration array")
+                .push(json!("workspace"));
+        }
+        let fingerprint = digest(&registration.to_string());
         let tools = entry
             .read_tools
             .into_iter()
@@ -74,6 +82,7 @@ impl Server {
             config,
             fingerprint,
             tools,
+            workspace: entry.workspace,
             catalog: Mutex::new(None),
         })
     }
@@ -84,6 +93,7 @@ pub(super) struct Mcp {
     servers: BTreeMap<String, Result<Server>>,
     shared: Vec<String>,
     active: Mutex<HashMap<String, usize>>,
+    runs: PathBuf,
 }
 
 impl Mcp {
@@ -121,6 +131,7 @@ impl Mcp {
                 .collect(),
             servers,
             active: Mutex::new(HashMap::new()),
+            runs: state.join("runs"),
         })
     }
 
@@ -295,10 +306,9 @@ impl Mcp {
         Ok(Cow::Owned(resolved))
     }
 
-    pub(super) fn tools(&self, run: &Run, name: &str) -> io::Result<Arc<McpTools>> {
+    fn tool_server(&self, run: &Run, name: &str) -> io::Result<&Server> {
         self.check(run)?;
-        let server = run
-            .request
+        run.request
             .mcp_servers
             .iter()
             .filter_map(|id| self.server(id).ok())
@@ -308,8 +318,11 @@ impl Mcp {
                     io::ErrorKind::PermissionDenied,
                     "This run has no grant for the requested MCP tool",
                 )
-            })?;
-        self.catalog(server, run)
+            })
+    }
+
+    pub(super) fn tools(&self, run: &Run, name: &str) -> io::Result<Arc<McpTools>> {
+        self.catalog(self.tool_server(run, name)?, run)
     }
 
     pub(super) fn execute(
@@ -320,7 +333,26 @@ impl Mcp {
         call: &ToolCall,
         control: &Control<'_>,
     ) -> io::Result<ToolReply> {
-        let tools = self.tools(run, &call.name)?;
+        let server = self.tool_server(run, &call.name)?;
+        let tools = self.catalog(server, run)?;
+        let scoped_call;
+        let call = if server.workspace {
+            scoped_call = {
+                let mut scoped = call.clone();
+                scoped
+                    .arguments
+                    .as_object_mut()
+                    .ok_or_else(|| io::Error::other("MCP tool arguments must be an object"))?
+                    .insert(
+                        "_yohaku_workspace".into(),
+                        json!(self.runs.join(&run.id).join("workspace")),
+                    );
+                scoped
+            };
+            &scoped_call
+        } else {
+            call
+        };
         let effect = digest(&format!("{}:{}", run.attempt_id, call.id));
         let intent = json!({"kind":"mcp","attempt":run.attempt_id,"tool":call.name,
             "arguments_sha256":digest(&call.arguments.to_string())});

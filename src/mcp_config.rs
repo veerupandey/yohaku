@@ -18,6 +18,8 @@ pub(crate) struct Server {
     pub transport: Transport,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace: bool,
     #[serde(default)]
     pub read_tools: Vec<String>,
     #[serde(default)]
@@ -64,6 +66,9 @@ pub(crate) enum McpCommand {
         /// Make these allowed tools discoverable from jobs on this private worker.
         #[arg(long)]
         shared: bool,
+        /// Give this trusted local adapter the current run's workspace path.
+        #[arg(long, requires = "command")]
+        workspace: bool,
         /// Local executable and arguments following '--'.
         #[arg(last = true, required_unless_present = "url", value_name = "COMMAND")]
         command: Vec<String>,
@@ -132,6 +137,10 @@ fn validate(name: &str, server: &Server) -> Result<()> {
             url,
             bearer_token_env,
         } => {
+            ensure!(
+                !server.workspace,
+                "Only a local MCP server can access a run workspace"
+            );
             let endpoint = url::Url::parse(url).context("Invalid MCP endpoint")?;
             ensure!(
                 matches!(endpoint.scheme(), "http" | "https")
@@ -187,6 +196,7 @@ pub(crate) fn manage(config: Option<PathBuf>, command: McpCommand) -> Result<()>
             read_tool,
             write_tool,
             shared,
+            workspace,
             command,
         } => {
             let transport = match url {
@@ -208,6 +218,7 @@ pub(crate) fn manage(config: Option<PathBuf>, command: McpCommand) -> Result<()>
             let server = Server {
                 transport,
                 shared,
+                workspace,
                 read_tools: read_tool,
                 write_tools: write_tool,
             };

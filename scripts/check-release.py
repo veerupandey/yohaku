@@ -10,7 +10,7 @@ import tarfile
 from urllib.parse import unquote
 
 from release_layout import (
-    ARCHITECTURES, ENTRYPOINTS, ROOT, VIDEOS, binary_names, browser_source, check_elf, checkout_files, checksum, release_name, source_revision,
+    ARCHITECTURES, ENTRYPOINTS, ROOT, VIDEOS, check_elf, checkout_files, checksum, release_name, source_revision, worker_name,
 )
 
 
@@ -88,10 +88,9 @@ def check_archive(directory, arch, sources, revision):
     if sidecar.read_bytes() != checksum(archive.read_bytes(), archive.name):
         raise ValueError(f"Checksum does not match {archive.name}")
 
-    binaries = binary_names(arch)
-    metadata = {"SOURCE_REVISION", "SHA256SUMS", "KAGEHA_BROWSER_SOURCE", "KAGEHA-LICENSE"}
-    allowed = set(sources) | set(binaries) | metadata
-    executables = {*ENTRYPOINTS, *binaries}
+    binary = worker_name(arch)
+    allowed = set(sources) | {binary, "SOURCE_REVISION", "SHA256SUMS"}
+    executables = {*ENTRYPOINTS, binary}
     entries = read_archive(archive, name, allowed, executables)
     manifest = b"".join(checksum(entries[file], file) for file in sorted(allowed - {"SHA256SUMS"}))
     if manifest != entries["SHA256SUMS"]:
@@ -101,13 +100,9 @@ def check_archive(directory, arch, sources, revision):
             raise ValueError(f"{archive.name} contains a stale {file}")
     if entries["SOURCE_REVISION"] != revision:
         raise ValueError(f"{archive.name} records a different source revision")
-    for binary in binaries:
-        check_elf(entries[binary][:20], arch, binary)
-    if entries["KAGEHA_BROWSER_SOURCE"] != browser_source(sources):
-        raise ValueError("Kageha browser source record does not match the pinned commit and patches")
+    check_elf(entries[binary][:20], arch, binary)
     check_docs(entries)
-    print(f"PASS  {archive.name} · checksums, {len(entries)} files, {arch} binaries, docs and media")
-    return entries["KAGEHA_BROWSER_SOURCE"], entries["KAGEHA-LICENSE"]
+    print(f"PASS  {archive.name} · checksums, {len(entries)} files, {arch} worker, docs and media")
 
 
 def main():
@@ -120,9 +115,8 @@ def main():
         sources = {name: path.read_bytes() for name, path in checkout_files().items()}
         revision = source_revision(sources)
         architectures = (args.arch,) if args.arch else ARCHITECTURES
-        browser_sources = {check_archive(args.directory, arch, sources, revision) for arch in architectures}
-        if len(browser_sources) != 1:
-            raise ValueError("The archives record different Kageha browser sources or licenses")
+        for arch in architectures:
+            check_archive(args.directory, arch, sources, revision)
         for name in VIDEOS:
             video = args.directory / name
             if video.read_bytes() != sources[f"docs/{name}"]:

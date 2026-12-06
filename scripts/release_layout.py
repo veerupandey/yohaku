@@ -9,29 +9,21 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 ARCHITECTURES = {"arm64": ("aarch64", 183), "x86_64": ("x86_64", 62)}
-KAGEHA_REPOSITORY = "https://github.com/veerupandey/kageha.git"
-KAGEHA_BROWSER_REVISION = "f39702508e2b2a31121eade992fdbc11f124a271"
-BROWSER_PATCHES = (
-    ("Chrome approval", "deploy/kageha-chrome-approval.patch"),
-    ("Visible text", "deploy/kageha-visible-text.patch"),
-)
-ENTRYPOINTS = ("install.sh", "setup.sh", "demo.sh", "browser-session.sh", "repo-audit.sh",
+ENTRYPOINTS = ("install.sh", "setup.sh", "demo.sh", "repo-audit.sh",
                "github-patch.sh", "telegram-setup.sh", "media-verifier.sh", "result-verifier.py")
 VIDEOS = ("yohaku-telegram-demo.mp4", "yohaku-cli-demo.mp4")
 FILES = (
-    "README.md", "CHANGELOG.md", "Cargo.toml", "Cargo.lock", "LICENSE", "SECURITY.md",
-    "docs/architecture.md", "docs/architecture.svg", "docs/away-controls.md", "docs/cli-chat.gif",
+    "README.md", "CHANGELOG.md", "Cargo.toml", "Cargo.lock", "LICENSE", "KAGEHA-LICENSE", "SECURITY.md",
+    "docs/advanced-phone-controls.md", "docs/architecture.md", "docs/architecture.svg",
+    "docs/away-controls.md", "docs/cli-chat.gif",
     "docs/browser-execution.md", "docs/demo.md", "docs/development.md",
     "docs/operations.md", "docs/quickstart.md", "docs/repository-run.md", "docs/verification.md",
     "docs/telegram-demo.md", "docs/telegram-demo-poster.webp", "docs/telegram-demo.gif",
     *(f"docs/{name}" for name in VIDEOS),
-    "deploy/away.Caddyfile", "deploy/kageha-chrome-approval.patch",
-    "deploy/kageha-visible-text.patch", "deploy/mac-chrome-tunnel.py",
     "deploy/worker.env.example", "deploy/yohaku-away.service", "deploy/yohaku.service",
     "examples/preview.rs", "examples/repo-link-verifier.py", "examples/repo-audit-task.txt", "integrations/away.mjs",
-    "integrations/telegram-chat.mjs", "integrations/github-fix.mjs",
-    "tests/browser_owned.sh", "tests/browser_signed.sh", "tests/browser_web.sh",
-    "tests/mac_signed_browser.py", "tests/worker_linux.sh",
+    "integrations/telegram-chat.mjs", "integrations/github-fix.mjs", "integrations/openai-image.py",
+    "tests/worker_linux.sh",
 )
 
 
@@ -48,9 +40,9 @@ def release_name(arch, manifest):
     return f"yohaku-{version}-linux-{arch}"
 
 
-def binary_names(arch):
+def worker_name(arch):
     suffix, _ = ARCHITECTURES[arch]
-    return f"yohaku-linux-{suffix}", f"kageha-browser-linux-{suffix}"
+    return f"yohaku-linux-{suffix}"
 
 
 def check_elf(header, arch, name):
@@ -67,12 +59,6 @@ def source_revision(sources):
     manifest = b"".join(checksum(sources[name], name) for name in sorted(sources))
     return (f"base_commit={revision}\nsource={'working-tree' if changes else 'commit'}\n"
             f"source_manifest_sha256={sha256(manifest).hexdigest()}\n").encode()
-
-
-def browser_source(sources):
-    lines = [f"Kageha {KAGEHA_BROWSER_REVISION}"]
-    lines.extend(f"{label} patch SHA-256 {sha256(sources[name]).hexdigest()}" for label, name in BROWSER_PATCHES)
-    return ("\n".join(lines) + "\n").encode()
 
 
 def checksum(data, name):

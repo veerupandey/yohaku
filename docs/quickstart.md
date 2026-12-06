@@ -187,6 +187,18 @@ yohaku chat --agent --mcp notes --name notes-work
 
 MCP results use the worker's normal verification and delivery flow. If the worker loses the reply to a tool call, the run surfaces the uncertain result for review.
 
+### Generate and edit images with GPT Image
+
+Add `OPENAI_API_KEY` to the worker's private `~/.config/yohaku/worker.env` file and register the bundled image tool. OpenAI bills image calls to the configured API account. Your chat provider can stay the same.
+
+~~~sh
+yohaku mcp add openai-image --shared --workspace --env OPENAI_API_KEY \
+  --write-tool generate_image -- /usr/bin/python3 "${XDG_DATA_HOME:-$HOME/.local/share}/yohaku/integrations/openai-image.py"
+systemctl --user restart yohaku.service
+~~~
+
+Ask Yohaku to create or edit a graphic in Telegram or an agent-enabled terminal chat. In Telegram, attach reference artwork as a file to preserve the original bytes. Yohaku can choose the image tool, inspect its output, and compose the final file. [OpenAI image generation](https://developers.openai.com/api/docs/guides/image-generation)
+
 ## Give Yohaku skills and preferences
 
 Put a skill directory containing `SKILL.md` under `~/.config/yohaku/skills/` and restart the worker. For a custom skill, give the Markdown file YAML front matter with a `name` and `description`. The agent can search installed skills and read their instructions or accompanying text resources during a job.

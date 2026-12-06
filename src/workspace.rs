@@ -13,7 +13,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
-use yohaku::ledger::Run;
+use yohaku::{chat::saved_image, ledger::Run};
 
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -182,7 +182,14 @@ pub(super) fn prepare(
     if let Some(path) = references(&folder, run) {
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         for image in reference_files(run) {
-            let (name, bytes) = image?;
+            let (name, source) = image?;
+            let bytes = match source {
+                ReferenceImage::Saved(checksum) => read_artifact(
+                    &parent.with_file_name("chat-images").join(checksum),
+                    Some(checksum),
+                )?,
+                ReferenceImage::Preview(data) => STANDARD.decode(data)?,
+            };
             save_snapshot(path.join(name), &bytes)?;
         }
     }
@@ -250,11 +257,18 @@ pub(super) fn verify(workspace: &Path, run: &Run) -> Result<Binding> {
             "The reference image set changed"
         );
         for image in reference_files(run) {
-            let (name, bytes) = image?;
-            ensure!(
-                read_artifact(&path.join(name), None)? == bytes,
-                "A reference image changed"
-            );
+            let (name, source) = image?;
+            let snapshot = path.join(name);
+            match source {
+                ReferenceImage::Saved(checksum) => {
+                    read_artifact(&snapshot, Some(checksum))
+                        .context("A reference image changed")?;
+                }
+                ReferenceImage::Preview(data) => ensure!(
+                    read_artifact(&snapshot, None)? == STANDARD.decode(data)?,
+                    "A reference image changed"
+                ),
+            }
         }
     }
     Ok(binding)
@@ -264,12 +278,43 @@ pub(super) fn references(workspace: &Path, run: &Run) -> Option<PathBuf> {
     (!run.request.reference_images.is_empty()).then(|| workspace.with_file_name("references"))
 }
 
-fn reference_files(run: &Run) -> impl Iterator<Item = Result<(String, Vec<u8>)>> + '_ {
+pub(super) fn save_reference(runs: &Path, bytes: &[u8]) -> Result<String> {
+    let extension = if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "jpg"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "webp"
+    } else {
+        anyhow::bail!("Original references must be PNG, JPEG, or WebP images");
+    };
+    let checksum = format!("{:x}", Sha256::digest(bytes));
+    let directory = runs.with_file_name("chat-images");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&directory)?;
+    save_snapshot(directory.join(&checksum), bytes)?;
+    Ok(format!("saved-image:{extension}:{checksum}"))
+}
+
+enum ReferenceImage<'a> {
+    Saved(&'a str),
+    Preview(&'a str),
+}
+
+fn reference_files(run: &Run) -> impl Iterator<Item = Result<(String, ReferenceImage<'_>)>> + '_ {
     run.request
         .reference_images
         .iter()
         .enumerate()
         .map(|(index, image)| {
+            if let Some((extension, checksum)) = saved_image(image) {
+                return Ok((
+                    format!("image-{}.{extension}", index + 1),
+                    ReferenceImage::Saved(checksum),
+                ));
+            }
             let (header, data) = image.split_once(',').context("Invalid reference image")?;
             let extension = match header {
                 "data:image/jpeg;base64" => "jpg",
@@ -278,7 +323,7 @@ fn reference_files(run: &Run) -> impl Iterator<Item = Result<(String, Vec<u8>)>>
             };
             Ok((
                 format!("image-{}.{extension}", index + 1),
-                STANDARD.decode(data)?,
+                ReferenceImage::Preview(data),
             ))
         })
 }

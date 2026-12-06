@@ -14,7 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 use yohaku::{
-    chat::{GitHubFix, GitHubTarget, Session, TelegramDeliveryState, Turn, MAX_CHAT_TEXT},
+    chat::{
+        chat_image_previews, saved_image, GitHubFix, GitHubTarget, Session, TelegramDeliveryState,
+        Turn, MAX_CHAT_TEXT,
+    },
     ledger::{Ledger, StartRequest},
 };
 
@@ -227,7 +230,7 @@ impl ChatWorker {
                             .filter(|_| use_previous_result)
                             .map(|run| run.previous_reference_images.as_slice())
                             .unwrap_or_default();
-                        request.reference_images = match use_reference_images {
+                        let mut references = match use_reference_images {
                             Some(false) => Vec::new(),
                             Some(true) if images.is_empty() => earlier_images
                                 .map(|(_, images)| images)
@@ -241,6 +244,13 @@ impl ChatWorker {
                             _ if !images.is_empty() => images,
                             _ => prior.to_vec(),
                         };
+                        if references
+                            .last()
+                            .is_some_and(|image| saved_image(image).is_some())
+                        {
+                            references = references.split_off(references.len() - 1);
+                        }
+                        request.reference_images = references;
                         if use_previous_result {
                             let (id, sha256) = run
                                 .and_then(|run| run.previous_result)
@@ -332,6 +342,7 @@ pub(crate) fn user_request(task: &str) -> &str {
 }
 
 fn image_content(prompt: &str, images: &[String]) -> Value {
+    let images = chat_image_previews(images);
     if images.is_empty() {
         return json!(prompt);
     }

@@ -1,4 +1,4 @@
-# Browser execution in Yohaku v1
+# Browser execution in Yohaku
 
 Yohaku runs on Linux and supports two browser modes. In either mode, the agent writes and runs its own scripts through the shell, chooses how to inspect the page, and decides how to batch its work.
 
@@ -22,6 +22,23 @@ PLAYWRIGHT_BROWSERS_PATH="$toolchain/browsers" \
 
 ## Existing signed-in browser
 
+Signed-in browser access is an optional source setup. Existing installations can keep their installed helper and browser companion. To add it to a fresh installation, run the following on Linux from a Yohaku source checkout. Install Rust and Git first.
+
+~~~sh
+yohaku_source="$PWD"
+browser_source=$(mktemp -d)
+git -C "$browser_source" init
+git -C "$browser_source" fetch --depth=1 https://github.com/veerupandey/kageha.git \
+  f39702508e2b2a31121eade992fdbc11f124a271
+git -C "$browser_source" switch --detach FETCH_HEAD
+git -C "$browser_source" apply "$yohaku_source/deploy/kageha-chrome-approval.patch"
+git -C "$browser_source" apply "$yohaku_source/deploy/kageha-visible-text.patch"
+cargo build --locked --release --manifest-path "$browser_source/Cargo.toml" \
+  --package kageha-browser --bin kageha-browser
+install -Dm755 "$browser_source/target/release/kageha-browser" "$HOME/.local/share/yohaku/kageha-browser"
+install -Dm755 deploy/browser-session.sh "$HOME/.local/bin/yohaku-browser"
+~~~
+
 The operator chooses an existing Chromium session and grants one named run access to a tab. The grant pins the browser binding, tab, permitted origins, and expiry. The script drives the tab through a small Yohaku client. Yohaku connects to Kageha's browser daemon and supplies the approved binding on each call. The daemon credential, browser debugger and profile directory stay on the host side of the sandbox.
 
 Use Kageha's native input and receipts for this mode. Admit browser operations by method, bind each operation to the approved tab and current document, and fail closed if the daemon cannot enforce the binding at dispatch. The shell client cannot switch profiles, read another tab, or ask the daemon to evaluate unrestricted browser code. Chromium's private connection stays available to the operator after the grant ends. [Kageha browser client](https://github.com/veerupandey/kageha/tree/f39702508e2b2a31121eade992fdbc11f124a271/crates/kageha-browser-client)
@@ -30,7 +47,7 @@ Use Kageha's native input and receipts for this mode. Admit browser operations b
 
 Open the signed-in tab first. In Chrome 144 or newer, open `chrome://inspect/#remote-debugging` and enable remote debugging. Copy the full URL of the tab you want to grant. Use a URL that appears in one tab. Chrome prompts for approval when the native adapter connects. [Chrome DevTools connection options](https://developer.chrome.com/docs/devtools/agents/get-started/configuration#connect-to-an-existing-browser-session)
 
-Install Yohaku and configure a provider with the [quickstart](quickstart.md). Set `tab_url` to the tab’s exact URL and start a session. Use `./browser-session.sh` in place of `yohaku-browser` when working from the extracted preview.
+Install Yohaku and configure a provider with the [quickstart](quickstart.md). Set `tab_url` to the tab’s exact URL and start a session.
 
 ~~~sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -68,7 +85,7 @@ If the connection returns `cdp_unavailable`, check that remote debugging is enab
 
 ### Use Mac Chrome with a local ARM64 Lima worker
 
-Start the Linux VM and complete [provider setup](quickstart.md) in the guest. On the Mac, enable Chrome remote debugging in `chrome://inspect/#remote-debugging` and open the exact tab you want to share. Run the tunnel from the extracted preview mounted in Lima. Keep it open while using the attached tab.
+Start the Linux VM and complete [provider setup](quickstart.md) and the signed-in browser source setup in the guest. On the Mac, enable Chrome remote debugging in `chrome://inspect/#remote-debugging` and open the exact tab you want to share. Run the tunnel from the source checkout mounted in Lima. Keep it open while using the attached tab.
 
 ~~~sh
 python3 deploy/mac-chrome-tunnel.py --vm yohaku-linux --chrome-only
@@ -76,19 +93,19 @@ python3 deploy/mac-chrome-tunnel.py --vm yohaku-linux --chrome-only
 
 The tunnel prints `chrome_data_dir` for the guest. For Comet, add `--chrome-data-dir "$HOME/Library/Application Support/Comet"` to the Mac command. The browser profile stays on the Mac, and the worker uses the provider configured in Linux.
 
-In a second terminal, enter the guest from the preview directory. Set `chrome_data` to the reported guest path and `tab_url` to the exact URL of the open tab.
+In a second terminal, enter the guest from the source checkout. Set `chrome_data` to the reported guest path and `tab_url` to the exact URL of the open tab.
 
 ~~~sh
 limactl shell --workdir "$PWD" yohaku-linux
 ~~~
 
 ~~~sh
-./browser-session.sh start "$tab_url" --chrome-data-dir "$chrome_data"
+~/.local/bin/yohaku-browser start "$tab_url" --chrome-data-dir "$chrome_data"
 ~~~
 
 Approve the connection in the Mac browser. Use the printed session ID as in the [Linux example](#attach-a-regular-open-chrome-profile). Use `--from-run` to pass a verified result to the next turn.
 
-When you finish, stop the session in Linux with `./browser-session.sh stop SESSION_ID`, then close the Mac tunnel. Maintainers can use `tests/mac_signed_browser.py` to reproduce the three-turn release comparison with a fixture model endpoint.
+When you finish, stop the session in Linux with `yohaku-browser stop SESSION_ID`, then close the Mac tunnel. Maintainers can use `tests/mac_signed_browser.py` to reproduce the three-turn release comparison with a fixture model endpoint.
 
 ### Attach a dedicated debugger profile
 

@@ -57,12 +57,13 @@ async function capBody(request) {
 }
 
 export function workerClient(socketPath) {
-  async function exchange(command, artifact = false) {
+  async function exchange(command, artifact = false, upload) {
     const connection = connect(socketPath);
     connection.setTimeout(8000, () => connection.destroy(new Error("Worker did not respond")));
     try {
       await once(connection, "connect");
-      connection.write(JSON.stringify(command) + "\n");
+      connection.write(JSON.stringify(upload ? { ...command, image_bytes: upload.length } : command) + "\n");
+      if (upload) connection.write(upload);
       const header = [];
       let headerBytes = 0;
       let bytes;
@@ -97,14 +98,14 @@ export function workerClient(socketPath) {
     }
   }
 
-  return async (command) => {
+  return async (command, upload) => {
     if (command.action === "artifact") {
       try { return await exchange({ ...command, action: "artifact_raw" }, true); }
       catch (error) {
         if (error.status !== 409 || !error.message.includes("unknown variant `artifact_raw`")) throw error;
       }
     }
-    return exchange(command);
+    return exchange(command, false, upload);
   };
 }
 
@@ -578,6 +579,7 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
       }
       let prompt = text;
       let images;
+      let originalImage;
       let voice = false;
       if (message.media) {
         const attachment = JSON.parse(message.media);
@@ -592,7 +594,8 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
           if (!bytes) return "I couldn’t open that attachment. Try sending a file up to 16 MiB.";
           const media = await attachmentContext(attachment, bytes);
           images = media.images?.length ? media.images : undefined;
-          if (!images && !media.context) {
+          originalImage = media.originalImage ? bytes : undefined;
+          if (!images && !media.context && !originalImage) {
             return "I received your " + media.label + ". I couldn’t read its contents. You can send me the relevant text or ask me a question about it.";
           }
           prompt = [text || "Briefly tell me what you see or what this attachment contains.",
@@ -605,7 +608,7 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
       const telegram_delivery = message.channel === "telegram" ? await telegramDelivery(session, message.reply_to) : undefined;
       const result = await worker({ action: "chat_say", ...turn, prompt, ...(images ? { images } : {}),
         ...(telegram_delivery ? { telegram_delivery } : {}),
-        ...(execution ? { execution, ...(github ? { github: github.chatTarget } : {}) } : {}) });
+        ...(execution ? { execution, ...(github ? { github: github.chatTarget } : {}) } : {}) }, originalImage);
       started.run(key);
       return chatResponse(message, result, voice);
     }

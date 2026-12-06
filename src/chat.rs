@@ -11,6 +11,25 @@ pub const MAX_CHAT_IMAGES: usize = 3;
 const RECENT_TURNS: usize = 12;
 const GITHUB_DRAFT_PREFIX: &str = "github-draft:";
 
+pub fn saved_image(reference: &str) -> Option<(&str, &str)> {
+    let (extension, checksum) = reference.strip_prefix("saved-image:")?.split_once(':')?;
+    (matches!(extension, "jpg" | "png" | "webp")
+        && checksum.len() == 64
+        && checksum
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then_some((extension, checksum))
+}
+
+pub fn chat_image_previews(images: &[String]) -> &[String] {
+    if let Some((last, previews)) = images.split_last() {
+        if saved_image(last).is_some() {
+            return previews;
+        }
+    }
+    images
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -235,12 +254,13 @@ impl Ledger {
             !turn.is_empty() && turn.len() <= 72 && !turn.starts_with(GITHUB_DRAFT_PREFIX),
             "Invalid chat turn ID"
         );
+        let previews = chat_image_previews(images);
         ensure!(
-            images.len() <= MAX_CHAT_IMAGES
-                && images.iter().map(String::len).sum::<usize>() <= MAX_CHAT_IMAGE_DATA,
+            previews.len() <= MAX_CHAT_IMAGES
+                && previews.iter().map(String::len).sum::<usize>() <= MAX_CHAT_IMAGE_DATA,
             "Chat images exceed the attachment limit"
         );
-        for image in images {
+        for image in previews {
             let data = image
                 .strip_prefix("data:image/jpeg;base64,")
                 .or_else(|| image.strip_prefix("data:image/png;base64,"));

@@ -55,7 +55,7 @@ Replies stream as they arrive. Use `/attach` to add an image mid-chat, `/status`
 - Let the lead agent hand independent investigations to specialists working in parallel. [Run parallel specialists](docs/quickstart.md#run-parallel-specialists)
 - Connect stdio or HTTP MCP tools and let the agent find the ones it needs. [Connect MCP tools](docs/quickstart.md#connect-mcp-tools)
 - Use the [Rust example](examples/preview.rs) or [forward the worker socket over SSH](docs/quickstart.md#connect-over-ssh).
-- Give a run its own browser, or explicitly grant one signed-in tab. [Browser setup](docs/browser-execution.md)
+- Give a run its own browser for public-web research. [Browser setup](docs/browser-execution.md#run-owned-browser)
 - Give an agent your own scripts and return images, animations, or videos to Telegram. [Extend Yohaku](docs/away-controls.md#extend-yohaku)
 - Operate and back up a private worker. [Operations guide](docs/operations.md)
 - Build and test a source checkout. [Development and release checks](docs/development.md)
