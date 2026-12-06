@@ -1,0 +1,335 @@
+diff --git a/crates/kageha-browser/src/browser.rs b/crates/kageha-browser/src/browser.rs
+index 069f3e8..5f17f2d 100644
+--- a/crates/kageha-browser/src/browser.rs
++++ b/crates/kageha-browser/src/browser.rs
+@@ -46,6 +46,8 @@ const MAX_TABS: usize = 32;
+ const PROFILE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+ // Managed profiles may start an SSH or Docker command before CDP responds.
+ const MACHINE_PROFILE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
++const CHROME_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
++const CHROME_TAB_READ_RETRY: Duration = Duration::from_millis(300);
+ /// Reading the selected tab. The attached limit stays inside `PROFILE_PROBE_TIMEOUT`.
+ const TAB_READ_OWNED: Duration = Duration::from_secs(2);
+ const TAB_READ_ATTACHED: Duration = Duration::from_millis(600);
+@@ -60,6 +62,7 @@ pub(crate) struct HostedAdapters {
+     workspace_id: String,
+     endpoints: HashMap<String, String>,
+     embedded_target: Option<String>,
++    embedded_chrome_url: Option<String>,
+ }
+
+ impl HostedAdapters {
+@@ -84,7 +87,16 @@ impl HostedAdapters {
+             || config.workspace_id.len() > protocol::limit("id_bytes")
+             || config.endpoints.keys().any(|name| !hosted_profile(name))
+             || ports.len() != config.endpoints.len()
+-            || config.endpoints.contains_key("embedded") != config.embedded_target.is_some()
++            || config.endpoints.contains_key("embedded")
++                != (config.embedded_target.is_some() ^ config.embedded_chrome_url.is_some())
++            || config.embedded_chrome_url.as_ref().is_some_and(|url| {
++                !url::Url::parse(url).is_ok_and(|parsed| {
++                    matches!(parsed.scheme(), "http" | "https")
++                        && parsed.host().is_some()
++                        && parsed.username().is_empty()
++                        && parsed.password().is_none()
++                }) || !config.endpoints.get("embedded").is_some_and(|endpoint| endpoint.starts_with("ws://"))
++            })
+             || config.embedded_target.as_ref().is_some_and(|target| {
+                 target.is_empty()
+                     || target.len() > protocol::limit("id_bytes")
+@@ -1266,7 +1278,7 @@ impl Browsers {
+             let _launch = self.launch_lock.lock().await;
+             let mut current_ws = self.lock_workspace(workspace).await;
+             let mut recovery = None;
+-            let (profile, endpoint) = if method == "switch_profile" || recovering {
++            let (profile, endpoint, chrome_approval) = if method == "switch_profile" || recovering {
+                 let p: ProfileRef = if recovering {
+                     let retry: private_idle::Recovery =
+                         serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+@@ -1304,6 +1316,13 @@ impl Browsers {
+                 {
+                     return Err("browser_adapter_unavailable");
+                 }
++                let chrome_approval = p.profile == "embedded"
++                    && self.adapters.hosted.as_ref().is_some_and(|hosted| {
++                        hosted.workspace_id == workspace.as_str() && hosted.embedded_chrome_url.is_some()
++                    });
++                if chrome_approval && !p.consent {
++                    return Err("browser_profile_consent_required");
++                }
+                 let endpoint = match (p.profile.as_str(), p.consent, p.endpoint) {
+                     ("machine", false, None) if machine.is_some() =>
+                         machine.as_ref().map(|adapter| adapter.endpoint.clone()),
+@@ -1312,7 +1331,7 @@ impl Browsers {
+                         return Err("browser_profile_consent_required")
+                     }
+                     ("chrome" | "comet" | "cdp", true, None) => return Err("cdp_invalid_endpoint"),
+-                    (name, false, None) if hosted_profile(name) => Some(
++                    (name, consent, None) if hosted_profile(name) && consent == chrome_approval => Some(
+                         self.hosted_endpoints(workspace)
+                             .and_then(|endpoints| endpoints.get(name))
+                             .ok_or("browser_adapter_unavailable")?
+@@ -1327,7 +1346,7 @@ impl Browsers {
+                     (_, false, None) => None,
+                     _ => return Err("invalid_params"),
+                 };
+-                (p.profile, endpoint)
++                (p.profile, endpoint, chrome_approval)
+             } else if request.params != json!({}) {
+                 return Err("invalid_params");
+             } else {
+@@ -1341,7 +1360,7 @@ impl Browsers {
+                 {
+                     return Err("browser_profile_reconnect_required");
+                 }
+-                ("private".into(), None)
++                ("private".into(), None, false)
+             };
+             if method == "launch_browser"
+                 && current_ws.as_deref().and_then(Workspace::selected).is_some()
+@@ -1406,7 +1425,9 @@ impl Browsers {
+                 if !allow_web {
+                     return Err("browser_personal_profile_unavailable");
+                 }
+-                let timeout = if machine.is_some() {
++                let timeout = if chrome_approval {
++                    CHROME_APPROVAL_TIMEOUT
++                } else if machine.is_some() {
+                     MACHINE_PROFILE_PROBE_TIMEOUT
+                 } else {
+                     PROFILE_PROBE_TIMEOUT
+@@ -1433,7 +1454,22 @@ impl Browsers {
+                         transport
+                             .call(None, "Browser.getVersion", json!({}))
+                             .await?;
+-                        let fixed_target = if profile == "embedded" {
++                        let fixed_target = if chrome_approval {
++                            let url = self.adapters.hosted.as_ref()
++                                .and_then(|hosted| hosted.embedded_chrome_url.as_deref())
++                                .ok_or("browser_adapter_unavailable")?;
++                            let response = transport.call(None, "Target.getTargets", json!({})).await?;
++                            let targets = response["targetInfos"].as_array().ok_or("cdp_invalid_reply")?;
++                            let mut matches = targets.iter().filter_map(|info| {
++                                let id = info["targetId"].as_str()?;
++                                (embedded_target(info, id) && info["url"] == url).then_some(id)
++                            });
++                            let target = matches.next().ok_or("browser_adapter_unavailable")?;
++                            if matches.next().is_some() {
++                                return Err("browser_adapter_target_ambiguous");
++                            }
++                            Some(target.to_owned())
++                        } else if profile == "embedded" {
+                             let target = self
+                                 .adapters
+                                 .hosted
+@@ -1466,13 +1502,14 @@ impl Browsers {
+             let mut changed = ws.active != profile;
+             if let Some((port, path, transport, fixed_target)) = attachment {
+                 match ws.profiles.get_mut(&profile) {
+-                    Some(browser) if browser.port == port && browser.path == path => {
++                    Some(browser) if browser.port == port && browser.path == path && browser.fixed_target == fixed_target => {
+                         changed |= !browser.online;
+                         browser.online = true;
+                         browser.transport = Some(transport);
+                     }
+                     _ => {
+                         let mut browser = Browser::new(None, port, path, transport, true);
++                        browser.chrome_approval = chrome_approval;
+                         browser.machine = machine.is_some();
+                         if self.canary_epoch.is_some()
+                             && matches!(profile.as_str(), "chrome" | "comet")
+@@ -2159,9 +2196,22 @@ impl Browsers {
+                     .observations
+                     .remove(&params.target_id)
+                     .ok_or("observation_stale")?;
+-                // Keep the binding locked through input. The outcome check uses
+-                // its own CDP connection so the preview can read while it waits.
+-                return actions::click(
++                if !browser.chrome_approval {
++                    // Keep the binding locked through input. The outcome check uses
++                    // its own CDP connection so the preview can read while it waits.
++                    return actions::click(
++                        &mut cdp,
++                        &self.root,
++                        self.action_backend,
++                        request,
++                        params,
++                        &snapshot,
++                        dispatched,
++                        || drop(ws_guard),
++                    ).await;
++                }
++                // Keep this operator-approved transport for the next action.
++                actions::click(
+                     &mut cdp,
+                     &self.root,
+                     self.action_backend,
+@@ -2169,9 +2219,9 @@ impl Browsers {
+                     params,
+                     &snapshot,
+                     dispatched,
+-                    || drop(ws_guard),
++                    || {},
+                 )
+-                .await;
++                .await
+             }
+             Operation::Navigate(params) => {
+                 let (_, snapshot) = browser
+@@ -3741,6 +3791,7 @@ struct Browser {
+     private: Option<(PrivateProfile, PrivateSession)>,
+     private_restore: Option<PrivateRestore>,
+     machine: bool,
++    chrome_approval: bool,
+     online: bool,
+     allow_web: bool,
+     port: u16,
+@@ -3887,6 +3938,7 @@ impl Browser {
+             private: None,
+             private_restore: None,
+             machine: false,
++            chrome_approval: false,
+             online: true,
+             allow_web,
+             port,
+@@ -4015,6 +4067,9 @@ impl Browser {
+     }
+
+     async fn connect(&self) -> Result<Cdp> {
++        if self.chrome_approval {
++            return Err("browser_profile_reconnect_required");
++        }
+         Cdp::connect(self.port, &self.path, self.allow_web).await
+     }
+
+@@ -4056,8 +4111,20 @@ impl Browser {
+     }
+
+     async fn read_selection(&mut self) -> Result<(Value, String, String, Option<panel::Size>)> {
++        if self.chrome_approval {
++            let mut cdp = self.transport.take().ok_or("browser_profile_reconnect_required")?;
++            let result = self.read_selection_over(&mut cdp).await;
++            if result.is_ok() {
++                self.transport = Some(cdp);
++            }
++            return result;
++        }
+         let mut cdp = self.connect().await?;
+-        let result = self.operation(&mut cdp, "list_tabs", "", false).await?;
++        self.read_selection_over(&mut cdp).await
++    }
++
++    async fn read_selection_over(&mut self, cdp: &mut Cdp) -> Result<(Value, String, String, Option<panel::Size>)> {
++        let result = self.operation(cdp, "list_tabs", "", false).await?;
+         if !self.targets.contains(&self.selected) {
+             if self.targets.len() != 1 {
+                 return Ok((result, String::new(), String::new(), None));
+@@ -4082,12 +4149,18 @@ impl Browser {
+         };
+         let selected = self.selected.clone();
+         let deadline = tokio::time::Instant::now() + limit;
+-        let read = tokio::time::timeout_at(deadline, async {
+-            let session = cdp.attach(&selected).await?;
+-            let frame = main_frame(&mut cdp, &session).await?;
+-            Ok::<_, &'static str>((session, frame))
+-        })
+-        .await;
++        let read = tokio::time::timeout_at(deadline, attach_main_frame(cdp, &selected)).await;
++        let (read, deadline) = match read {
++            Ok(Err("cdp_command_failed")) | Err(_) if self.chrome_approval => {
++                // A renderer can reject the first attach during a handoff.
++                // Retry the same target on the operator-approved connection.
++                let retry_deadline = tokio::time::Instant::now() + CHROME_TAB_READ_RETRY;
++                let retry =
++                    tokio::time::timeout_at(retry_deadline, attach_main_frame(cdp, &selected)).await;
++                (retry, retry_deadline)
++            }
++            _ => (read, deadline),
++        };
+         let (session, (frame_id, document)) = match read {
+             Ok(Ok(read)) => read,
+             Ok(Err("cdp_command_failed")) | Err(_) => return Ok(self.drop_selected_tab(result)),
+@@ -4095,12 +4168,15 @@ impl Browser {
+         };
+         let viewport = tokio::time::timeout_at(
+             deadline,
+-            panel::Viewport::read(&mut cdp, &session, &frame_id),
++            panel::Viewport::read(cdp, &session, &frame_id),
+         )
+         .await
+         .ok()
+         .and_then(std::result::Result::ok)
+         .map(|viewport| viewport.size);
++        if self.chrome_approval {
++            cdp.call(None, "Target.detachFromTarget", json!({"sessionId": session})).await?;
++        }
+         Ok((result, self.selected.clone(), document, viewport))
+     }
+
+@@ -4190,7 +4266,9 @@ impl Browser {
+                         // A new target may commit its initial navigation while
+                         // its first read is in flight. Only repeat the read on a
+                         // fresh connection; no page input is replayed.
+-                        *cdp = self.connect().await?;
++                        if !self.chrome_approval {
++                            *cdp = self.connect().await?;
++                        }
+                         let targets = self.refresh(cdp).await?;
+                         observe::capture(cdp, &self.id, argument, &targets).await?
+                     }
+@@ -4348,6 +4426,12 @@ fn embedded_target(info: &Value, target: &str) -> bool {
+         && info["subtype"].is_null()
+ }
+
++async fn attach_main_frame(cdp: &mut Cdp, target: &str) -> Result<(String, (String, String))> {
++    let session = cdp.attach(target).await?;
++    let frame = main_frame(cdp, &session).await?;
++    Ok((session, frame))
++}
++
+ async fn main_frame(cdp: &mut Cdp, session: &str) -> Result<(String, String)> {
+     let frame = cdp
+         .call(Some(session), "Page.getFrameTree", json!({}))
+diff --git a/crates/kageha-browser/src/protocol.rs b/crates/kageha-browser/src/protocol.rs
+index 7b0d1e3..aa9852a 100644
+--- a/crates/kageha-browser/src/protocol.rs
++++ b/crates/kageha-browser/src/protocol.rs
+@@ -80,8 +80,13 @@ impl Request {
+         if self.deadline_ms <= now {
+             return Err("deadline_exceeded");
+         }
+-        let deadline_limit = if self.method == "credential_vault_authorize"
+-            && self.workspace_id == "settings" && self.client_id == "native-user-settings" {
++        let keychain_prompt = self.method == "credential_vault_authorize"
++            && self.workspace_id == "settings" && self.client_id == "native-user-settings";
++        let chrome_prompt = self.method == "switch_profile"
++            && self.client_id.strip_prefix("native-yohaku-operator-") == Some(self.workspace_id.as_str())
++            && self.params["profile"] == "embedded"
++            && self.params["consent"] == true;
++        let deadline_limit = if keychain_prompt || chrome_prompt {
+             300_000
+         } else {
+             limit("deadline_ms") as u64
+@@ -247,7 +252,7 @@ mod tests {
+     }
+
+     #[test]
+-    fn only_the_user_keychain_action_gets_a_longer_deadline() {
++    fn only_operator_consent_requests_get_a_longer_deadline() {
+         let fixtures: Value = serde_json::from_str(include_str!("../protocol/fixtures.json")).unwrap();
+         let mut request: Request = serde_json::from_value(fixtures["Request"][0].clone()).unwrap();
+         request.deadline_ms = now_ms() + 120_000;
+@@ -262,6 +267,13 @@ mod tests {
+         request.deadline_ms = now_ms() + 120_000;
+         request.method = "browser_snapshot".into();
+         assert_eq!(request.validate(), Err("invalid_deadline"));
++        request.method = "switch_profile".into();
++        request.params = serde_json::json!({"profile":"embedded", "consent":true});
++        assert_eq!(request.validate(), Err("invalid_deadline"));
++        request.client_id = "native-yohaku-operator-settings".into();
++        assert_eq!(request.validate(), Ok(()));
++        request.params["consent"] = serde_json::json!(false);
++        assert_eq!(request.validate(), Err("invalid_deadline"));
+     }
+
+     #[test]

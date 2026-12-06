@@ -1,0 +1,13 @@
+Audit README.md and every .md file under docs/ for broken local inline Markdown
+links and images. Match simple ](target) destinations without whitespace,
+parentheses, or angle brackets. Skip lines inside triple-backtick or triple-tilde
+fences. Skip inline code spans delimited by matching runs of backticks, even
+when they span lines within a paragraph. Skip absolute paths, URI schemes, and
+fragment-only links. To check whether a target exists, strip its fragment and query,
+decode percent escapes, then resolve it from the source file's directory.
+Check files or directories.
+Write one JSON object to result with exactly two keys: checked, the number of
+distinct (source, target) pairs checked, and broken, the list of missing pairs
+as objects {"source":"…","target":"…"} sorted by source then by target. Keep
+source paths relative to the repo root and preserve the original target in the
+report. Leave the tracked files in the snapshot as they are.

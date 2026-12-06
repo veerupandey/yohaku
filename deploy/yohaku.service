@@ -1,0 +1,19 @@
+[Unit]
+Description=Yohaku Linux agent worker
+
+[Service]
+Type=notify
+NotifyAccess=main
+Delegate=yes
+StateDirectory=yohaku
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=-%h/.config/yohaku/worker.env
+ExecStart=%h/.local/bin/yohaku serve --state-dir=%S/yohaku
+Restart=on-failure
+RestartSec=2s
+KillMode=mixed
+TimeoutStopSec=10s
+
+[Install]
+WantedBy=default.target
