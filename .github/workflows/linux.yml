@@ -52,9 +52,9 @@ jobs:
       - name: Qualify the packaged worker
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
         run: |
-          if [[ ! -x /usr/bin/pdfinfo || ! -x /usr/bin/pdftoppm ]]; then
+          if [[ ! -x /usr/bin/pdfinfo || ! -x /usr/bin/pdftoppm || ! -x /usr/bin/ffmpeg ]]; then
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends poppler-utils
+            sudo apt-get install -y --no-install-recommends poppler-utils ffmpeg
           fi
           uid=$(id -u)
           export XDG_RUNTIME_DIR="/run/user/$uid"
