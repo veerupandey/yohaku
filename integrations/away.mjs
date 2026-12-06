@@ -416,7 +416,7 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
     const retrieve = "Full result: yohaku artifact " + run.id;
     if (channel === "telegram") {
       const { content, file } = artifactFormat(bytes);
-      if (file) return { text: "Here’s the finished file.", file };
+      if (file) return { text: run.request?.input_run ? "Here’s the updated file." : "Here’s the finished file.", file };
       return includeRunId ? heading + "\n\n" + content : content;
     }
     let result;

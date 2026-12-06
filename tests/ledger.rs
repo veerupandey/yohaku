@@ -21,6 +21,7 @@ fn fixture_request() -> StartRequest {
         mcp_defaults: false,
         mcp_fingerprint: None,
         review_source: None,
+        input_run: None,
     }
 }
 

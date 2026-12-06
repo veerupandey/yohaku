@@ -316,6 +316,23 @@ impl Ledger {
             .unwrap_or_default())
     }
 
+    pub fn latest_chat_result(&self, session: &str) -> Result<Option<String>> {
+        Ok(self
+            .connection()?
+            .query_row(
+                "SELECT r.id FROM runs r JOIN (
+                SELECT run_id FROM chat_sessions WHERE id=?1
+                UNION SELECT run_id FROM chat_turn_execution WHERE session_id=?1
+                UNION SELECT run_id FROM events WHERE kind='admitted'
+                    AND json_extract(data, '$.chat_session')=?1
+             ) chat_runs ON chat_runs.run_id=r.id
+             WHERE json_extract(r.record, '$.phase')='succeeded' ORDER BY r.rowid DESC LIMIT 1",
+                [session],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn finish_chat_turn(
         &self,
         session: &str,

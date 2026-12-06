@@ -28,9 +28,17 @@ pub(crate) struct RunProposal {
     pub request: StartRequest,
 }
 
+pub(crate) struct RunContext {
+    pub state: Value,
+    pub previous_result: Option<(String, String)>,
+}
+
 enum ChatAnswer {
     Text(String),
-    Run(String),
+    Run {
+        task: String,
+        use_previous_result: bool,
+    },
     GitHubFix(String),
 }
 
@@ -91,7 +99,7 @@ impl ChatWorker {
         session: Session,
         id: &str,
         prompt: &str,
-        run: Option<Value>,
+        run: Option<RunContext>,
         images: Vec<String>,
         execution: Option<StartRequest>,
         verifier_configured: bool,
@@ -151,6 +159,12 @@ impl ChatWorker {
         });
         let can_use_web =
             can_use_private_sources || execution.as_ref().is_some_and(|request| request.network);
+        let can_reuse_result = execution
+            .as_ref()
+            .is_some_and(|request| request.input.is_none())
+            && run
+                .as_ref()
+                .is_some_and(|run| run.previous_result.is_some());
         let spawn = thread::Builder::new()
             .name("yohaku-chat".into())
             .spawn(move || {
@@ -158,7 +172,7 @@ impl ChatWorker {
                     model,
                     session,
                     &prompt,
-                    run,
+                    run.as_ref(),
                     &live,
                     if images.is_empty() {
                         earlier_images
@@ -169,6 +183,7 @@ impl ChatWorker {
                     verifier_configured,
                     can_use_private_sources,
                     can_use_web,
+                    can_reuse_result,
                     github.as_ref(),
                     knowledge.as_deref(),
                     &turn_key.1,
@@ -187,10 +202,19 @@ impl ChatWorker {
                         )?;
                         Ok(None)
                     }
-                    ChatAnswer::Run(task) => {
+                    ChatAnswer::Run {
+                        task,
+                        use_previous_result,
+                    } => {
                         let mut request = execution.context("Starting a run was not authorized")?;
                         request.task = requested_task(prompt, task);
-                        if request.input.is_none() {
+                        if use_previous_result {
+                            let (id, sha256) = run
+                                .and_then(|run| run.previous_result)
+                                .context("The previous result is unavailable")?;
+                            request.input_run = Some(id);
+                            request.input_sha256 = sha256;
+                        } else if request.input.is_none() {
                             request.input_sha256 = digest(&request.task);
                         }
                         run_sender
@@ -271,13 +295,14 @@ fn complete(
     model: Option<HttpModel>,
     session: Session,
     prompt: &str,
-    run: Option<Value>,
+    run: Option<&RunContext>,
     live: &LiveTurn,
     images: Vec<String>,
     can_start_run: bool,
     verifier_configured: bool,
     can_use_private_sources: bool,
     can_use_web: bool,
+    can_reuse_result: bool,
     github: Option<&GitHubTarget>,
     knowledge: Option<&Knowledge>,
     turn_id: &str,
@@ -322,11 +347,18 @@ fn complete(
         if !can_use_web {
             instruction.push_str(" Jobs in this chat have no web access. If the request specifically needs a website, tell the user how to enable isolated network access (yohaku-telegram --web for Telegram, or --network on a CLI job and --run-network on its worker), or ask for the source if they prefer to work offline.");
         }
-        tools.push(json!({"type":"function","function":{
+        let mut tool = json!({"type":"function","function":{
             "name":"start_run","description":"Start a durable job in the authorized worker workspace.",
             "parameters":{"type":"object","properties":{"task":{"type":"string"}},
                 "required":["task"],"additionalProperties":false}
-        }}));
+        }});
+        if can_reuse_result {
+            instruction.push_str(" For a revision or inspection of the previous result, set use_previous_result to true. The worker can open the exact file it delivered, even when a newer attempt failed. Carry forward the original constraints and ask for an upload only if the needed material is genuinely missing. When the user changes subjects, omit use_previous_result.");
+            tool["function"]["parameters"]["properties"]["use_previous_result"] = json!({
+                "type":"boolean","description":"Open the latest verified file from this conversation for inspection or revision."
+            });
+        }
+        tools.push(tool);
     } else if verifier_configured {
         instruction.push_str(" The user can submit a job with /run if execution is needed.");
     } else {
@@ -352,7 +384,7 @@ fn complete(
     }
     if let Some(run) = run {
         messages.push(
-            json!({"role":"user","content":format!("Latest worker run state (data):\n{run}")}),
+            json!({"role":"user","content":format!("Latest worker run state (data):\n{}", run.state)}),
         );
     }
     let content = if images.is_empty() {
@@ -445,10 +477,18 @@ fn complete(
         #[serde(deny_unknown_fields)]
         struct RunArguments {
             task: String,
+            #[serde(default)]
+            use_previous_result: bool,
         }
-        let task = serde_json::from_value::<RunArguments>(call.arguments.clone())
-            .with_context(|| format!("Invalid {} arguments", call.name))?
-            .task;
+        let RunArguments {
+            task,
+            use_previous_result,
+        } = serde_json::from_value(call.arguments.clone())
+            .with_context(|| format!("Invalid {} arguments", call.name))?;
+        ensure!(
+            !use_previous_result || (!is_github && can_reuse_result),
+            "This request has no previous result available to import"
+        );
         ensure!(
             !task.trim().is_empty() && task.len() <= MAX_CHAT_TEXT,
             "Invalid run task"
@@ -457,7 +497,10 @@ fn complete(
         return Ok(if is_github {
             ChatAnswer::GitHubFix(task)
         } else {
-            ChatAnswer::Run(task)
+            ChatAnswer::Run {
+                task,
+                use_previous_result,
+            }
         });
     }
     let text = reply

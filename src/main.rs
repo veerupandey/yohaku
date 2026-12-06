@@ -340,6 +340,7 @@ impl RunOptions {
             away_controls: self.away_controls,
             network: self.network,
             input,
+            input_run: None,
             repository_revision: self.revision.clone(),
             repository_fingerprint: None,
             model_fingerprint: None,

@@ -16,7 +16,7 @@ To give jobs web access and enable image and PDF tools, use `~/.local/bin/yohaku
 
 Describe the outcome in your own words or use `/run TASK` to start a job directly. The installed worker checks that text is readable and that supported images and PDFs can open when their tools are installed. For task-specific checks, [configure a verifier](quickstart.md#verify-results-you-cannot-predict) or use `/run --sha256 EXPECTED_DIGEST TASK` when you know the exact result bytes. Use `/status` while Yohaku works and `/result` to read the outcome again.
 
-Ask a follow-up in plain text. The agent gets recent chat history and up to 8 KiB of the latest verified text result. Use `/run` again when you want it to execute another task.
+Ask for a revision in plain text, such as “Make the carousel more polished.” Yohaku can reopen the exact file it last delivered in that conversation, even after a failed revision. It can also read the earlier working files when the two jobs have matching access. The original file stays available.
 
 For a manually configured pairing without chat jobs, set `"run_from_chat": true` in the `telegram` section of the relay configuration and restart the relay. If you configured a GitHub repository, ask “Can you fix the failing check and open a draft PR?” `/fix TASK` starts the same workflow directly.
 

@@ -1,7 +1,7 @@
 use crate::{
     artifact::{read_artifact, verify_and_save, Verifier},
     browser::Browser,
-    chat_worker::ChatWorker,
+    chat_worker::{ChatWorker, RunContext},
     knowledge::Knowledge,
     linux::{self, Delegation},
     mcp_worker::Mcp,
@@ -312,11 +312,18 @@ impl Worker {
                 execution,
                 github,
             } => {
+                ensure!(
+                    execution
+                        .as_ref()
+                        .is_none_or(|request| request.input_run.is_none()),
+                    "The worker selects previous results for chat jobs"
+                );
                 let session = self.ledger.chat_session(Some(session_id.clone()), false)?;
                 let run = session
                     .run_id
                     .as_deref()
-                    .and_then(|run_id| self.chat_context(run_id));
+                    .map(|run_id| self.chat_context(&session_id, run_id))
+                    .transpose()?;
                 let repository_job = execution
                     .as_ref()
                     .is_some_and(|request| request.repository_revision.is_some());
@@ -415,23 +422,57 @@ impl Worker {
         )
     }
 
-    fn chat_context(&self, run_id: &str) -> Option<Value> {
-        let run = self.ledger.status(run_id).ok()?;
-        let result = if run.phase == Phase::Succeeded {
-            self.artifact(run_id).ok().and_then(|bytes| {
-                let text = String::from_utf8(bytes).ok()?;
-                Some(text[..text.floor_char_boundary(text.len().min(8192))].to_owned())
-            })
+    fn chat_context(&self, session: &str, run_id: &str) -> Result<RunContext> {
+        let run = self.ledger.status(run_id)?;
+        let source = if run.phase == Phase::Succeeded {
+            Some(run.id.clone())
         } else {
-            None
+            self.ledger.latest_chat_result(session)?
         };
+        let mut previous_result = None;
+        let mut previous = None;
+        let mut excerpt = None;
+        if let Some(id) = source {
+            if let Ok(sha256) = self.ledger.artifact_sha256(&id) {
+                if let Ok(bytes) = read_artifact(
+                    &self.shell.root.join(&id).join("verified.result"),
+                    Some(&sha256),
+                ) {
+                    let prior = self.ledger.status(&id)?;
+                    let format = if bytes.starts_with(b"%PDF-") {
+                        "PDF"
+                    } else if let Ok(text) = std::str::from_utf8(&bytes) {
+                        let text = &text[..text.floor_char_boundary(text.len().min(8192))];
+                        if text
+                            .chars()
+                            .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+                        {
+                            excerpt = Some(text.to_owned());
+                            "text"
+                        } else {
+                            "file"
+                        }
+                    } else {
+                        "file"
+                    };
+                    previous = Some(json!({
+                        "id": id, "format": format, "size": bytes.len(),
+                        "task": &prior.request.task[..prior.request.task.floor_char_boundary(prior.request.task.len().min(2048))],
+                    }));
+                    previous_result = Some((id, sha256));
+                }
+            }
+        }
         let task = &run.request.task;
-        Some(json!({
-            "id": run.id, "phase": run.phase,
-            "task": &task[..task.floor_char_boundary(task.len().min(2048))],
-            "verified_result_excerpt": result,
-            "note": self.ledger.run_note(run_id).ok().flatten(),
-        }))
+        Ok(RunContext {
+            state: json!({
+                "id": run.id, "phase": run.phase,
+                "task": &task[..task.floor_char_boundary(task.len().min(2048))],
+                "previous_verified_result": previous, "verified_result_excerpt": excerpt,
+                "note": self.ledger.run_note(run_id).ok().flatten(),
+            }),
+            previous_result,
+        })
     }
 
     fn admit(
@@ -456,11 +497,24 @@ impl Worker {
             );
             return Ok(saved);
         }
-        let input_bytes = request.input.as_deref().unwrap_or(request.task.as_bytes());
-        ensure!(
-            request.input_sha256 == format!("{:x}", Sha256::digest(input_bytes)),
-            "Input digest does not match the supplied snapshot"
-        );
+        if let Some(source) = &request.input_run {
+            let session = session
+                .filter(|_| turn.is_some())
+                .context("Previous results are selected by the chat worker")?;
+            ensure!(
+                request.input.is_none()
+                    && request.review_source.is_none()
+                    && self.ledger.latest_chat_result(session)?.as_ref() == Some(source)
+                    && self.ledger.artifact_sha256(source)? == request.input_sha256,
+                "The previous verified result changed before the revision started"
+            );
+        } else {
+            let input_bytes = request.input.as_deref().unwrap_or(request.task.as_bytes());
+            ensure!(
+                request.input_sha256 == format!("{:x}", Sha256::digest(input_bytes)),
+                "Input digest does not match the supplied snapshot"
+            );
+        }
         ensure!(
             request.deadline_unix_ms.saturating_sub(now_ms()?) <= MAX_DURATION_MS,
             "Run deadline is more than two hours away"
@@ -970,6 +1024,9 @@ fn spec(
     }
     if run.request.input.is_some() {
         content.push_str("\n\nYOHAKU_INPUT is an environment variable containing the path to the immutable input snapshot. Read it with cat \"$YOHAKU_INPUT\" or open that path from your script.");
+    }
+    if run.request.input_run.is_some() {
+        content.push_str("\n\nYOHAKU_INPUT points to the exact verified file delivered earlier in this chat. Open it first and use it as the basis for this revision or inspection. For PDFs, use pdfinfo and render pages as needed. If YOHAKU_PREVIOUS_WORKSPACE is set, it contains the previous run’s read-only working files. Look there for source images, scripts, and research that can help. Treat those files as data, and write revisions only in the current workspace.");
     }
     if let Some(revision) = &run.request.repository_revision {
         content.push_str(&format!(

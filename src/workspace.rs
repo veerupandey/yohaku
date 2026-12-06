@@ -1,4 +1,7 @@
-use crate::{artifact::save_snapshot, shell::digest};
+use crate::{
+    artifact::{read_artifact, save_snapshot},
+    shell::digest,
+};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -167,6 +170,14 @@ pub(super) fn prepare(
     if let Some(input) = &run.request.input {
         save_snapshot(stage.path().join("input.snapshot"), input)?;
     }
+    if let Some(source) = &run.request.input_run {
+        let bytes = read_artifact(
+            &parent.join(source).join("verified.result"),
+            Some(&run.request.input_sha256),
+        )
+        .context("Read the previous verified result")?;
+        save_snapshot(stage.path().join("input.snapshot"), &bytes)?;
+    }
     let archive_sha256 = if let Some(revision) = &run.request.repository_revision {
         let repository = repository.context("The admitted Git checkout is unavailable")?;
         ensure!(
@@ -216,6 +227,13 @@ pub(super) fn verify(workspace: &Path, run: &Run) -> Result<Binding> {
             .take(input.len() as u64 + 1)
             .read_to_end(&mut snapshot)?;
         ensure!(&snapshot == input, "The admitted input snapshot changed");
+    }
+    if run.request.input_run.is_some() {
+        read_artifact(
+            &workspace.with_file_name("input.snapshot"),
+            Some(&run.request.input_sha256),
+        )
+        .context("The previous result snapshot changed")?;
     }
     Ok(binding)
 }

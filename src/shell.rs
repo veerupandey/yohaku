@@ -171,6 +171,24 @@ impl Shell {
         ReadWorkspace::new(&workspace)
     }
 
+    fn previous_workspace(&self, run: &Run) -> Option<PathBuf> {
+        let source = self.ledger.status(run.request.input_run.as_deref()?).ok()?;
+        let old = &source.request;
+        let current = &run.request;
+        if source.phase != Phase::Succeeded
+            || old.repository_revision != current.repository_revision
+            || old.repository_fingerprint != current.repository_fingerprint
+            || old.browser_grant != current.browser_grant
+            || old.mcp_fingerprint != current.mcp_fingerprint
+            || (!old.network && current.network)
+        {
+            return None;
+        }
+        let workspace = self.workspace(&source);
+        workspace::verify(&workspace, &source).ok()?;
+        Some(workspace)
+    }
+
     fn command(
         &self,
         run: &Run,
@@ -193,14 +211,13 @@ impl Shell {
             reads.push(socket.clone());
             reads.extend(self.browser_client.iter().cloned());
         }
-        let input = run
-            .request
-            .input
-            .as_ref()
-            .map(|_| self.workspace(run).with_file_name("input.snapshot"));
+        let input = (run.request.input.is_some() || run.request.input_run.is_some())
+            .then(|| self.workspace(run).with_file_name("input.snapshot"));
         if let Some(path) = &input {
             reads.push(path.clone());
         }
+        let previous = self.previous_workspace(run);
+        reads.extend(previous.iter().cloned());
         ensure!(
             !run.request.network || self.network_available,
             "The worker's requested network namespace is unavailable"
@@ -220,6 +237,9 @@ impl Shell {
         }
         if let Some(path) = input {
             command.env("YOHAKU_INPUT", path);
+        }
+        if let Some(path) = previous {
+            command.env("YOHAKU_PREVIOUS_WORKSPACE", path);
         }
         if let Some(toolchain) = &self.browser_toolchain {
             command.env("YOHAKU_BROWSER_TOOLCHAIN", toolchain);

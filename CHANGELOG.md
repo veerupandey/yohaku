@@ -8,6 +8,7 @@
 - Ask for a text deliverable in a new Telegram pairing and get the result back in the same chat. Pair with `yohaku-telegram --web` for website research and images or PDFs.
 - The relay retries Telegram rate limits and connection failures known to occur before sending. GitHub fixes can start from shallow checkouts.
 - The installer shows how to load the upgraded worker and Telegram relay with a single restart command.
+- Ask for edits to a file or carousel in the same conversation. Yohaku reopens the last verified result and can reuse its working files.
 
 ## 0.1.0
 

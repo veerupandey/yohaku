@@ -69,11 +69,14 @@ try {
       chat: { id: 42, type: "private" }, text: prompt } }),
   });
   assert.equal(response.status, 200);
+  // The fixture writes the draft receipt before the publisher records its retry.
+  const awaitingRetry = db.prepare("SELECT 1 FROM github_fixes WHERE retry_after > ?");
   for (let attempt = 0; attempt < 240; ++attempt) {
     await service.publish();
     if ((stage === "correct" && replies.length) || (stage === "carousel" && album) ||
         (stage === "first" && replies.some((text) => text.startsWith("## Shipment checklist"))) ||
-        (stage === "create" && existsSync(receipt)) || (stage === "recover" && replies.some((text) => text.includes(url)))) {
+        (stage === "create" && existsSync(receipt) && awaitingRetry.get(Date.now())) ||
+        (stage === "recover" && replies.some((text) => text.includes(url)))) {
       await service.publish();
       console.log(JSON.stringify({ replies, album }));
       process.exitCode = 0;

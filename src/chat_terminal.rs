@@ -668,6 +668,12 @@ impl Terminal {
                 request.input_sha256
             ));
         }
+        if let Some(source) = &request.input_run {
+            self.line(&format!(
+                "Previous result: {source} (sha256 {})",
+                request.input_sha256
+            ));
+        }
         if let Some(revision) = &request.repository_revision {
             self.line(&format!("Git revision: {revision}"));
         }

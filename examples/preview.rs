@@ -44,6 +44,7 @@ fn main() -> Result<()> {
                 mcp_defaults: false,
                 mcp_fingerprint: None,
                 review_source: None,
+                input_run: None,
             },
         )?;
         println!("{}", run.id);

@@ -42,6 +42,8 @@ pub struct StartRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_fingerprint: Option<String>,
@@ -251,6 +253,13 @@ impl Ledger {
             "Imported input exceeds 48 KiB"
         );
         ensure!(
+            request.input_run.as_ref().is_none_or(|source| {
+                request.input.is_none()
+                    && Uuid::parse_str(source).is_ok_and(|id| id.to_string() == *source)
+            }),
+            "Invalid previous result reference"
+        );
+        ensure!(
             now_ms()? < request.deadline_unix_ms,
             "The run deadline has elapsed"
         );
@@ -265,7 +274,12 @@ impl Ledger {
             "INSERT INTO runs VALUES (?1,?2,?3)",
             params![run.id, request_key, serde_json::to_string(&run)?],
         )?;
-        event(&tx, &run.id, "admitted", json!({"phase": run.phase}))?;
+        event(
+            &tx,
+            &run.id,
+            "admitted",
+            json!({"phase": run.phase, "chat_session": session}),
+        )?;
         if let Some(session) = session {
             tx.execute(
                 "UPDATE chat_sessions SET run_id=?2 WHERE id=?1",
