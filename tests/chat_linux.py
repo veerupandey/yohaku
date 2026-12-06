@@ -51,6 +51,9 @@ FOLLOW_UP_ANSWER = "The saved answer was included."
 ARTIFACT = b"verified run fixture"
 RESULT_QUESTION = "What did the last run produce?"
 RESULT_ANSWER = "It produced the verified run fixture."
+NOTIFY_PROMPT = "Please let me know when you’re ready."
+NOTIFY_PENDING = "I’ll send it here when it’s ready."
+NOTIFY_SENT = "Telegram already has the result."
 IMAGE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/a49ZigAAAABJRU5ErkJggg=="
 IMAGE_PROMPT = "What was attached here?"
 IMAGE_FOLLOW_UP = "Does the same attachment remain available?"
@@ -418,6 +421,15 @@ def provider(gate, requests, specialist_finish, specialist_stop):
                 assert context["phase"] == "succeeded", context
                 assert context["verified_result_excerpt"] == ARTIFACT.decode(), context
                 self.json_reply({"role": "assistant", "content": RESULT_ANSWER})
+            elif prompt == NOTIFY_PROMPT:
+                instruction = messages[0]["content"]
+                if "relay is watching the current job" in instruction:
+                    answer = NOTIFY_PENDING
+                elif "Telegram accepted the current job's outcome" in instruction:
+                    answer = NOTIFY_SENT
+                else:
+                    raise AssertionError(instruction)
+                self.json_reply({"role": "assistant", "content": answer})
             elif prompt == GITHUB_TASK:
                 tools = body.get("tools", [])
                 if tools:
@@ -761,6 +773,10 @@ def exercise(binary, cgroup, root):
         wait_for(lambda: rpc("status", run_id=first_run)["phase"] == "succeeded",
                  "The /run job did not produce the verified fixture result")
         assert call("artifact", first_run).stdout.encode() == ARTIFACT
+        rpc("chat_say", session_id=SESSION, turn_id="delivery-confirmed", prompt=NOTIFY_PROMPT,
+            telegram_delivery={"run_id": first_run, "state": "sent"})
+        wait_for(lambda: rpc("chat_reply", session_id=SESSION, turn_id="delivery-confirmed")["reply"] == NOTIFY_SENT,
+                 "The chat model did not receive the confirmed Telegram delivery")
         result = call("chat", "--last", input="/result\n/detach\n").stdout
         assert result.count(ARTIFACT.decode()) >= 2, result
         rpc("chat_say", session_id=SESSION, turn_id="ask-about-run", prompt=RESULT_QUESTION)
@@ -830,6 +846,10 @@ def exercise(binary, cgroup, root):
         assert run_id in resumed and "running" in resumed.lower(), resumed
         assert str(len(data)) in resumed and admission["request"]["input_sha256"] in resumed, resumed
         assert rpc("status", run_id=run_id)["phase"] == "running"
+        rpc("chat_say", session_id=SESSION, turn_id="delivery-pending", prompt=NOTIFY_PROMPT,
+            telegram_delivery={"run_id": run_id, "state": "pending"})
+        wait_for(lambda: rpc("chat_reply", session_id=SESSION, turn_id="delivery-pending")["reply"] == NOTIFY_PENDING,
+                 "The chat model did not receive the scheduled Telegram delivery")
         stopped = call("chat", "--resume", SESSION, input="/stop\n/detach\n").stdout
         assert run_id in stopped, stopped
         wait_for(lambda: rpc("status", run_id=run_id)["phase"] == "stopped", "Run did not stop")

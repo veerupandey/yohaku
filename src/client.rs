@@ -41,6 +41,8 @@ pub enum Command {
         execution: Option<StartRequest>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         github: Option<GitHubTarget>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        telegram_delivery: Option<crate::chat::TelegramDelivery>,
     },
     ChatReply {
         session_id: String,
@@ -162,6 +164,7 @@ impl Client {
             images: images.to_vec(),
             execution,
             github: None,
+            telegram_delivery: None,
         })
     }
 

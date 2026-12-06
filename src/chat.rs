@@ -46,6 +46,21 @@ pub struct GitHubFix {
     pub task: String,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TelegramDelivery {
+    pub run_id: Option<String>,
+    pub state: TelegramDeliveryState,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramDeliveryState {
+    Automatic,
+    Pending,
+    Sent,
+    Unconfirmed,
+}
+
 impl Turn {
     pub fn pending(&self) -> bool {
         self.reply.is_none() && self.error.is_none()

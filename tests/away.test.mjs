@@ -380,13 +380,21 @@ test("A paired Telegram request can start a job in chat and deliver it after a r
     run_max_model_calls: 44,
     telegram: { owner: 42, chat: 42, webhook_secret: "t".repeat(32), run_from_chat: true } };
   const prompt = "Could you check bareandfair.ca and make a five-slide ad for the saffron oil?";
+  const notify = "Please let me know when you’re ready.";
   const replies = [];
+  const replyTargets = [];
   let phase = "running";
   const worker = async (command) => {
     switch (command.action) {
       case "pending_reviews": return [];
       case "chat_say":
+        if (command.prompt === notify) {
+          assert.deepEqual(command.telegram_delivery, { run_id: "natural-1",
+            state: phase === "succeeded" ? "sent" : "pending" });
+          return { reply: phase === "succeeded" ? "I’ve already sent it here." : "I’ll send it here when it’s ready." };
+        }
         assert.equal(command.prompt, prompt);
+        assert.deepEqual(command.telegram_delivery, { state: "automatic" });
         assert.equal(command.execution.task, prompt);
         assert.equal(command.execution.network, true);
         assert.equal(command.execution.max_model_calls, 44);
@@ -402,9 +410,10 @@ test("A paired Telegram request can start a job in chat and deliver it after a r
   async function launch() {
     const db = new DatabaseSync(join(root, "away.sqlite"));
     const service = awayService(config, db, worker, {
-      async chatReply(channel, key, reply) {
+      async chatReply(channel, key, reply, file, replyTo) {
         assert.equal(channel, "telegram");
         replies.push(reply);
+        replyTargets.push(replyTo);
       },
     });
     service.server.listen(0, "127.0.0.1");
@@ -412,6 +421,8 @@ test("A paired Telegram request can start a job in chat and deliver it after a r
     const url = "http://127.0.0.1:" + service.server.address().port + "/telegram";
     return {
       publish: service.publish,
+      recordOtherDelivery: () => db.prepare(`INSERT INTO chat_inbox
+        (key,channel,session,text,deadline,run_id,state) VALUES ('other','telegram','work','',0,'other-run','sent')`).run(),
       send: (text = prompt, id = 1) => fetch(url, { method: "POST",
         headers: { "X-Telegram-Bot-Api-Secret-Token": config.telegram.webhook_secret },
         body: JSON.stringify({ message: { message_id: id, from: { id: 42 },
@@ -430,11 +441,20 @@ test("A paired Telegram request can start a job in chat and deliver it after a r
     service = await launch();
     await service.publish();
     assert.deepEqual(replies, ["I’ll get started and send the result here."]);
+    assert.equal((await service.send(notify, 2)).status, 200);
+    await service.publish();
+    assert.equal(replies.at(-1), "I’ll send it here when it’s ready.");
     phase = "succeeded";
     await service.publish();
     await service.publish();
-    assert.deepEqual(replies, ["I’ll get started and send the result here.", "The carousel is ready."]);
-    assert.equal((await service.send("/result", 2)).status, 200);
+    assert.deepEqual(replies, ["I’ll get started and send the result here.", "I’ll send it here when it’s ready.",
+      "The carousel is ready."]);
+    assert.equal(replyTargets.at(-1), 1);
+    service.recordOtherDelivery();
+    assert.equal((await service.send(notify, 3)).status, 200);
+    await service.publish();
+    assert.equal(replies.at(-1), "I’ve already sent it here.");
+    assert.equal((await service.send("/result", 4)).status, 200);
     await service.publish();
     assert.equal(replies.at(-1), "Run natural-1 · verified\n\nThe carousel is ready.");
   } finally {
@@ -475,6 +495,7 @@ test("Telegram retries a deferred result after restart and fences an unconfirmed
     switch (action) {
       case "pending_reviews": return [];
       case "chat_say": return prompt === "Make a brief" ? { run_id: "brief" } : { reply: "A later reply." };
+      case "chat_open": return { run_id: "brief" };
       case "status": return { id: "brief", phase: "succeeded" };
       case "artifact": return Buffer.from("Here’s your finished brief.");
       default: assert.fail(`Unexpected worker call ${action}`);

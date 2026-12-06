@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use yohaku::{
-    chat::{GitHubFix, GitHubTarget, Session, Turn, MAX_CHAT_TEXT},
+    chat::{GitHubFix, GitHubTarget, Session, TelegramDeliveryState, Turn, MAX_CHAT_TEXT},
     ledger::{Ledger, StartRequest},
 };
 
@@ -107,6 +107,7 @@ impl ChatWorker {
         verifier_configured: bool,
         shared_mcp: bool,
         github: Option<GitHubTarget>,
+        delivery: Option<TelegramDeliveryState>,
     ) -> Result<()> {
         ensure!(
             self.fixture || self.model.is_some(),
@@ -184,6 +185,7 @@ impl ChatWorker {
                     can_use_web,
                     can_reuse_result,
                     github.as_ref(),
+                    delivery,
                     knowledge.as_deref(),
                     &turn_key.1,
                 )
@@ -337,6 +339,7 @@ fn complete(
     can_use_web: bool,
     can_reuse_result: bool,
     github: Option<&GitHubTarget>,
+    delivery: Option<TelegramDeliveryState>,
     knowledge: Option<&Knowledge>,
     turn_id: &str,
 ) -> Result<ChatAnswer> {
@@ -357,6 +360,15 @@ fn complete(
     let mut instruction = String::from(
         "You are Yohaku's chat assistant. Answer directly in natural language. Use simple formatting and human-readable labels instead of a JSON response envelope. Keep the user's actual constraints when revising. Images belong to the user message that contains them. Never describe an earlier image or video frame as a new upload. Worker notes describe past outcomes and may be mistaken. Never turn a past failure note or assistant suggestion into a requirement. On a retry, use the user's actual brief and available files.",
     );
+    if let Some(delivery) = delivery {
+        instruction.push_str(" This Telegram relay can automatically send a watched job's outcome in this chat, even when the user leaves. Use the current delivery state below when asked about a notification. Ignore any earlier reply that claimed the bot cannot send updates.");
+        instruction.push_str(match delivery {
+            TelegramDeliveryState::Automatic => " The relay has no confirmed delivery state for the current job. Explain the channel's automatic delivery without promising a specific notification.",
+            TelegramDeliveryState::Pending => " The relay is watching the current job and will post its outcome here when ready. Confirm that the user can wait for the message without checking back. A request to notify them is a status question, not a new job.",
+            TelegramDeliveryState::Sent => " Telegram accepted the current job's outcome in this chat. If asked about its notification, tell the user the outcome has already been sent. Use a general description such as 'the result' for how it was delivered.",
+            TelegramDeliveryState::Unconfirmed => " Telegram did not confirm the current job's delivery. If asked about it, explain that the delivery is unconfirmed and the user can retrieve the outcome with /result.",
+        });
+    }
     let mut tools = Vec::new();
     let session_id = session.id.clone();
     if let Some(knowledge) = knowledge {

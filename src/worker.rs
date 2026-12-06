@@ -38,6 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 use yohaku::{
+    chat::TelegramDeliveryState,
     client::{read_message, write_message, Command, Reply, MAX_REPLY, MAX_REQUEST},
     ledger::{now_ms, Ledger, Phase, Run, MAX_ARTIFACT_BYTES},
 };
@@ -311,6 +312,7 @@ impl Worker {
                 images,
                 execution,
                 github,
+                telegram_delivery,
             } => {
                 ensure!(
                     execution
@@ -328,6 +330,13 @@ impl Worker {
                 let repository_job = execution
                     .as_ref()
                     .is_some_and(|request| request.repository_revision.is_some());
+                let delivery = telegram_delivery.map(|delivery| {
+                    if delivery.run_id.is_some() && delivery.run_id == session.run_id {
+                        delivery.state
+                    } else {
+                        TelegramDeliveryState::Automatic
+                    }
+                });
                 self.chat.start(
                     &self.ledger,
                     session,
@@ -341,6 +350,7 @@ impl Worker {
                     github.filter(|_| {
                         self.repository.is_some() && self.shell.verifier_for(true).is_some()
                     }),
+                    delivery,
                 )?;
                 json!(self.chat.reply(&self.ledger, &session_id, &turn_id)?)
             }
