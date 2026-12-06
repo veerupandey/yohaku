@@ -125,9 +125,12 @@ if [[ -L $state ]]; then
     printf 'Yohaku requires a private state directory. Inspect the existing symlink at %s before reinstalling.\n' "$state" >&2
     exit 1
 fi
-restart_required=false
-if systemctl --user is-active --quiet yohaku.service && ! cmp -s -- "$worker" "$bin/yohaku"; then
-    restart_required=true
+restart_units=()
+if systemctl --user is-active --quiet yohaku.service; then
+    restart_units+=(yohaku.service)
+fi
+if systemctl --user is-active --quiet yohaku-away.service; then
+    restart_units+=(yohaku-away.service)
 fi
 install -d -m 700 -- "$state"
 install_local 755 "$worker" "$bin/yohaku"
@@ -138,6 +141,7 @@ install_local 755 "$release/repo-audit.sh" "$bin/yohaku-audit"
 install_local 755 "$release/telegram-setup.sh" "$bin/yohaku-telegram"
 install_local 755 "$release/github-patch.sh" "$share/github-patch.sh"
 install_local 755 "$release/media-verifier.sh" "$share/media-verifier.sh"
+install_local 755 "$release/result-verifier.py" "$share/result-verifier.py"
 for module in away telegram-chat github-fix; do
     install_local 644 "$release/integrations/$module.mjs" "$share/integrations/$module.mjs"
 done
@@ -163,6 +167,6 @@ fi
 if [[ $(command -v yohaku || true) != "$bin/yohaku" ]]; then
     printf '%s\n' 'To use yohaku by name in this shell, run: export PATH="$HOME/.local/bin:$PATH"'
 fi
-if "$restart_required"; then
-    printf '%s\n' 'After your active jobs finish, load the new worker with: systemctl --user restart yohaku.service'
+if (( ${#restart_units[@]} )); then
+    printf 'When your jobs finish, load the upgrade with: systemctl --user restart %s\n' "${restart_units[*]}"
 fi

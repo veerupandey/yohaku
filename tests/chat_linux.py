@@ -11,6 +11,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import shlex
 import socket
 import sqlite3
 import struct
@@ -67,6 +68,14 @@ MCP_SLOW = "Record a fixture entry with a slow reply"
 MCP_HTTP = "Check the label from my HTTP MCP fixture"
 MCP_UNSCOPED = "Please report what tools are available without an MCP grant"
 MCP_RESULT = b"fixture MCP label"
+KEEP_STYLE = "Remember plum frames for my carousels"
+CORRECT_STYLE = "Use gold frames for my carousels from now on"
+FIRST_TELEGRAM_TASK = "Create a short checklist for getting a shipment ready."
+FIRST_TELEGRAM_RESULT = "## Shipment checklist\n- Check the address\n- Pack and label the box"
+CAROUSEL_TASK = "Make a five-slide carousel for this release"
+KEEP_CHECK = "Remember that notes.txt should read Release ready for owner/fixture"
+DRAFT_TASK = "Fix the release check and send me the draft PR"
+LESSON = "Use the carousel PDF subject marker so Telegram renders individual slides."
 MCP_SERVER = '''
 import json
 import sys
@@ -109,6 +118,111 @@ def wait_for(predicate, description, timeout=10):
             return found
         time.sleep(0.04)
     raise AssertionError(description)
+
+
+def carousel_pdf():
+    pages = " ".join(f"{3 + i} 0 R" for i in range(5))
+    objects = ["<< /Type /Catalog /Pages 2 0 R >>",
+               f"<< /Type /Pages /Kids [{pages}] /Count 5 >>"]
+    objects += [f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 120] /Contents {i + 8} 0 R >>"
+                for i in range(5)]
+    for i in range(5):
+        content = f"0.85 {0.60 + i / 25:.2f} 0.16 rg 0 0 100 120 re f\n"
+        objects.append(f"<< /Length {len(content)} >>\nstream\n{content}endstream")
+    objects.append("<< /Subject (Yohaku image carousel) >>")
+    pdf = "%PDF-1.4\n"
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(f"{len(pdf):010} 00000 n \n")
+        pdf += f"{i} 0 obj\n{obj}\nendobj\n"
+    return pdf + (f"xref\n0 14\n0000000000 65535 f \n{''.join(offsets)}trailer\n"
+                  f"<< /Size 14 /Root 1 0 R /Info 13 0 R >>\nstartxref\n{len(pdf)}\n%%EOF\n")
+
+
+def knowledge_turn(prompt, messages, names, reply):
+    results = [message["content"] for message in messages if message["role"] == "tool"]
+
+    def call(name, /, **args):
+        assert name in names, (name, names)
+        reply({"role": "assistant", "content": None, "tool_calls": [{
+            "id": f"knowledge-{len(results)}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }]})
+
+    def done(text):
+        reply({"role": "assistant", "content": text})
+
+    if prompt == FIRST_TELEGRAM_TASK:
+        if "start_run" in names:
+            assert "no web access" in messages[0]["content"]
+            call("start_run", task=prompt)
+        else:
+            done(FIRST_TELEGRAM_RESULT)
+    elif prompt in (KEEP_STYLE, KEEP_CHECK):
+        if not results:
+            call("memory_search", query="carousels" if prompt == KEEP_STYLE else "owner/fixture")
+        elif len(results) == 1:
+            name, body = ("carousel-style", "Use plum frames for release carousels.") if prompt == KEEP_STYLE else (
+                "repo-check", "For owner/fixture, notes.txt must read Release ready.")
+            call("memory_put", id=name, body=body, expected_revision=0)
+        else:
+            assert json.loads(results[-1])["value"]["revision"] >= 1, results
+            done("I’ll remember that.")
+    elif prompt == CORRECT_STYLE:
+        if not results:
+            call("memory_put", id="gold-carousel-style", body="Use gold frames.", expected_revision=0)
+        elif len(results) == 1:
+            assert "Search saved notes" in results[0], results
+            call("memory_get", id="carousel-style")
+        elif len(results) == 2:
+            note = json.loads(results[1])["value"]
+            assert "plum frames" in note["body"], results
+            call("memory_put", id="carousel-style", body="Use gold frames for release carousels.",
+                 expected_revision=note["revision"])
+        else:
+            assert "gold frames" in json.loads(results[-1])["value"]["body"], results
+            done("I’ll use gold frames.")
+    elif prompt.startswith("Recall verified lesson "):
+        if not results:
+            call("memory_get", id="workflow-" + prompt.split()[-1])
+        else:
+            assert LESSON in results[-1], results
+            done(LESSON)
+    elif CAROUSEL_TASK in prompt:
+        if "start_run" in names:
+            call("start_run", task=CAROUSEL_TASK)
+        elif not results:
+            assert "mcp_call" in names
+            assert not any(name.startswith("mcp_") and name != "mcp_call" for name in names)
+            call("memory_search", query="carousels")
+        elif len(results) == 1:
+            assert "gold frames" in results[-1] and "plum frames" not in results[-1], results
+            call("discover_capabilities", query="carousel")
+        elif len(results) == 2:
+            skill, = json.loads(results[-1])["skills"]
+            assert skill["name"] == "carousel", skill
+            call("skill_read", name=skill["name"], digest=skill["digest"])
+        elif len(results) == 3:
+            assert "Yohaku image carousel" in results[-1]
+            call("discover_capabilities", query="lookup", kind="mcp")
+        elif len(results) == 4:
+            tool, = json.loads(results[-1])["mcp_tools"]
+            assert tool["server"] == "shared-fixture" and tool["schema"]["parameters"]["type"] == "object", tool
+            call("mcp_call", tool=tool["tool"], arguments={})
+        elif len(results) == 5:
+            assert MCP_RESULT.decode() in results[-1], results
+            call("shell", command=(f"printf %s {shlex.quote(carousel_pdf())} > result\n"
+                 f"printf %s {shlex.quote(LESSON)} > workflow-note.md"), timeout_s=5)
+        else:
+            done("The five slides are ready.")
+    elif DRAFT_TASK in prompt:
+        if "start_github_fix" in names:
+            call("start_github_fix", task=DRAFT_TASK)
+        elif not results:
+            call("memory_get", id="repo-check")
+        else:
+            assert "Release ready" in results[0], results
+            done(PATCH.decode())
 
 
 def provider(gate, requests, specialist_finish, specialist_stop):
@@ -170,6 +284,14 @@ def provider(gate, requests, specialist_finish, specialist_stop):
             ):
                 prompt = SPECIALIST_TASK
             requests[prompt] += 1
+            names = [spec["function"]["name"] for spec in body.get("tools", [])]
+            if prompt in (FIRST_TELEGRAM_TASK, KEEP_STYLE, CORRECT_STYLE, KEEP_CHECK) or prompt.startswith("Recall verified lesson ") or (
+                CAROUSEL_TASK in prompt or DRAFT_TASK in prompt
+            ):
+                return knowledge_turn(prompt, messages, names, self.json_reply)
+            added = {"memory_get", "memory_search", "memory_put", "memory_delete",
+                     "discover_capabilities", "skill_read", "mcp_call"}
+            body["tools"] = [tool for tool in body.get("tools", []) if tool["function"]["name"] not in added]
             if prompt in (PROMPT, CANCEL_PROMPT, TTY_CANCEL_PROMPT):
                 assert body.get("stream") and not body.get("tools")
                 self.send_response(200)
@@ -195,6 +317,7 @@ def provider(gate, requests, specialist_finish, specialist_stop):
                 names = [tool["function"]["name"] for tool in body.get("tools", [])]
                 if names == ["start_run"]:
                     if prompt == AGENT_QUESTION:
+                        assert "no connected private service" in messages[0]["content"]
                         self.json_reply({"role": "assistant", "content": AGENT_ANSWER})
                     else:
                         arguments = {"task": prompt}
@@ -339,6 +462,7 @@ def provider(gate, requests, specialist_finish, specialist_stop):
                 specs = [spec["function"] for spec in body["tools"]]
                 if [spec["name"] for spec in specs] == ["start_run"]:
                     assert prompt == MCP_READ
+                    assert "no connected private service" not in messages[0]["content"]
                     name, arguments = "start_run", {"task": prompt}
                 elif messages[-1]["role"] == "tool":
                     payload = messages[-1]["content"]
@@ -484,6 +608,7 @@ def exercise(binary, cgroup, root):
         "--bearer-token-env", missing_env, "--read-tool", "lookup")
     env = {**os.environ, "YOHAKU_MODEL_NAME": "chat-fixture", "YOHAKU_MODEL_PROTOCOL": "openai_compat",
            "YOHAKU_MODEL_KEY": "local-chat-fixture",
+           "XDG_CONFIG_HOME": str(root / "config"),
            "YOHAKU_MODEL_URL": f"http://127.0.0.1:{model.server_port}/v1/chat/completions"}
     env.pop(missing_env, None)
     workers = []
@@ -857,6 +982,72 @@ def exercise(binary, cgroup, root):
         mcp("remove", "unconfigured")
         assert json.loads(mcp("list")) == []
         print("PASS  Scoped stdio and HTTP tools reach the agent, lost writes are held, and Stop fences new calls.")
+
+        def restart():
+            workers[-1].terminate()
+            workers[-1].wait(timeout=5)
+            start()
+
+        shallow = root / "shallow"
+        subprocess.run(["git", "init", "-q", shallow], check=True)
+        subprocess.run(["git", "-C", shallow, "fetch", "-q", "--depth=1", checkout, revision], check=True)
+        subprocess.run(["git", "-C", shallow, "checkout", "-q", "--detach", "FETCH_HEAD"], check=True)
+
+        def relay(id, stage, prompt):
+            result = subprocess.run(
+                ["node", Path(__file__).with_name("telegram_linux.mjs"), root, path,
+                 shallow, revision, str(id), stage, prompt],
+                capture_output=True, text=True, timeout=25,
+            )
+            assert result.returncode == 0, result
+            return json.loads(result.stdout)
+
+        skills = root / "config/yohaku/skills/carousel"
+        skills.mkdir(parents=True)
+        (skills / "SKILL.md").write_text(
+            "---\nname: carousel\ndescription: Prepare a carousel of slide images.\n---\n"
+            "Set the PDF Subject to Yohaku image carousel.\n"
+        )
+        verifier.write_bytes((Path(__file__).resolve().parents[1] / "deploy/result-verifier.py").read_bytes())
+        restart()
+        rpc("chat_open", session_id="telegram-knowledge", create=True)
+        first = relay(5, "first", FIRST_TELEGRAM_TASK)["replies"]
+        assert first == ["I’ll get started and send the result here.", FIRST_TELEGRAM_RESULT], first
+        blocked = call("chat", "--name", "stock-blocked", "--agent",
+                       input=f"/run {BLOCK_TASK}\n/detach\n").stdout
+        blocked_run = rpc("chat_open", session_id="stock-blocked", create=False)["run_id"]
+        assert blocked_run in blocked, blocked
+        wait_for(lambda: rpc("status", run_id=blocked_run)["phase"] == "failed",
+                 "The shipped verifier accepted a request for missing input as a deliverable")
+        assert BLOCK_NOTE in call("chat", "--resume", "stock-blocked", input="/status\n/detach\n").stdout
+        print("PASS  A plain Telegram request produced a readable result with the shipped verifier.")
+        assert "I’ll remember" in call("chat", "--name", "cli-knowledge", "--prompt", KEEP_STYLE).stdout
+        corrected = relay(1, "correct", CORRECT_STYLE)["replies"]
+        assert corrected == ["I’ll use gold frames."], corrected
+        mcp("add", "shared-fixture", "--shared", "--read-tool", "lookup",
+            "--", sys.executable, mcp_server, mcp_log)
+        restart()
+        with sqlite3.connect(state / "memory.sqlite") as memory_db:
+            (note_id, recorded), = memory_db.execute("SELECT id, body FROM memory_records")
+            assert note_id == "carousel-style" and "gold frames" in json.loads(recorded)["body"]
+        assert relay(2, "carousel", CAROUSEL_TASK)["album"] == 1
+        carousel = rpc("chat_open", session_id="telegram-knowledge", create=False)["run_id"]
+        assert (state / "runs" / carousel / "lesson-recorded").exists()
+        restart()
+        recalled = call("chat", "--name", "new-knowledge", "--prompt", f"Recall verified lesson {carousel}")
+        assert LESSON in recalled.stdout
+        print("PASS  Telegram corrected a CLI preference, then used it with a discovered skill and MCP tool to deliver five slides.")
+        print("PASS  The verified carousel lesson was recalled from a new CLI session after worker restart.")
+
+        assert "I’ll remember" in call("chat", "--resume", "cli-knowledge", "--prompt", KEEP_CHECK).stdout
+        assert "send the draft here" in " ".join(relay(3, "create", DRAFT_TASK)["replies"])
+        restart()
+        result = relay(3, "recover", DRAFT_TASK)
+        assert sum(GITHUB_URL in reply for reply in result["replies"]) == 1
+        assert requests[DRAFT_TASK] == 1
+        assert git("show", f"{revision}:notes.txt") == "Release draft"
+        print("PASS  The Telegram fix used the CLI's repo memory, passed a clean checkout check, and recovered one draft after restart.")
+        mcp("remove", "shared-fixture")
 
         workers[-1].terminate()
         workers[-1].wait(timeout=5)

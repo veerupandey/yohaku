@@ -2,6 +2,7 @@ use crate::{
     artifact::{read_artifact, verify_and_save, Verifier},
     browser::Browser,
     chat_worker::ChatWorker,
+    knowledge::Knowledge,
     linux::{self, Delegation},
     mcp_worker::Mcp,
     model_provider,
@@ -97,6 +98,17 @@ pub(super) fn serve(
         );
     }
     let store = Arc::new(SqliteRunStore::open(&state_dir.join("kageha.sqlite"))?);
+    let knowledge = if fixture {
+        None
+    } else {
+        match Knowledge::open(&state_dir) {
+            Ok(knowledge) => Some(Arc::new(knowledge)),
+            Err(error) => {
+                eprintln!("Yohaku memory and skills are unavailable: {error:#}");
+                None
+            }
+        }
+    };
     let browser_client = if signed_in_browser.is_some() {
         let path = state_dir.join("browser-client.py");
         crate::artifact::save_snapshot(path.clone(), include_bytes!("browser_client.py"))?;
@@ -113,6 +125,7 @@ pub(super) fn serve(
         browser_client,
         network_available: run_network,
         specialists,
+        knowledge: knowledge.clone(),
         mcp: Mcp::load(mcp_config, &state_dir)?,
         verifier: artifact_verifier
             .map(|path| Verifier::open(path, &state_dir))
@@ -175,8 +188,9 @@ pub(super) fn serve(
         retry_at: HashMap::new(),
         repository,
         model_fingerprint,
-        chat: ChatWorker::new(chat_model, fixture),
+        chat: ChatWorker::new(chat_model, fixture, knowledge),
     };
+    worker.recover_learning()?;
     worker.tick()?;
     let socket = state_dir.join("worker.sock");
     let listener = listen(&socket, &socket)?;
@@ -223,6 +237,36 @@ fn notify_service_ready() -> Result<()> {
 }
 
 impl Worker {
+    fn recover_learning(&self) -> Result<()> {
+        if self.shell.knowledge.is_none() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&self.shell.root)? {
+            let entry = entry?;
+            if !entry.path().join("workspace/workflow-note.md").is_file()
+                || entry.path().join("lesson-recorded").exists()
+            {
+                continue;
+            }
+            if let Some(id) = entry.file_name().to_str() {
+                if let Ok(run) = self.ledger.status(id) {
+                    self.record_learning(&run);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_learning(&self, run: &Run) {
+        if run.phase == Phase::Succeeded {
+            if let Some(knowledge) = &self.shell.knowledge {
+                if let Err(error) = knowledge.learn(&self.shell.workspace(run), run) {
+                    eprintln!("Could not save the lesson for run {}: {error:#}", run.id);
+                }
+            }
+        }
+    }
+
     fn respond(&self, mut connection: UnixStream) -> Result<()> {
         connection.set_read_timeout(Some(Duration::from_secs(1)))?;
         connection.set_write_timeout(Some(Duration::from_secs(1)))?;
@@ -285,6 +329,7 @@ impl Worker {
                     images,
                     execution,
                     self.shell.verifier_for(repository_job).is_some(),
+                    !self.shell.mcp.shared().is_empty(),
                     github.filter(|_| {
                         self.repository.is_some() && self.shell.verifier_for(true).is_some()
                     }),
@@ -397,6 +442,10 @@ impl Worker {
         turn: Option<&str>,
     ) -> Result<Run> {
         if let Some(saved) = self.ledger.admitted(request_key)? {
+            request.mcp_defaults = saved.request.mcp_defaults && request.mcp_servers.is_empty();
+            if request.mcp_defaults {
+                request.mcp_servers.clone_from(&saved.request.mcp_servers);
+            }
             request.verifier_sha256 = saved.request.verifier_sha256.clone();
             request.repository_fingerprint = saved.request.repository_fingerprint.clone();
             request.model_fingerprint = saved.request.model_fingerprint.clone();
@@ -472,6 +521,12 @@ impl Worker {
             None
         };
         request.model_fingerprint = Some(self.model_fingerprint.clone());
+        request.mcp_defaults = request.review_source.is_none()
+            && request.mcp_servers.is_empty()
+            && !self.shell.mcp.shared().is_empty();
+        if request.mcp_defaults {
+            request.mcp_servers = self.shell.mcp.shared().to_vec();
+        }
         request.mcp_fingerprint = self.shell.mcp.fingerprint(&request.mcp_servers)?;
         if let Some(turn) = turn {
             let session = session.context("A chat turn needs a session")?;
@@ -617,6 +672,7 @@ impl Worker {
                 self.shell.browser_toolchain.is_some(),
                 self.browser.as_ref().is_some_and(Browser::read_only),
                 self.host.workers.is_some(),
+                self.shell.knowledge.is_some(),
             )?)?;
             return Ok(());
         };
@@ -670,8 +726,15 @@ impl Worker {
                     .completion
                     .as_ref()
                     .and_then(|completion| completion.result["message"].as_str());
-                let check =
-                    verify_and_save(&workspace, run, self.shell.pinned_verifier(run), answer);
+                let input_needed = answer.filter(|text| text.starts_with("Needs input: "));
+                let check = match input_needed {
+                    Some(_) => Err(anyhow::anyhow!(
+                        "The agent needs input to complete this run"
+                    )),
+                    None => {
+                        verify_and_save(&workspace, run, self.shell.pinned_verifier(run), answer)
+                    }
+                };
                 let (phase, evidence) = match check {
                     Ok((digest, size, source)) => (
                         Phase::Succeeded,
@@ -682,13 +745,15 @@ impl Worker {
                         Phase::Failed,
                         json!({
                             "reason": format!("{error:#}"),
-                            "input_needed": answer.filter(|text| text.starts_with("Needs input: "))
+                            "input_needed": input_needed
                                 .map(|text| &text[..text.floor_char_boundary(text.len().min(1024))]),
                         }),
                     ),
                 };
-                self.ledger
-                    .finish_attempt(&run.id, &run.attempt_id, phase, evidence)?;
+                let completed =
+                    self.ledger
+                        .finish_attempt(&run.id, &run.attempt_id, phase, evidence)?;
+                self.record_learning(&completed);
             }
             _ => {
                 if let Some(browser) = &mut self.browser {
@@ -886,6 +951,7 @@ fn spec(
     browser_toolchain: bool,
     browser_read_only: bool,
     specialists: bool,
+    knowledge: bool,
 ) -> Result<RunSpec> {
     let remaining = run.request.deadline_unix_ms.saturating_sub(now_ms()?);
     ensure!(remaining > 0, "Run deadline elapsed before submission");
@@ -916,6 +982,10 @@ fn spec(
     }
     content.push_str("\n\n");
     content.push_str(CAROUSEL_PROMPT);
+    if knowledge {
+        content.push_str("\n\n");
+        content.push_str(crate::knowledge::RUN_GUIDANCE);
+    }
     content.push_str(&format!(
         " The verified result can be at most {} MiB.",
         MAX_ARTIFACT_BYTES / (1024 * 1024)
@@ -969,6 +1039,8 @@ impl PolicyPort for ShellPolicy {
                     && request.authority.binding == "tools.default")
                 || (request.action.starts_with("mcp_")
                     && request.authority.binding.starts_with("mcp."))
+                || (crate::knowledge::read_tool(&request.action)
+                    && request.authority.binding == "tools.knowledge")
                 || (request.action == "read_file" && request.authority.binding == "tools.workspace")
                 || (request.authority.binding == "runtime.workers"
                     && matches!(

@@ -18,6 +18,7 @@ fn fixture_request() -> StartRequest {
         repository_fingerprint: None,
         model_fingerprint: None,
         mcp_servers: Vec::new(),
+        mcp_defaults: false,
         mcp_fingerprint: None,
         review_source: None,
     }

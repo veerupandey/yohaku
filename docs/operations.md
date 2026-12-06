@@ -18,7 +18,9 @@ Restarting the worker lets it inspect the saved checkpoint and resume eligible r
 
 ## Back up and upgrade
 
-Let active runs settle or stop them through the CLI before installing a new worker. Record the version and archive checksum. Stop the service while making a byte-for-byte backup of the full state directory, including both SQLite databases and the run workspaces. Keep the backup private and store the provider configuration separately. For phone controls, keep the relay database with the same pairing.
+Let active runs settle or stop them through the CLI before installing a new worker. Record the version and archive checksum. Stop the service while making a byte-for-byte backup of the full state directory, including the SQLite databases, private memory, and run workspaces. Keep the backup private and store the provider, MCP, and skill configuration separately. For phone controls, keep the relay database with the same pairing.
+
+Rerun the installer to upgrade. If the worker or Telegram relay is running, the installer prints one restart command for the active services. Run it to load the new code. Reopen your existing chat to check that its history and last result are available.
 
 ~~~sh
 systemctl --user stop yohaku.service

@@ -191,13 +191,35 @@ export function artifactFormat(bytes) {
 const telegramMediaMethods = { photo: "sendPhoto", video: "sendVideo", voice: "sendVoice",
   animation: "sendAnimation", audio: "sendAudio", document: "sendDocument" };
 
+function telegramSendFailure(status, message) {
+  const error = new Error(status ? `${message} (HTTP ${status})` : message);
+  if (status) error.telegramStatus = status;
+  return error;
+}
+
 export async function sendTelegramChat(endpoint, chatId, text, file, replyTo) {
   const replyParameters = Number.isSafeInteger(replyTo) && replyTo > 0
     ? { message_id: replyTo, allow_sending_without_reply: true } : undefined;
   async function send(method, body, headers) {
-    const response = await fetch(endpoint(method), {
-      method: "POST", headers, body, redirect: "error", signal: AbortSignal.timeout(file ? 30_000 : 6000),
-    });
+    let response;
+    try {
+      response = await fetch(endpoint(method), {
+        method: "POST", headers, body, redirect: "error", signal: AbortSignal.timeout(file ? 30_000 : 6000),
+      });
+    } catch (error) {
+      const code = error.cause?.code;
+      // These failures happen before an HTTP request can be sent.
+      if (["EAI_AGAIN", "ENOTFOUND", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"].includes(code)) {
+        throw Object.assign(new Error("Could not connect to Telegram"), { retryAfterMs: 5000, telegramCode: code });
+      }
+      throw error;
+    }
+    if (response.status === 429) {
+      const seconds = (await response.json().catch(() => null))?.parameters?.retry_after;
+      const retryAfterMs = Number.isSafeInteger(seconds * 1000) && Number.isInteger(seconds)
+        ? Math.max(1000, seconds * 1000) : 5000;
+      throw Object.assign(telegramSendFailure(429, "Telegram rate limit"), { retryAfterMs });
+    }
     if (!response.ok) return { status: response.status };
     const receipt = await response.json();
     if (receipt?.ok !== true) throw new Error("Telegram did not confirm delivery");
@@ -213,7 +235,7 @@ export async function sendTelegramChat(endpoint, chatId, text, file, replyTo) {
     if (result?.status === 400 && formatted.entities.length) {
       result = await send("sendMessage", JSON.stringify({ ...body, entities: [] }), headers);
     }
-    if (!result || result.status) throw new Error("Telegram rejected the message");
+    if (!result || result.status) throw telegramSendFailure(result?.status, "Telegram rejected the message");
     return result;
   }
 
@@ -236,7 +258,7 @@ export async function sendTelegramChat(endpoint, chatId, text, file, replyTo) {
       form.set("media", JSON.stringify(media));
       const receipt = await send("sendMediaGroup", form);
       if (Array.isArray(receipt) && receipt.length === pages.length) return receipt;
-      if (receipt?.status !== 400) throw new Error("Telegram did not confirm the full carousel");
+      if (receipt?.status !== 400) throw telegramSendFailure(receipt?.status, "Telegram did not confirm the full carousel");
     }
   }
   async function upload(field) {
@@ -251,7 +273,7 @@ export async function sendTelegramChat(endpoint, chatId, text, file, replyTo) {
   }
   let result = await upload(kind);
   if (kind !== "document" && [400, 413].includes(result?.status)) result = await upload("document");
-  if (!result || result.status) throw new Error("Telegram rejected the attachment");
+  if (!result || result.status) throw telegramSendFailure(result?.status, "Telegram rejected the attachment");
   return result;
 }
 

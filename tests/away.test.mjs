@@ -389,6 +389,7 @@ test("A paired Telegram request can start a job in chat and deliver it after a r
         assert.equal(command.execution.max_model_calls, 44);
         return {};
       case "chat_reply": return { reply: "I started run natural-1.", run_id: "natural-1" };
+      case "chat_open": return { run_id: "natural-1" };
       case "status": return { id: command.run_id, phase };
       case "artifact": return [...Buffer.from("The carousel is ready.")];
       default: assert.fail(`Unexpected worker action ${command.action}`);
@@ -408,10 +409,10 @@ test("A paired Telegram request can start a job in chat and deliver it after a r
     const url = "http://127.0.0.1:" + service.server.address().port + "/telegram";
     return {
       publish: service.publish,
-      send: () => fetch(url, { method: "POST",
+      send: (text = prompt, id = 1) => fetch(url, { method: "POST",
         headers: { "X-Telegram-Bot-Api-Secret-Token": config.telegram.webhook_secret },
-        body: JSON.stringify({ message: { message_id: 1, from: { id: 42 },
-          chat: { id: 42, type: "private" }, text: prompt } }),
+        body: JSON.stringify({ message: { message_id: id, from: { id: 42 },
+          chat: { id: 42, type: "private" }, text } }),
       }),
       close: () => new Promise((resolve) => service.server.close(() => { db.close(); resolve(); })),
     };
@@ -429,11 +430,83 @@ test("A paired Telegram request can start a job in chat and deliver it after a r
     phase = "succeeded";
     await service.publish();
     await service.publish();
-    assert.deepEqual(replies, ["I’ll get started and send the result here.", "Run natural-1 · verified\n\nThe carousel is ready."]);
+    assert.deepEqual(replies, ["I’ll get started and send the result here.", "The carousel is ready."]);
+    assert.equal((await service.send("/result", 2)).status, 200);
+    await service.publish();
+    assert.equal(replies.at(-1), "Run natural-1 · verified\n\nThe carousel is ready.");
   } finally {
     await service.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Telegram retries a deferred result after restart and fences an unconfirmed send", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "yh-telegram-retry-"));
+  const path = join(root, "away.sqlite");
+  let db = new DatabaseSync(path);
+  t.after(() => {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const config = { chat_session: "work", telegram: { owner: 42, chat: 42, polling: true, run_from_chat: true } };
+  const updates = [];
+  const delivered = [];
+  let now = 1000;
+  let attempts = 0;
+  let unconfirmedAttempts = 0;
+  t.mock.method(globalThis, "fetch", async (url, { body }) => {
+    const { text } = JSON.parse(body);
+    if (text === "Here’s your finished brief.") {
+      attempts += 1;
+      if (attempts === 1) return Response.json({ ok: false, parameters: { retry_after: 2 } }, { status: 429 });
+      if (attempts === 2) throw new TypeError("fetch failed", { cause: { code: "EAI_AGAIN" } });
+    }
+    if (text === "A later reply.") {
+      unconfirmedAttempts += 1;
+      throw new DOMException("Timed out", "TimeoutError");
+    }
+    delivered.push(text);
+    return Response.json({ ok: true, result: { message_id: delivered.length } });
+  });
+  const launch = () => awayService(config, db, async ({ action, prompt }) => {
+    switch (action) {
+      case "pending_reviews": return [];
+      case "chat_say": return prompt === "Make a brief" ? { run_id: "brief" } : { reply: "A later reply." };
+      case "status": return { id: "brief", phase: "succeeded" };
+      case "artifact": return Buffer.from("Here’s your finished brief.");
+      default: assert.fail(`Unexpected worker call ${action}`);
+    }
+  }, {
+    async telegramUpdates() { return updates.splice(0); },
+    chatReply: (_, __, text, file) =>
+      sendTelegramChat((method) => "https://telegram.example.test/" + method, 42, text, file),
+  }, () => now);
+  function enqueue(id, text) {
+    updates.push({ update_id: id, message: { message_id: id, text,
+      from: { id: 42 }, chat: { id: 42, type: "private" } } });
+  }
+  let service = launch();
+  enqueue(1, "Make a brief");
+  await service.pollTelegram();
+  await service.publish();
+  assert.equal(attempts, 1);
+  db.close();
+  db = new DatabaseSync(path);
+  service = launch();
+  enqueue(2, "Hello again");
+  await service.pollTelegram();
+  await service.publish();
+  assert.equal(attempts, 1);
+  now += 2000;
+  await service.publish();
+  assert.equal(attempts, 2);
+  now += 5000;
+  await service.publish();
+  await service.publish();
+  assert.equal(attempts, 3);
+  assert.equal(unconfirmedAttempts, 1);
+  assert.deepEqual(delivered, ["I’ll get started and send the result here.", "Here’s your finished brief."]);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM chat_inbox WHERE state='uncertain'").get().n, 1);
 });
 
 test("Telegram explains when an explicit job needs worker setup", async (t) => {
@@ -861,7 +934,7 @@ test("both phone routes use the same real worker for chat and durable Stop", {
     await service.publish();
     assert.deepEqual(replies.map(({ channel }) => channel), ["telegram", "telegram"]);
     assert.match(replies[0].reply, new RegExp("Run " + phoneRun));
-    assert.equal(replies[1].reply, "Run " + phoneRun + " · verified\n\nyohaku fixture\n");
+    assert.equal(replies[1].reply, "yohaku fixture\n");
 
     assert.equal((await sendTelegram(2, "What did the run produce?")).status, 200);
     inbox.push({ sequence: 1, id: "follow-up", text: "phone next" });

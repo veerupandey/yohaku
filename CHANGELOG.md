@@ -1,5 +1,14 @@
 # Release notes
 
+## 0.2.0
+
+- Ask Yohaku to remember, correct, or forget a standing preference from Telegram or the CLI. The private worker carries it across sessions and restarts.
+- Install a `SKILL.md` package or register an MCP server with `--shared`. The agent can find relevant capabilities during a job and load the instructions or schema it needs.
+- The agent can save short workflow lessons from verified runs and reuse them on later work.
+- Ask for a text deliverable in a new Telegram pairing and get the result back in the same chat. Pair with `yohaku-telegram --web` for website research and images or PDFs.
+- The relay retries Telegram rate limits and connection failures known to occur before sending. GitHub fixes can start from shallow checkouts.
+- The installer shows how to load the upgraded worker and Telegram relay with a single restart command.
+
 ## 0.1.0
 
 Yohaku’s first open-source Linux preview runs on Ubuntu 24.04 with a systemd user session. The installer supports ARM64 and x86-64.

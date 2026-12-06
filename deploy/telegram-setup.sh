@@ -3,11 +3,18 @@ set -euo pipefail
 set +x
 umask 077
 
-if [[ ${1:-} == --help && $# == 1 ]]; then
-    printf '%s\n' 'Usage: yohaku-telegram' 'Connect your private Telegram bot to the running Yohaku worker.'
-    exit 0
-fi
-(( $# == 0 )) || { printf '%s\n' 'Usage: yohaku-telegram' >&2; exit 2; }
+usage() {
+    printf '%s\n' 'Usage: yohaku-telegram [--web]' \
+        'Connect your private Telegram bot to the Yohaku worker.' \
+        'Use --web to enable isolated networking and install image and PDF tools.'
+}
+web=false
+case "$#:${1:-}" in
+    0:) ;;
+    1:--web) web=true ;;
+    1:--help|1:-h) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
 if ! systemctl --user is-active --quiet yohaku.service; then
     "$HOME/.local/bin/yohaku" setup
 fi
@@ -66,5 +73,34 @@ if [[ ! -e $config && ! -L $config ]]; then
     unset token
 fi
 "$node" "$relay" --check-config "$config"
+if "$web"; then
+    missing=()
+    [[ -x /usr/bin/rootlesskit ]] || missing+=(rootlesskit)
+    [[ -x /usr/bin/slirp4netns ]] || missing+=(slirp4netns)
+    [[ -x /usr/bin/curl ]] || missing+=(curl)
+    [[ -x /usr/bin/pdfinfo && -x /usr/bin/pdftoppm ]] || missing+=(poppler-utils)
+    /usr/bin/python3 -c 'import PIL' 2>/dev/null || missing+=(python3-pil)
+    if (( ${#missing[@]} )); then
+        printf 'Installing web and media tools for Yohaku.\n'
+        sudo apt-get update
+        sudo apt-get install --yes "${missing[@]}"
+    fi
+    web_env="$(dirname -- "$config")/web.env"
+    if [[ ! -e $web_env && ! -L $web_env ]]; then
+        staging=$(mktemp -- "${web_env}.XXXXXX")
+        trap 'rm -f -- "$staging"' EXIT
+        printf 'YOHAKU_RUN_NETWORK=true\n' > "$staging"
+        mv -fT -- "$staging" "$web_env"
+        if ! systemctl --user restart yohaku.service; then
+            rm -f -- "$web_env"
+            systemctl --user restart yohaku.service
+            printf '%s\n' 'Isolated networking could not start. Check journalctl --user -u yohaku.service.' >&2
+            exit 1
+        fi
+    else
+        systemctl --user restart yohaku.service
+    fi
+    systemctl --user try-restart yohaku-away.service
+fi
 systemctl --user enable --now yohaku-away.service
 printf '%s\n' 'Telegram is ready. Send a message to your bot.'

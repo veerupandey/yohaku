@@ -16,6 +16,8 @@ pub(crate) type Registry = BTreeMap<String, Server>;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Server {
     pub transport: Transport,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
     #[serde(default)]
     pub read_tools: Vec<String>,
     #[serde(default)]
@@ -59,6 +61,9 @@ pub(crate) enum McpCommand {
         /// Name of a mutation tool on the server. Repeat for multiple tools.
         #[arg(long)]
         write_tool: Vec<String>,
+        /// Make these allowed tools discoverable from jobs on this private worker.
+        #[arg(long)]
+        shared: bool,
         /// Local executable and arguments following '--'.
         #[arg(last = true, required_unless_present = "url", value_name = "COMMAND")]
         command: Vec<String>,
@@ -181,6 +186,7 @@ pub(crate) fn manage(config: Option<PathBuf>, command: McpCommand) -> Result<()>
             env,
             read_tool,
             write_tool,
+            shared,
             command,
         } => {
             let transport = match url {
@@ -201,6 +207,7 @@ pub(crate) fn manage(config: Option<PathBuf>, command: McpCommand) -> Result<()>
             };
             let server = Server {
                 transport,
+                shared,
                 read_tools: read_tool,
                 write_tools: write_tool,
             };

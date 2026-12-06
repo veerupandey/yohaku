@@ -9,7 +9,8 @@ StateDirectory=yohaku
 StateDirectoryMode=0700
 UMask=0077
 EnvironmentFile=-%h/.config/yohaku/worker.env
-ExecStart=%h/.local/bin/yohaku serve --state-dir=%S/yohaku
+EnvironmentFile=-%h/.config/yohaku/web.env
+ExecStart=%h/.local/bin/yohaku serve --state-dir=%S/yohaku --artifact-verifier=%h/.local/share/yohaku/result-verifier.py
 Restart=on-failure
 RestartSec=2s
 KillMode=mixed

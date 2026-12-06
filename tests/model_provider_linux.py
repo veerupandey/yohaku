@@ -39,7 +39,9 @@ class Provider(BaseHTTPRequestHandler):
             assert len({call["id"] for call in calls}) == len(commands)
             message = {"role": "assistant", "content": "The report is ready."}
         else:
-            assert {tool["function"]["name"] for tool in body["tools"]} == {"shell", "check_result"}
+            assert {tool["function"]["name"] for tool in body["tools"]} == {
+                "shell", "check_result", "memory_get", "memory_search",
+            }
             arguments = {"command": commands[len(results)], "timeout_s": 5}
             if len(results) == 1 and not self.proposed_invalid_call:
                 type(self).proposed_invalid_call = True
@@ -64,7 +66,7 @@ def run(binary, cgroup):
         provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         env = {key: value for key, value in os.environ.items() if not key.startswith("YOHAKU_MODEL_")}
-        env.update(OPENAI_API_KEY="yohaku-local-fixture", OPENAI_MODEL="preview-fixture",
+        env.update(OPENAI_API_KEY="yohaku-local-fixture", OPENAI_MODEL="preview-fixture", XDG_CONFIG_HOME=directory,
                    OPENAI_BASE_URL=f"http://127.0.0.1:{provider.server_port}/v1")
         worker = subprocess.Popen([binary, "serve", "--state-dir", str(state), "--cgroup-root", cgroup], env=env)
 

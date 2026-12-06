@@ -14,6 +14,8 @@ mod chat_worker;
 mod chrome;
 mod git_patch;
 #[cfg(target_os = "linux")]
+mod knowledge;
+#[cfg(target_os = "linux")]
 mod linux;
 mod mcp_config;
 #[cfg(target_os = "linux")]
@@ -69,7 +71,7 @@ enum Action {
         #[arg(long)]
         signed_in_browser: Option<PathBuf>,
         /// Enable opt-in isolated networking through RootlessKit.
-        #[arg(long)]
+        #[arg(long, env = "YOHAKU_RUN_NETWORK")]
         run_network: bool,
         /// Operator-supplied read-only verifier for runs without an expected digest.
         #[arg(long)]
@@ -342,6 +344,7 @@ impl RunOptions {
             repository_fingerprint: None,
             model_fingerprint: None,
             mcp_servers: self.mcp_servers.clone(),
+            mcp_defaults: false,
             mcp_fingerprint: None,
             review_source: None,
         })

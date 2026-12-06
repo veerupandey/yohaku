@@ -1,6 +1,6 @@
 [package]
 name = "yohaku"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "A durable Linux agent runner with independently verified results"
@@ -12,7 +12,7 @@ test-fixture = []
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events"] }
 fs2 = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -28,9 +28,15 @@ uuid = { version = "1", features = ["v4"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 tar = "0.4"
+tokio = { version = "1", features = ["rt"] }
 kageha-browser-client = { git = "https://github.com/veerupandey/kageha.git", rev = "f39702508e2b2a31121eade992fdbc11f124a271" }
 kageha-contracts = { git = "https://github.com/veerupandey/kageha.git", rev = "f39702508e2b2a31121eade992fdbc11f124a271" }
 kageha-mcp = { git = "https://github.com/veerupandey/kageha.git", rev = "f39702508e2b2a31121eade992fdbc11f124a271" }
+kageha-memory = { git = "https://github.com/veerupandey/kageha.git", rev = "f39702508e2b2a31121eade992fdbc11f124a271" }
+kageha-services = { git = "https://github.com/veerupandey/kageha.git", rev = "f39702508e2b2a31121eade992fdbc11f124a271" }
+kageha-skills = { git = "https://github.com/veerupandey/kageha.git", rev = "f39702508e2b2a31121eade992fdbc11f124a271" }
+kageha-tools = { git = "https://github.com/veerupandey/kageha.git", rev = "f39702508e2b2a31121eade992fdbc11f124a271" }
+kageha-learning = { git = "https://github.com/veerupandey/kageha.git", rev = "f39702508e2b2a31121eade992fdbc11f124a271" }
 kageha-models = { git = "https://github.com/veerupandey/kageha.git", rev = "f39702508e2b2a31121eade992fdbc11f124a271" }
 kageha-policy = { git = "https://github.com/veerupandey/kageha.git", rev = "f39702508e2b2a31121eade992fdbc11f124a271" }
 kageha-runtime = { git = "https://github.com/veerupandey/kageha.git", rev = "f39702508e2b2a31121eade992fdbc11f124a271" }

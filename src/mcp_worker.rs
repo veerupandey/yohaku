@@ -9,6 +9,7 @@ use kageha_contracts::execution::{
 use kageha_mcp::{tool_id, Config, McpTools, Pool};
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     io,
     path::Path,
@@ -81,6 +82,7 @@ impl Server {
 pub(super) struct Mcp {
     pool: Option<Arc<Pool>>,
     servers: BTreeMap<String, Result<Server>>,
+    shared: Vec<String>,
     active: Mutex<HashMap<String, usize>>,
 }
 
@@ -99,7 +101,12 @@ impl Mcp {
         } else {
             Some(Arc::new(Pool::open(&state.join("mcp.sqlite"))?))
         };
-        let servers = entries
+        let shared = entries
+            .iter()
+            .filter(|(_, entry)| entry.shared)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        let servers: BTreeMap<_, _> = entries
             .into_iter()
             .map(|(id, entry)| {
                 let server = Server::from_registration(&id, entry);
@@ -108,9 +115,17 @@ impl Mcp {
             .collect();
         Ok(Self {
             pool,
+            shared: shared
+                .into_iter()
+                .filter(|id| servers[id].is_ok())
+                .collect(),
             servers,
             active: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub(super) fn shared(&self) -> &[String] {
+        &self.shared
     }
 
     fn server(&self, id: &str) -> Result<&Server> {
@@ -191,7 +206,10 @@ impl Mcp {
         let mut specs = Vec::new();
         for id in &run.request.mcp_servers {
             let server = self.server(id).map_err(io::Error::other)?;
-            for mut tool in self.catalog(server, run)?.discover()? {
+            let Ok(catalog) = self.catalog(server, run) else {
+                continue;
+            };
+            for mut tool in catalog.discover()? {
                 if let Some(name) = tool["function"]["name"]
                     .as_str()
                     .and_then(|n| server.tools.get(n))
@@ -203,6 +221,78 @@ impl Mcp {
             }
         }
         Ok(specs)
+    }
+
+    /// Search admitted registrations before connecting. Only matching, allowed
+    /// tools get remote schemas, so a cold connector cannot delay other work.
+    pub(super) fn search(&self, run: &Run, query: &str) -> io::Result<Vec<Value>> {
+        self.check(run)?;
+        let terms = query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>();
+        let mut matches = Vec::new();
+        for id in &run.request.mcp_servers {
+            let server = self.server(id).map_err(io::Error::other)?;
+            for (tool, name) in &server.tools {
+                let searchable = format!("{id} {name} {tool}").to_lowercase();
+                let score = terms
+                    .iter()
+                    .filter(|term| searchable.contains(term.as_str()))
+                    .count();
+                if score > 0 || terms.is_empty() {
+                    matches.push((score, id, server, tool, name));
+                }
+            }
+        }
+        matches.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
+        let mut results = Vec::new();
+        let single = matches.len() == 1;
+        for (_, id, server, tool, name) in matches.into_iter().take(32) {
+            if (terms.is_empty() || !single) && !query.trim().eq_ignore_ascii_case(tool) {
+                results.push(json!({"server":id,"name":name,"tool":tool}));
+                continue;
+            }
+            match self
+                .catalog(server, run)
+                .and_then(|catalog| catalog.discover())
+            {
+                Ok(specs) => {
+                    if let Some(spec) = specs
+                        .iter()
+                        .find(|spec| spec["function"]["name"].as_str() == Some(tool))
+                    {
+                        results.push(
+                            json!({"server":id,"name":name,"tool":tool,"schema":spec["function"]}),
+                        );
+                    }
+                }
+                Err(_) => {
+                    results.push(json!({"server":id,"name":name,"tool":tool,"unavailable":true}))
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    pub(super) fn resolve(call: &ToolCall) -> io::Result<Cow<'_, ToolCall>> {
+        if call.name != "mcp_call" {
+            return Ok(Cow::Borrowed(call));
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Arguments {
+            tool: String,
+            arguments: Value,
+        }
+        let args: Arguments = serde_json::from_value(call.arguments.clone())?;
+        let resolved = ToolCall {
+            id: call.id.clone(),
+            name: args.tool,
+            arguments: args.arguments,
+        };
+        resolved.validate()?;
+        Ok(Cow::Owned(resolved))
     }
 
     pub(super) fn tools(&self, run: &Run, name: &str) -> io::Result<Arc<McpTools>> {

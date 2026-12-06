@@ -8,15 +8,17 @@ The service sends Telegram inline buttons to a configured private chat and sends
 
 1. Install Yohaku on Ubuntu 24.04 and connect a live model provider. [Provider setup](quickstart.md)
 2. Create a dedicated bot with [@BotFather](https://t.me/BotFather). Run `~/.local/bin/yohaku-telegram`, paste the bot token at the hidden prompt, and send the displayed pairing code to that bot. The setup command installs its relay runtime when needed and starts the user service.
-3. Send a question or an attachment. The bot shares the same saved conversation as the terminal session printed at pairing time.
+3. Send “Create a short Markdown checklist for getting a shipment ready and send it here.” Yohaku starts the job and returns the checklist. Ask a follow-up in the same conversation or resume the terminal session printed at pairing time.
+
+To give jobs web access and enable image and PDF tools, use `~/.local/bin/yohaku-telegram --web` in step 2. The command can also update an existing pairing after active jobs finish. It uses sudo for missing Ubuntu packages and enables isolated networking for Telegram jobs. Then try “Read the public product page at bareandfair.ca and turn it into a five-slide Instagram carousel.”
 
 ## Run a task and follow up in Telegram
 
-Send `/start` for the command list. Use `/run TASK` with the worker's configured [artifact verifier](quickstart.md#verify-results-you-cannot-predict). If you know the expected result bytes, use `/run --sha256 EXPECTED_DIGEST TASK` to verify them directly. Yohaku sends a run ID, then posts the result or attaches the file. Use `/status` while it works and `/result` to read the outcome again.
+Describe the outcome in your own words or use `/run TASK` to start a job directly. The installed worker checks that text is readable and that supported images and PDFs can open when their tools are installed. For task-specific checks, [configure a verifier](quickstart.md#verify-results-you-cannot-predict) or use `/run --sha256 EXPECTED_DIGEST TASK` when you know the exact result bytes. Use `/status` while Yohaku works and `/result` to read the outcome again.
 
 Ask a follow-up in plain text. The agent gets recent chat history and up to 8 KiB of the latest verified text result. Use `/run` again when you want it to execute another task.
 
-In a newly paired chat, describe the outcome in your own words. Yohaku can answer directly or start a job and send back the result when the worker has a configured verifier. For a pairing made with an older release, set `"run_from_chat": true` in the `telegram` section of the relay configuration and restart the relay. If you also configured a GitHub repository, ask “Can you fix the failing check and open a draft PR?” `/fix TASK` starts the same workflow directly.
+For a manually configured pairing without chat jobs, set `"run_from_chat": true` in the `telegram` section of the relay configuration and restart the relay. If you configured a GitHub repository, ask “Can you fix the failing check and open a draft PR?” `/fix TASK` starts the same workflow directly.
 
 ## Send and receive attachments in Telegram
 
@@ -72,7 +74,7 @@ Set `"polling": true` in the `telegram` object and clear any existing webhook fo
 
 ## Fix a GitHub check from Telegram
 
-Pair your private Telegram chat and configure the worker for one GitHub checkout. Start it with `--repository /absolute/path/to/checkout` and `--repository-verifier ~/.local/share/yohaku/github-patch.sh`. The GitHub verifier handles jobs pinned to the checkout. Keep `--artifact-verifier ~/.local/share/yohaku/media-verifier.sh` to handle media requests in the same conversation. The extracted release contains both scripts at its root, and the source checkout keeps them under `deploy/`.
+Pair your private Telegram chat and configure the worker for one GitHub checkout. Start it with `--repository /absolute/path/to/checkout` and `--repository-verifier ~/.local/share/yohaku/github-patch.sh`. The GitHub verifier handles jobs pinned to the checkout. Keep the installed `--artifact-verifier` for other jobs in the same conversation. The extracted release contains the verifier scripts at its root, and the source checkout keeps them under `deploy/`.
 
 Add a `github` entry to your private relay configuration.
 
@@ -92,7 +94,7 @@ Send `/fix Investigate and fix the failing check`. Yohaku pins the base commit, 
 
 ## Extend Yohaku
 
-- **Research.** Start the worker with [isolated network access](browser-execution.md#run-owned-browser) and set `"run_network": true` in the relay config. In `/run`, give the agent a question and the sources or kind of evidence you need. The agent decides what to look up and how to divide the work.
+- **Research.** Run `yohaku-telegram --web` or configure [isolated network access](browser-execution.md#run-owned-browser) manually and set `"run_network": true` in the relay config. Give the agent a question and the sources or kind of evidence you need. The agent decides what to look up and how to divide the work.
 - **Media.** Give the worker tools such as FFmpeg and Poppler. Start it with `--artifact-verifier ~/.local/share/yohaku/media-verifier.sh` to check a visual stream or a PDF with pages. Ask for an image, GIF, MP4, PDF, or image carousel. For a carousel of two to ten slides, the agent can mark a PDF with the subject `Yohaku image carousel`. The relay renders it as one photo album and keeps the verified PDF available through `yohaku artifact`. Ordinary PDFs arrive as documents. Add any checks specific to your task in your own verifier.
 - **Parallel work.** The lead agent can run independent commands in its workspace and delegate analysis to read-only specialists. Set `"run_max_model_calls": 44` in the relay configuration if your jobs need more than the default 20 calls. [Specialist setup](quickstart.md#run-parallel-specialists)
 - **Your own integration.** Start a job, read its events, and retrieve the result through the [CLI](quickstart.md#submit-a-verified-run-from-a-script) or the [Rust client](../examples/preview.rs). Use the same request key and deadline when retrying admission.
@@ -121,11 +123,13 @@ node integrations/away.mjs --check-pairing "$HOME/.config/yohaku/away.json"
 
 This looks up the Telegram webhook and private chat if configured. For iMessage, it checks for a recent heartbeat from the Personal bridge. It sends zero messages. Each configured channel should report `ready`. Actual delivery and owner actions are verified by the live test below. [Telegram webhook and chat lookups](https://core.telegram.org/bots/api#getwebhookinfo)
 
-The iMessage API receives the same Idempotency-Key across retries. An uncertain Telegram send stays on record until the operator can check delivery. Run controls have their own durable identities, so a retried phone action cannot stop a different run.
+The iMessage API receives the same Idempotency-Key across retries. Telegram replies stay queued through rate limits and failures to connect. If Telegram may have received a reply before the response was lost, use `/result` to retrieve the verified job result. Run controls have their own durable identities, so a retried phone action cannot stop a different run.
 
 ## Continue a terminal chat by phone
 
 Create a named terminal chat with `yohaku chat --name work` on the worker. Add `"chat_session": "work"` to your existing private `away.json`. The terminal and paired phone channels then send turns to the same worker session. Reopen the transcript with `yohaku chat --resume work`.
+
+The paired operator's [skills and preferences](quickstart.md#give-yohaku-skills-and-preferences) are available even when the terminal and phone use different sessions on the same worker.
 
 - **Telegram.** With a webhook, include both `message` and `callback_query` in its allowed updates. Polling mode subscribes to both automatically. The service checks the sender and conversation before accepting a message.
 - **iMessage.** Set `inbox_after` inside the existing `imessage` config. Read the paired API’s `GET /v1/inbox?after=0` with its API bearer token and use the current `next` cursor to start after existing messages. If there are 100 entries in a page, follow `next` until you reach the end. Use 0 for a fresh empty inbox. The service keeps advancing this cursor in its database. In a paired self-chat, use the bridge’s configured input prefix.

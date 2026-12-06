@@ -49,6 +49,9 @@ pub struct StartRequest {
     pub model_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<String>,
+    /// The worker expanded its shared MCP registrations at admission.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mcp_defaults: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

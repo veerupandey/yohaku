@@ -1182,6 +1182,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kageha-learning"
+version = "0.1.0"
+source = "git+https://github.com/veerupandey/kageha.git?rev=f39702508e2b2a31121eade992fdbc11f124a271#f39702508e2b2a31121eade992fdbc11f124a271"
+dependencies = [
+ "getrandom 0.2.17",
+ "hmac",
+ "kageha-contracts",
+ "kageha-knowledge",
+ "kageha-skills",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "kageha-mcp"
 version = "0.1.0"
 source = "git+https://github.com/veerupandey/kageha.git?rev=f39702508e2b2a31121eade992fdbc11f124a271#f39702508e2b2a31121eade992fdbc11f124a271"
@@ -2929,7 +2947,7 @@ dependencies = [
 
 [[package]]
 name = "yohaku"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2938,13 +2956,18 @@ dependencies = [
  "fs2",
  "kageha-browser-client",
  "kageha-contracts",
+ "kageha-learning",
  "kageha-mcp",
+ "kageha-memory",
  "kageha-models",
  "kageha-policy",
  "kageha-runtime",
  "kageha-runtime-service",
  "kageha-runtime-store",
  "kageha-sandbox",
+ "kageha-services",
+ "kageha-skills",
+ "kageha-tools",
  "kageha-workspace",
  "libc",
  "rusqlite",
@@ -2953,6 +2976,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "tokio",
  "unicode-segmentation",
  "unicode-width",
  "url",

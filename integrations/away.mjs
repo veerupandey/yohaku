@@ -322,7 +322,7 @@ function runStatus(config, runId) {
   }
 }
 
-function phoneChat(config, db, worker, delivery, now) {
+function phoneChat(config, db, worker, delivery, now, githubClient) {
   if (!config.chat_session) return null;
   const enabled = configuredChannels(config);
   db.exec(`CREATE TABLE IF NOT EXISTS chat_inbox (
@@ -338,20 +338,21 @@ function phoneChat(config, db, worker, delivery, now) {
   UPDATE chat_inbox SET state='ready' WHERE channel='imessage' AND state='sending';
   UPDATE chat_inbox SET state='uncertain',text='',reply=NULL WHERE channel='telegram' AND state='sending';`);
   const columns = new Set(db.prepare("PRAGMA table_info(chat_inbox)").all().map(({ name }) => name));
-  for (const definition of ["media TEXT", "filename TEXT", "attachment BLOB", "transcript TEXT"]) {
+  for (const definition of ["media TEXT", "filename TEXT", "attachment BLOB", "transcript TEXT",
+    "retry_at INTEGER NOT NULL DEFAULT 0"]) {
     if (!columns.has(definition.split(" ")[0])) db.exec("ALTER TABLE chat_inbox ADD COLUMN " + definition);
   }
   db.exec(`UPDATE chat_inbox SET media=NULL,filename=NULL,attachment=NULL,transcript=NULL
     WHERE state IN ('sent','uncertain') AND (media IS NOT NULL OR attachment IS NOT NULL OR transcript IS NOT NULL)`);
   const insert = db.prepare("INSERT OR IGNORE INTO chat_inbox (key,channel,session,text,deadline,media) VALUES (?,?,?,?,?,?)");
   const pending = db.prepare("SELECT * FROM chat_inbox WHERE state='ready' AND reply IS NULL AND channel IN (?,?) ORDER BY rowid LIMIT 32");
-  const outbox = db.prepare("SELECT key,reply,filename,attachment,media,transcript FROM chat_inbox WHERE state='ready' AND channel=? AND reply IS NOT NULL ORDER BY rowid LIMIT 32");
+  const outbox = db.prepare("SELECT key,reply,filename,attachment,media,transcript,retry_at FROM chat_inbox WHERE state='ready' AND channel=? AND reply IS NOT NULL ORDER BY rowid LIMIT 32");
   const setRun = db.prepare("UPDATE chat_inbox SET run_id=? WHERE key=?");
   const started = db.prepare("UPDATE chat_inbox SET started=1 WHERE key=?");
   const saveTranscript = db.prepare("UPDATE chat_inbox SET transcript=? WHERE key=?");
   const saveReply = db.prepare("UPDATE chat_inbox SET reply=?,filename=?,attachment=? WHERE key=? AND reply IS NULL");
   const claim = db.prepare("UPDATE chat_inbox SET state='sending' WHERE key=? AND state='ready'");
-  const retry = db.prepare("UPDATE chat_inbox SET state='ready' WHERE key=? AND state='sending'");
+  const retry = db.prepare("UPDATE chat_inbox SET state='ready',retry_at=? WHERE key=? AND state='sending'");
   const complete = db.prepare(`UPDATE chat_inbox SET state=?,text='',reply=NULL,media=NULL,filename=NULL,
     attachment=NULL,transcript=NULL WHERE key=? AND state='sending'`);
   const getCursor = db.prepare("SELECT cursor FROM chat_cursors WHERE channel='imessage'");
@@ -361,7 +362,7 @@ function phoneChat(config, db, worker, delivery, now) {
   const resultReply = db.prepare(`INSERT OR IGNORE INTO chat_inbox (key,channel,session,text,deadline,reply,filename,attachment)
     VALUES (?,'telegram',?,'',0,?,?,?)`);
   const forgetRun = db.prepare("DELETE FROM telegram_run_replies WHERE key=?");
-  const github = config.github && gitHubFixes(config.github, db, worker, now);
+  const github = config.github && gitHubFixes(config.github, db, worker, now, githubClient);
   if (Number.isSafeInteger(config.imessage?.inbox_after) && !getCursor.get()) {
     setCursor.run(config.imessage.inbox_after);
   }
@@ -400,7 +401,7 @@ function phoneChat(config, db, worker, delivery, now) {
     }
   }
 
-  async function describeResult(run, channel) {
+  async function describeResult(run, channel, includeRunId = true) {
     const heading = "Run " + run.id + " · " + (run.phase === "succeeded" ? "verified" : run.phase.replaceAll("_", " "));
     if (run.phase !== "succeeded") {
       const note = ["failed", "needs_review"].includes(run.phase)
@@ -416,7 +417,7 @@ function phoneChat(config, db, worker, delivery, now) {
     if (channel === "telegram") {
       const { content, file } = artifactFormat(bytes);
       if (file) return { text: "Here’s the finished file.", file };
-      return heading + "\n\n" + content;
+      return includeRunId ? heading + "\n\n" + content : content;
     }
     let result;
     try { result = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
@@ -434,7 +435,7 @@ function phoneChat(config, db, worker, delivery, now) {
       const run = await worker({ action: "status", run_id });
       if (!finishedRun(run)) continue;
       let reply;
-      try { reply = await describeResult(run, "telegram"); }
+      try { reply = await describeResult(run, "telegram", false); }
       catch (error) {
         if (error.status !== 409) throw error;
         reply = "Run " + run_id + " · " + error.message;
@@ -625,7 +626,8 @@ function phoneChat(config, db, worker, delivery, now) {
     await publishRunResults().catch(() => console.error("Could not collect Telegram run results"));
     github?.tick((key, session, result) => resultReply.run(digest("fix-result:" + key), session, result, null, null));
     await Promise.all(enabled.map(async (channel) => {
-      for (const { key, reply, filename, attachment, media, transcript } of outbox.all(channel)) {
+      for (const { key, reply, filename, attachment, media, transcript, retry_at } of outbox.all(channel)) {
+        if (retry_at > now()) break;
         if (!claim.run(key).changes) continue;
         try {
           let text = reply.replaceAll("\0", "");
@@ -636,10 +638,21 @@ function phoneChat(config, db, worker, delivery, now) {
           const replyTo = transcript && media ? JSON.parse(media).message_id : undefined;
           await delivery.chatReply(channel, key, text, file, replyTo);
           complete.run("sent", key);
-        } catch {
-          // Telegram cannot deduplicate a retry after an uncertain send.
-          if (channel === "imessage") retry.run(key);
-          else complete.run("uncertain", key);
+        } catch (error) {
+          if (channel === "imessage") {
+            retry.run(0, key);
+          } else {
+            const cause = error.telegramStatus ? "HTTP " + error.telegramStatus
+              : error.telegramCode ?? (error.name === "TimeoutError" ? "timeout" : "unconfirmed send");
+            if (error.retryAfterMs) {
+              retry.run(now() + error.retryAfterMs, key);
+              console.error("Telegram reply %s deferred: %s", key.slice(0, 12), cause);
+            } else {
+              // A lost response can follow a successful send. Fence automatic replay.
+              complete.run("uncertain", key);
+              console.error("Telegram reply %s unconfirmed: %s", key.slice(0, 12), cause);
+            }
+          }
           break;
         }
       }
@@ -649,7 +662,7 @@ function phoneChat(config, db, worker, delivery, now) {
   return { enqueue, publish };
 }
 
-export function awayService(config, db, worker, delivery, now = Date.now) {
+export function awayService(config, db, worker, delivery, now = Date.now, githubClient) {
   const publicUrl = config.public_url ? controlOrigin(config.public_url) : null;
   const enabled = configuredChannels(config);
   db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
@@ -681,7 +694,7 @@ export function awayService(config, db, worker, delivery, now = Date.now) {
   ]));
   // The iMessage API deduplicates the original message key across restart.
   db.exec("UPDATE grants SET imessage='ready' WHERE imessage='sending';");
-  const chat = phoneChat(config, db, worker, delivery, now);
+  const chat = phoneChat(config, db, worker, delivery, now, githubClient);
 
   async function publishControls() {
     for (const run of await worker({ action: "pending_reviews" })) {
@@ -982,6 +995,7 @@ async function main() {
   }
   process.umask(0o077);
   const config = readConfig(args.at(-1));
+  config.run_network ??= process.env.YOHAKU_RUN_NETWORK === "true";
   if (mode === "--run-status") {
     console.log(JSON.stringify(runStatus(config, args[1]), null, 2));
     return;

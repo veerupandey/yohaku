@@ -170,7 +170,7 @@ Register servers on the Linux worker host. List the tools that the agent may use
 
 ~~~sh
 yohaku mcp add notes --read-tool search_notes --write-tool append_note -- /usr/local/bin/notes-mcp
-yohaku mcp add issues --url https://mcp.example.com/mcp --bearer-token-env ISSUES_TOKEN --read-tool list_issues
+yohaku mcp add issues --shared --url https://mcp.example.com/mcp --bearer-token-env ISSUES_TOKEN --read-tool list_issues
 yohaku mcp list
 yohaku mcp get notes
 ~~~
@@ -179,13 +179,19 @@ The stdio executable runs as the worker user. Use `--env NAME` to pass a named v
 
 Restart the worker to load registrations from `~/.config/yohaku/mcp.json`. When launching a worker manually, use `serve --mcp-config PATH` to select another file. Use `yohaku mcp remove NAME` to remove a registration before restarting.
 
-Grant a server to a verified job with `--mcp`. Repeat it to grant multiple servers. In agent chat, the model decides when to start a job and which granted tool to use.
+Use `--shared` for a server that should be available to your CLI and Telegram jobs by default. The agent can search the allowed tools and load a schema when it needs one. An explicit `--mcp` list selects the servers for that run. Repeat the flag to select multiple servers.
 
 ~~~sh
 yohaku chat --agent --mcp notes --name notes-work
 ~~~
 
 MCP results use the worker's normal verification and delivery flow. If the worker loses the reply to a tool call, the run surfaces the uncertain result for review.
+
+## Give Yohaku skills and preferences
+
+Put a skill directory containing `SKILL.md` under `~/.config/yohaku/skills/` and restart the worker. For a custom skill, give the Markdown file YAML front matter with a `name` and `description`. The agent can search installed skills and read their instructions or accompanying text resources during a job.
+
+Tell Yohaku what to remember in the terminal or in your paired Telegram chat. For example, say “Remember to use warm gold for Bare & Fair holiday carousels.” You can correct that preference or ask Yohaku to forget it in either channel, including in a new chat. The same private worker stores your notes locally. It can also remember a reusable procedure after its run passes verification.
 
 ## Run parallel specialists
 
@@ -227,6 +233,8 @@ A new CLI run gets a five-minute deadline and 20 model calls by default. Use `--
 | `130` | Run stopped |
 
 ## Verify results you cannot predict
+
+The installed worker checks for readable text, and can open PNG, JPEG, GIF, and PDF files with the tools installed by `yohaku-telegram --web`. This checks delivery format. Use a task-specific verifier when success requires a test, expected contents, or evidence of an external change.
 
 Start the worker with `--artifact-verifier` pointing to an executable that you control. It receives two read-only paths, the fresh candidate result and the run manifest. A successful verifier exit accepts the candidate. The worker pins the verifier to the run and records the submitted bytes’ SHA‑256. Current clients retrieve verified results up to 16 MiB, including through a forwarded worker socket. The legacy JSON byte-array response supports up to 1 MiB.
 

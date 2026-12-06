@@ -42,6 +42,9 @@ def run(binary, fixture):
                              .replace("StateDirectory=yohaku\n", f"StateDirectory={service}\n")
                              .replace("--state-dir=%S/yohaku", f"--state-dir=%S/{service}")
                              .replace("%h/.config/yohaku/worker.env", str(model_env))
+                             .replace("%h/.config/yohaku/web.env", str(directory / "web.env"))
+                             .replace("--artifact-verifier=%h/.local/share/yohaku/result-verifier.py",
+                                      '"--artifact-verifier=' + str(template.with_name("result-verifier.py")) + '"')
                              .replace("%h/.local/bin/yohaku", '"' + binary + '"'))
         systemctl("link", str(unit_path))
         try:

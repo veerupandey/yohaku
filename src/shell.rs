@@ -1,5 +1,6 @@
 use crate::{
     artifact::{check_workspace_result, Verifier},
+    knowledge::{self, Knowledge},
     linux::{sandbox_command, Delegation},
     mcp_worker::Mcp,
     workspace,
@@ -40,6 +41,7 @@ pub(super) struct Shell {
     pub(super) browser_client: Option<PathBuf>,
     pub(super) network_available: bool,
     pub(super) specialists: bool,
+    pub(super) knowledge: Option<Arc<Knowledge>>,
     pub(super) mcp: Mcp,
     pub(super) verifier: Option<Verifier>,
     pub(super) repository_verifier: Option<Verifier>,
@@ -291,7 +293,12 @@ impl ToolPort for Shell {
             .status(&context.session)
             .map_err(io::Error::other)?;
         let mut tools = self.discover()?;
-        tools.extend(self.mcp.discover(&run)?);
+        if !run.request.mcp_defaults || self.knowledge.is_none() {
+            tools.extend(self.mcp.discover(&run)?);
+        }
+        if let Some(knowledge) = &self.knowledge {
+            tools.extend(knowledge.run_tools(!run.request.mcp_servers.is_empty()));
+        }
         Ok(tools)
     }
 
@@ -318,7 +325,21 @@ impl ToolPort for Shell {
             });
         }
         let run = self.authorized_run(context)?;
-        self.mcp.tools(&run, &call.name)?.binding(context, call)
+        if knowledge::read_tool(&call.name) && self.knowledge.is_some() {
+            return Ok(ToolBinding {
+                binding: "tools.knowledge".into(),
+                generation: 1,
+                resource: call.name.clone(),
+                class: kageha_contracts::policy::ActionClass::ReadOnly,
+                detail: "Read this worker's private knowledge or admitted capability catalog"
+                    .into(),
+                fingerprint: String::new(),
+            });
+        }
+        let resolved = Mcp::resolve(call)?;
+        self.mcp
+            .tools(&run, &resolved.name)?
+            .binding(context, &resolved)
     }
 
     fn dispatch_access_in(
@@ -333,9 +354,13 @@ impl ToolPort for Shell {
             return Ok(DispatchAccess::Exclusive);
         }
         let run = self.authorized_run(context)?;
+        if knowledge::read_tool(&call.name) && self.knowledge.is_some() {
+            return Ok(DispatchAccess::Resource(String::new()));
+        }
+        let resolved = Mcp::resolve(call)?;
         self.mcp
-            .tools(&run, &call.name)?
-            .dispatch_access_in(context, call)
+            .tools(&run, &resolved.name)?
+            .dispatch_access_in(context, &resolved)
     }
 
     fn accepts_unlisted(&self, _: &str) -> Option<bool> {
@@ -359,6 +384,13 @@ impl ToolPort for Shell {
             return self.specialist_reader(context)?.execute(call, control);
         }
         let run = self.authorized_run(context)?;
+        if let Some(knowledge) = &self.knowledge {
+            if knowledge::read_tool(&call.name) {
+                return Ok(knowledge
+                    .run(&self.mcp, &run, context, call, control)
+                    .unwrap_or_else(ToolReply::failure));
+            }
+        }
         if call.name == "check_result" {
             if call.arguments != json!({}) {
                 return Err(io::Error::new(
@@ -379,7 +411,10 @@ impl ToolPort for Shell {
             return Ok(ToolReply::success(response.to_string()));
         }
         if call.name != "shell" {
-            return self.mcp.execute(&self.ledger, &run, context, call, control);
+            let resolved = Mcp::resolve(call)?;
+            return self
+                .mcp
+                .execute(&self.ledger, &run, context, &resolved, control);
         }
         let result = self.command(&run, call, &run.attempt_id, control);
         result.map_err(|error| match error.downcast::<io::Error>() {

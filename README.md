@@ -21,7 +21,7 @@ bash yohaku-linux.run
 
 Choose your ChatGPT sign-in through Codex, an OpenAI or Anthropic API key, or an OpenAI-compatible endpoint. Yohaku uses a saved Codex login or exported provider settings automatically. Run `yohaku setup` to connect a provider and start the worker without opening chat. [Provider setup](docs/quickstart.md)
 
-To chat on Telegram, run `~/.local/bin/yohaku-telegram`. Create a bot, paste its token into the terminal prompt, and send the pairing code to your bot. [BotFather](https://t.me/BotFather) · [Telegram and GitHub setup](docs/away-controls.md)
+To chat and run jobs in Telegram, create a bot and run `~/.local/bin/yohaku-telegram`. Paste the token at the hidden prompt and send the pairing code to your bot. Add `--web` for website research and carousels. [BotFather](https://t.me/BotFather) · [Telegram and GitHub setup](docs/away-controls.md)
 
 With chat jobs and a repository connected, try “Can you fix the failing check and open a draft PR?” Yohaku checks the patch in a clean checkout and posts the draft link in the same conversation. Reopen that chat in your terminal to pick up where you left off.
 
@@ -41,6 +41,7 @@ Replies stream as they arrive. Use `/attach` to add an image mid-chat, `/status`
 ## What Yohaku handles
 
 - **Keep the work.** Reopen a conversation or run and recover its history and result.
+- **Remember how you work.** In v0.2, preferences and lessons from verified jobs follow you between the CLI and Telegram. [Skills and preferences](docs/quickstart.md#give-yohaku-skills-and-preferences)
 - **Recover after a restart.** Resume from verified state. Surface uncertain actions for review.
 - **Stop a run.** Fence new work and confirm the run’s processes and granted browser activity have stopped.
 - **Check the result.** Verify the output with a digest or a read-only verifier you provide.
@@ -52,7 +53,7 @@ Replies stream as they arrive. Use `/attach` to add an image mid-chat, `/status`
 - Audit links in a pinned Git checkout. [Repository walkthrough](docs/repository-run.md)
 - Have the agent write and review a patch, then apply it after a local Git check. [Review and apply a verified patch](docs/quickstart.md#apply-a-verified-patch)
 - Let the lead agent hand independent investigations to specialists working in parallel. [Run parallel specialists](docs/quickstart.md#run-parallel-specialists)
-- Grant a job its own set of stdio or HTTP MCP tools. [Connect MCP tools](docs/quickstart.md#connect-mcp-tools)
+- Connect stdio or HTTP MCP tools and let the agent find the ones it needs. [Connect MCP tools](docs/quickstart.md#connect-mcp-tools)
 - Use the [Rust example](examples/preview.rs) or [forward the worker socket over SSH](docs/quickstart.md#connect-over-ssh).
 - Give a run its own browser, or explicitly grant one signed-in tab. [Browser setup](docs/browser-execution.md)
 - Give an agent your own scripts and return images, animations, or videos to Telegram. [Extend Yohaku](docs/away-controls.md#extend-yohaku)

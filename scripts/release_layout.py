@@ -16,7 +16,7 @@ BROWSER_PATCHES = (
     ("Visible text", "deploy/kageha-visible-text.patch"),
 )
 ENTRYPOINTS = ("install.sh", "setup.sh", "demo.sh", "browser-session.sh", "repo-audit.sh",
-               "github-patch.sh", "telegram-setup.sh", "media-verifier.sh")
+               "github-patch.sh", "telegram-setup.sh", "media-verifier.sh", "result-verifier.py")
 VIDEOS = ("yohaku-telegram-demo.mp4", "yohaku-cli-demo.mp4")
 FILES = (
     "README.md", "CHANGELOG.md", "Cargo.toml", "Cargo.lock", "LICENSE", "SECURITY.md",

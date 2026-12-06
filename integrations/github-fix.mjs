@@ -74,7 +74,7 @@ function gitHubClient(config) {
 
 async function testedCommit(config, root, run, patch) {
   await git(root, ["init", "--quiet"]);
-  await git(root, ["fetch", "--quiet", "--no-tags", config.checkout, run.request.repository_revision]);
+  await git(root, ["fetch", "--quiet", "--no-tags", "--update-shallow", config.checkout, run.request.repository_revision]);
   await git(root, ["checkout", "--quiet", "--detach", "FETCH_HEAD"]);
   await writeFile(join(root, ".git/yohaku.patch"), patch);
   await git(root, ["apply", "--index", "--", ".git/yohaku.patch"]);
