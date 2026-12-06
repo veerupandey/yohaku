@@ -322,16 +322,32 @@ impl Worker {
                     "The worker selects saved files for chat jobs"
                 );
                 let session = self.ledger.chat_session(Some(session_id.clone()), false)?;
-                let run = session
-                    .run_id
-                    .as_deref()
-                    .map(|run_id| self.chat_context(&session_id, run_id))
+                let quote = telegram_delivery
+                    .as_ref()
+                    .and_then(|delivery| delivery.quoted_turn.as_ref());
+                let quoted = quote.and_then(|turn| self.ledger.chat_turn(&session_id, turn).ok());
+                let mut target = session.run_id.as_deref();
+                if quote.is_some() {
+                    target = quoted.as_ref().and_then(|turn| turn.run_id.as_deref());
+                    if target.is_none() {
+                        if let Some(run_id) =
+                            telegram_delivery.as_ref().and_then(|d| d.run_id.as_deref())
+                        {
+                            if self.ledger.chat_has_run(&session_id, run_id)? {
+                                target = Some(run_id);
+                            }
+                        }
+                    }
+                }
+                let run = target
+                    .map(|run_id| self.chat_context(&session_id, run_id, quote.is_none()))
                     .transpose()?;
                 let repository_job = execution
                     .as_ref()
                     .is_some_and(|request| request.repository_revision.is_some());
-                let delivery = telegram_delivery.map(|delivery| {
-                    if delivery.run_id.is_some() && delivery.run_id == session.run_id {
+                let delivery = telegram_delivery.as_ref().map(|delivery| {
+                    if delivery.run_id.as_deref().is_some() && delivery.run_id.as_deref() == target
+                    {
                         delivery.state
                     } else {
                         TelegramDeliveryState::Automatic
@@ -351,6 +367,7 @@ impl Worker {
                         self.repository.is_some() && self.shell.verifier_for(true).is_some()
                     }),
                     delivery,
+                    quote.map(|id| (id.as_str(), quoted.as_ref())),
                 )?;
                 json!(self.chat.reply(&self.ledger, &session_id, &turn_id)?)
             }
@@ -368,6 +385,7 @@ impl Worker {
                 session_id,
                 request_key,
                 request,
+                allow_parallel,
             } => {
                 yohaku::chat::check_session_id(&session_id)?;
                 ensure!(
@@ -379,6 +397,7 @@ impl Worker {
                     request,
                     Some(&session_id),
                     None,
+                    allow_parallel,
                 )?)
             }
             Command::ChatGithubDraft {
@@ -404,7 +423,7 @@ impl Worker {
             Command::Start {
                 request_key,
                 request,
-            } => json!(self.admit(&request_key, request, None, None)?),
+            } => json!(self.admit(&request_key, request, None, None, false)?),
             Command::Status { run_id } => json!(self.ledger.status(&run_id)?),
             Command::RunNote { run_id } => json!(self.ledger.run_note(&run_id)?),
             Command::Meter { run_id } => json!(self.shell.meter(&self.ledger.status(&run_id)?)?),
@@ -433,12 +452,14 @@ impl Worker {
         )
     }
 
-    fn chat_context(&self, session: &str, run_id: &str) -> Result<RunContext> {
+    fn chat_context(&self, session: &str, run_id: &str, use_earlier: bool) -> Result<RunContext> {
         let run = self.ledger.status(run_id)?;
         let source = if run.phase == Phase::Succeeded {
             Some(run.id.clone())
-        } else {
+        } else if use_earlier {
             self.ledger.latest_chat_result(session)?
+        } else {
+            None
         };
         let mut previous_result = None;
         let mut previous_reference_images = Vec::new();
@@ -502,6 +523,7 @@ impl Worker {
         mut request: yohaku::ledger::StartRequest,
         session: Option<&str>,
         turn: Option<&str>,
+        allow_parallel: bool,
     ) -> Result<Run> {
         if let Some(saved) = self.ledger.admitted(request_key)? {
             request.mcp_defaults = saved.request.mcp_defaults && request.mcp_servers.is_empty();
@@ -529,7 +551,7 @@ impl Worker {
             ensure!(
                 request.input.is_none()
                     && request.review_source.is_none()
-                    && self.ledger.latest_chat_result(session)?.as_ref() == Some(source)
+                    && self.ledger.chat_has_run(session, source)?
                     && self.ledger.artifact_sha256(source)? == request.input_sha256,
                 "The previous verified result changed before the revision started"
             );
@@ -607,13 +629,12 @@ impl Worker {
             request.mcp_servers = self.shell.mcp.shared().to_vec();
         }
         request.mcp_fingerprint = self.shell.mcp.fingerprint(&request.mcp_servers)?;
-        if let Some(turn) = turn {
-            let session = session.context("A chat turn needs a session")?;
-            self.ledger
-                .admit_for_turn(request_key, &request, session, turn)
-        } else {
-            self.ledger.admit_for_chat(request_key, &request, session)
-        }
+        ensure!(
+            turn.is_none() || session.is_some(),
+            "A chat turn needs a session"
+        );
+        self.ledger
+            .admit_run(request_key, &request, session, turn, allow_parallel)
     }
 
     fn tick(&mut self) -> Result<()> {
@@ -631,6 +652,7 @@ impl Worker {
                 proposal.request,
                 Some(&proposal.session),
                 Some(&proposal.turn),
+                proposal.allow_parallel,
             ) {
                 self.ledger
                     .finish_chat_turn(&proposal.session, &proposal.turn, Err(error))?;

@@ -334,11 +334,14 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
   CREATE TABLE IF NOT EXISTS telegram_run_replies (
     key TEXT PRIMARY KEY, run_id TEXT NOT NULL, session TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS telegram_sent_messages (
+    message_id INTEGER PRIMARY KEY, key TEXT NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS chat_inbox_ready ON chat_inbox(state, channel);
   UPDATE chat_inbox SET state='ready' WHERE channel='imessage' AND state='sending';
   UPDATE chat_inbox SET state='uncertain',text='',reply=NULL WHERE channel='telegram' AND state='sending';`);
   const columns = new Set(db.prepare("PRAGMA table_info(chat_inbox)").all().map(({ name }) => name));
-  for (const definition of ["media TEXT", "filename TEXT", "attachment BLOB", "transcript TEXT", "message_id INTEGER",
+  for (const definition of ["media TEXT", "filename TEXT", "attachment BLOB", "transcript TEXT", "message_id INTEGER", "reply_to INTEGER",
     "retry_at INTEGER NOT NULL DEFAULT 0"]) {
     if (!columns.has(definition.split(" ")[0])) db.exec("ALTER TABLE chat_inbox ADD COLUMN " + definition);
   }
@@ -347,9 +350,9 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
   }
   db.exec(`UPDATE chat_inbox SET media=NULL,filename=NULL,attachment=NULL,transcript=NULL
     WHERE state IN ('sent','uncertain') AND (media IS NOT NULL OR attachment IS NOT NULL OR transcript IS NOT NULL)`);
-  const insert = db.prepare("INSERT OR IGNORE INTO chat_inbox (key,channel,session,text,deadline,media,message_id) VALUES (?,?,?,?,?,?,?)");
+  const insert = db.prepare("INSERT OR IGNORE INTO chat_inbox (key,channel,session,text,deadline,media,message_id,reply_to) VALUES (?,?,?,?,?,?,?,?)");
   const pending = db.prepare("SELECT * FROM chat_inbox WHERE state='ready' AND reply IS NULL AND channel IN (?,?) ORDER BY rowid LIMIT 32");
-  const outbox = db.prepare("SELECT key,reply,filename,attachment,media,transcript,retry_at,deadline,message_id FROM chat_inbox WHERE state='ready' AND channel=? AND reply IS NOT NULL ORDER BY rowid LIMIT 32");
+  const outbox = db.prepare("SELECT key,reply,filename,attachment,media,transcript,retry_at,deadline,message_id,run_id FROM chat_inbox WHERE state='ready' AND channel=? AND reply IS NOT NULL ORDER BY rowid LIMIT 32");
   const setRun = db.prepare("UPDATE chat_inbox SET run_id=? WHERE key=?");
   const started = db.prepare("UPDATE chat_inbox SET started=1 WHERE key=?");
   const saveTranscript = db.prepare("UPDATE chat_inbox SET transcript=? WHERE key=?");
@@ -358,6 +361,10 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
   const retry = db.prepare("UPDATE chat_inbox SET state='ready',retry_at=? WHERE key=? AND state='sending'");
   const complete = db.prepare(`UPDATE chat_inbox SET state=?,text='',reply=NULL,media=NULL,filename=NULL,
     attachment=NULL,transcript=NULL WHERE key=? AND state='sending'`);
+  const rememberSent = db.prepare("INSERT OR IGNORE INTO telegram_sent_messages VALUES (?,?)");
+  const quotedMessage = db.prepare(`SELECT key,run_id,started,message_id,deadline FROM chat_inbox
+    WHERE session=?1 AND channel='telegram' AND
+      (key=?2 OR key=(SELECT key FROM telegram_sent_messages WHERE message_id=?3)) LIMIT 1`);
   const getCursor = db.prepare("SELECT cursor FROM chat_cursors WHERE channel='imessage'");
   const setCursor = db.prepare("INSERT OR REPLACE INTO chat_cursors VALUES ('imessage',?)");
   const watchRun = db.prepare("INSERT OR IGNORE INTO telegram_run_replies (key,run_id,session,message_id) VALUES (?,?,?,?)");
@@ -375,12 +382,12 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
     setCursor.run(config.imessage.inbox_after);
   }
 
-  function enqueue(channel, id, text, media) {
+  function enqueue(channel, id, text, media, replyTo = null) {
     const prompt = typeof text === "string" ? text.trim() : "";
     if (!prompt && !media) return;
     const key = digest(channel + ":" + id);
     insert.run(key, channel, config.chat_session, prompt, now() + 300_000,
-      media ? JSON.stringify(media) : null, channel === "telegram" ? id : null);
+      media ? JSON.stringify(media) : null, channel === "telegram" ? id : null, replyTo);
   }
 
   async function inbox() {
@@ -493,30 +500,46 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
 
   function watchTelegramResult(message, runId) {
     if (message.channel === "telegram") {
+      setRun.run(runId, message.key);
       watchRun.run(digest("result:" + message.key), runId, message.session, message.message_id);
     }
   }
 
-  async function telegramDelivery(session) {
-    if (!hasDelivery.get(session)) return { state: "automatic" };
-    const current = await worker({ action: "chat_open", session_id: session, create: false });
-    const run_id = current.run_id;
-    if (!run_id) return { state: "automatic" };
+  async function telegramQuote(session, replyTo) {
+    const key = digest("telegram:" + replyTo);
+    const row = quotedMessage.get(session, key, replyTo);
+    const quoted_turn = row?.deadline === 0 && row.message_id
+      ? digest("telegram:" + row.message_id) : row?.key ?? key;
+    const run_id = row?.run_id ?? github?.runFor(session, quoted_turn);
+    if (run_id) return { quoted_turn, run_id };
+    if (row?.started) {
+      const turn = await worker({ action: "chat_reply", session_id: session, turn_id: quoted_turn });
+      if (turn.run_id) return { quoted_turn, run_id: turn.run_id };
+    }
+    return { quoted_turn };
+  }
+
+  async function telegramDelivery(session, replyTo) {
+    if (!replyTo && !hasDelivery.get(session)) return { state: "automatic" };
+    const current = replyTo ? await telegramQuote(session, replyTo)
+      : await worker({ action: "chat_open", session_id: session, create: false });
+    const { run_id, quoted_turn } = current;
+    const quote = quoted_turn ? { quoted_turn } : {};
+    if (!run_id) return { ...quote, state: "automatic" };
     const watched = watchedRun.get(session, run_id);
-    if (watched) return { run_id, state: "pending" };
+    if (watched) return { ...quote, run_id, state: "pending" };
     let result = deliveredRun.get(session, run_id);
     if (!result) {
       // Older relays recorded the result under the originating turn's key alone.
-      const turn = current.turns?.findLast((turn) => turn.run_id === run_id);
+      const turn = quoted_turn ?? current.turns?.findLast((turn) => turn.run_id === run_id)?.id;
       if (turn) {
-        const key = digest("result:" + turn.id);
+        const key = digest("result:" + turn);
         result = resultState.get(key, session);
         if (result) setRun.run(run_id, key);
       }
     }
-    if (!result) return { state: "automatic" };
-    const state = { ready: "pending", sending: "pending", sent: "sent", uncertain: "unconfirmed" }[result.state];
-    return { run_id, state: state ?? "automatic" };
+    const state = { ready: "pending", sending: "pending", sent: "sent", uncertain: "unconfirmed" }[result?.state];
+    return state || quoted_turn ? { ...quote, run_id, state: state ?? "automatic" } : { state: "automatic" };
   }
 
   async function chatResponse(message, result, voice) {
@@ -578,7 +601,7 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
       if (Buffer.byteLength(prompt) > 16 * 1024) return "This message exceeds the 16 KiB chat limit.";
       const execution = message.channel === "telegram" && config.telegram?.run_from_chat
         ? runRequest(prompt, deadline) : undefined;
-      const telegram_delivery = message.channel === "telegram" ? await telegramDelivery(session) : undefined;
+      const telegram_delivery = message.channel === "telegram" ? await telegramDelivery(session, message.reply_to) : undefined;
       const result = await worker({ action: "chat_say", ...turn, prompt, ...(images ? { images } : {}),
         ...(telegram_delivery ? { telegram_delivery } : {}),
         ...(execution ? { execution, ...(github ? { github: github.chatTarget } : {}) } : {}) });
@@ -598,6 +621,7 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
         artifact_sha256 = artifact_sha256.toLowerCase();
       }
       const run = await worker({ action: "chat_run", ...binding, request_key: key,
+        ...(message.channel === "telegram" ? { allow_parallel: true } : {}),
         request: runRequest(task, deadline, artifact_sha256) });
       watchTelegramResult(message, run.id);
       return "Run " + run.id + " · " + run.phase.replaceAll("_", " ");
@@ -610,7 +634,12 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
     }
     let run_id = message.run_id;
     if (!run_id) {
-      ({ run_id } = await worker({ action: "chat_open", ...binding, create: false }));
+      if (message.reply_to) {
+        ({ run_id } = await telegramQuote(session, message.reply_to));
+        if (!run_id) return "There’s no job attached to the message you replied to.";
+      } else {
+        ({ run_id } = await worker({ action: "chat_open", ...binding, create: false }));
+      }
       if (!run_id) return "Chat " + session + " · no run";
       setRun.run(run_id, key);
     }
@@ -662,9 +691,13 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
       saveReply.run(text, file?.filename ?? null, file?.bytes ?? null, message.key);
     }
     await publishRunResults().catch(() => console.error("Could not collect Telegram run results"));
-    github?.tick((key, session, result) => resultReply.run(digest("fix-result:" + key), session, result, null, null, null, null));
+    github?.tick((key, session, result) => {
+      const original = quotedMessage.get(session, key, null);
+      resultReply.run(digest("fix-result:" + key), session, result, null, null,
+        github.runFor(session, key), original?.message_id ?? null);
+    });
     await Promise.all(enabled.map(async (channel) => {
-      for (const { key, reply, filename, attachment, media, transcript, retry_at, deadline, message_id } of outbox.all(channel)) {
+      for (const { key, reply, filename, attachment, media, transcript, retry_at, deadline, message_id, run_id } of outbox.all(channel)) {
         if (retry_at > now()) break;
         if (!claim.run(key).changes) continue;
         try {
@@ -673,9 +706,14 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
             text = text.slice(0, 15900).replace(/[\uD800-\uDBFF]$/, "") + "\n\nOpen Yohaku to read the full reply.";
           }
           const file = filename ? { filename, bytes: Buffer.from(attachment) } : undefined;
-          const replyTo = (deadline === 0 ? message_id : null)
+          const replyTo = (deadline === 0 || run_id ? message_id : null)
             ?? (transcript && media ? JSON.parse(media).message_id : undefined);
-          await delivery.chatReply(channel, key, text, file, replyTo);
+          const receipt = await delivery.chatReply(channel, key, text, file, replyTo);
+          if (channel === "telegram") {
+            for (const message of Array.isArray(receipt) ? receipt : [receipt]) {
+              if (Number.isSafeInteger(message?.message_id)) rememberSent.run(message.message_id, key);
+            }
+          }
           complete.run("sent", key);
         } catch (error) {
           if (channel === "imessage") {
@@ -795,8 +833,10 @@ export function awayService(config, db, worker, delivery, now = Date.now, github
             || !Number.isSafeInteger(message.message_id) || message.message_id < 1) {
           reject(403, "This message is outside the owner conversation");
         }
+        const replyTo = message.reply_to_message?.message_id;
         chat.enqueue("telegram", message.message_id, attachment ? message.caption : message.text,
-          attachment && { ...attachment, message_id: message.message_id });
+          attachment && { ...attachment, message_id: message.message_id },
+          Number.isSafeInteger(replyTo) && replyTo > 0 ? replyTo : null);
       }
       return { ok: true };
     }

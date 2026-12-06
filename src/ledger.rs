@@ -171,7 +171,7 @@ impl Ledger {
         request: &StartRequest,
         session: Option<&str>,
     ) -> Result<Run> {
-        self.admit_run(request_key, request, session, None)
+        self.admit_run(request_key, request, session, None, false)
     }
 
     pub fn admit_for_turn(
@@ -181,15 +181,16 @@ impl Ledger {
         session: &str,
         turn: &str,
     ) -> Result<Run> {
-        self.admit_run(request_key, request, Some(session), Some(turn))
+        self.admit_run(request_key, request, Some(session), Some(turn), false)
     }
 
-    fn admit_run(
+    pub fn admit_run(
         &self,
         request_key: &str,
         request: &StartRequest,
         session: Option<&str>,
         turn: Option<&str>,
+        allow_parallel: bool,
     ) -> Result<Run> {
         ensure!(
             !request_key.is_empty() && request_key.len() <= 128,
@@ -239,10 +240,14 @@ impl Ledger {
             let previous = crate::chat::session_run(&tx, session)?;
             if let Some(previous) = previous {
                 ensure!(
-                    !matches!(
-                        read_run(&tx, &previous)?.phase,
-                        Phase::Queued | Phase::Running | Phase::StopRequested | Phase::NeedsReview
-                    ),
+                    allow_parallel
+                        || !matches!(
+                            read_run(&tx, &previous)?.phase,
+                            Phase::Queued
+                                | Phase::Running
+                                | Phase::StopRequested
+                                | Phase::NeedsReview
+                        ),
                     "This chat already has an active run"
                 );
             }

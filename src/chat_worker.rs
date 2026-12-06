@@ -26,6 +26,7 @@ pub(crate) struct RunProposal {
     pub session: String,
     pub turn: String,
     pub request: StartRequest,
+    pub allow_parallel: bool,
 }
 
 pub(crate) struct RunContext {
@@ -108,6 +109,7 @@ impl ChatWorker {
         shared_mcp: bool,
         github: Option<GitHubTarget>,
         delivery: Option<TelegramDeliveryState>,
+        quote: Option<(&str, Option<&Turn>)>,
     ) -> Result<()> {
         ensure!(
             self.fixture || self.model.is_some(),
@@ -127,11 +129,20 @@ impl ChatWorker {
             return Ok(());
         }
         ensure!(active.len() < 8, "Too many chat replies are in progress");
-        let earlier_images = if images.is_empty() {
-            ledger.latest_chat_images(&session.id)?
-        } else {
-            None
+        let earlier_images = match (images.is_empty(), quote) {
+            (true, Some((turn, _))) => ledger.chat_images(&session.id, turn)?,
+            (true, None) => ledger.latest_chat_images(&session.id)?,
+            (false, _) => None,
         };
+        let quoted_request = quote.map(|(_, turn)| {
+            turn.map_or_else(
+                || json!({"available": false}),
+                |turn| {
+                    let end = turn.prompt.floor_char_boundary(turn.prompt.len().min(4096));
+                    json!({"request": &turn.prompt[..end], "being_read": turn.pending()})
+                },
+            )
+        });
         if !ledger.begin_chat_turn_with_tools(
             &session.id,
             id,
@@ -186,6 +197,7 @@ impl ChatWorker {
                     can_reuse_result,
                     github.as_ref(),
                     delivery,
+                    quoted_request.as_ref(),
                     knowledge.as_deref(),
                     &turn_key.1,
                 )
@@ -220,6 +232,12 @@ impl ChatWorker {
                             Some(true) if images.is_empty() => earlier_images
                                 .map(|(_, images)| images)
                                 .unwrap_or_else(|| prior.to_vec()),
+                            None if quoted_request.is_some()
+                                && images.is_empty()
+                                && prior.is_empty() =>
+                            {
+                                earlier_images.map(|(_, images)| images).unwrap_or_default()
+                            }
                             _ if !images.is_empty() => images,
                             _ => prior.to_vec(),
                         };
@@ -237,6 +255,7 @@ impl ChatWorker {
                                 session: turn_key.0.clone(),
                                 turn: turn_key.1.clone(),
                                 request,
+                                allow_parallel: delivery.is_some(),
                             })
                             .context("The worker is shutting down")?;
                         Ok(None)
@@ -340,6 +359,7 @@ fn complete(
     can_reuse_result: bool,
     github: Option<&GitHubTarget>,
     delivery: Option<TelegramDeliveryState>,
+    quoted_request: Option<&Value>,
     knowledge: Option<&Knowledge>,
     turn_id: &str,
 ) -> Result<ChatAnswer> {
@@ -368,6 +388,9 @@ fn complete(
             TelegramDeliveryState::Sent => " Telegram accepted the current job's outcome in this chat. If asked about its notification, tell the user the outcome has already been sent. Use a general description such as 'the result' for how it was delivered.",
             TelegramDeliveryState::Unconfirmed => " Telegram did not confirm the current job's delivery. If asked about it, explain that the delivery is unconfirmed and the user can retrieve the outcome with /result.",
         });
+    }
+    if quoted_request.is_some() {
+        instruction.push_str(" The user used Telegram's reply action. Treat the quoted request and its worker state as the target. Ignore all other jobs and their notifications when giving its status. If there is no worker state, no job has started for this request; if being_read is true, its chat turn is still being read. If the quoted message is unavailable, say you cannot identify its job. A status question alone never starts work. An explicit request to retry may start the quoted task using its original brief and available reference images.");
     }
     let mut tools = Vec::new();
     let session_id = session.id.clone();
@@ -438,10 +461,22 @@ fn complete(
         }
         messages.push(json!({"role":"assistant","content":reply}));
     }
-    if let Some(run) = run {
-        messages.push(
-            json!({"role":"user","content":format!("Latest worker run state (data):\n{}", run.state)}),
+    if let Some(request) = quoted_request {
+        let content = image_content(
+            &format!("Quoted Telegram request (data):\n{request}"),
+            earlier_images
+                .map(|(_, images)| images.as_slice())
+                .unwrap_or_default(),
         );
+        messages.push(json!({"role":"user","content":content}));
+    }
+    if let Some(run) = run {
+        let label = if quoted_request.is_some() {
+            "Quoted request's worker state"
+        } else {
+            "Latest worker run state"
+        };
+        messages.push(json!({"role":"user","content":format!("{label} (data):\n{}", run.state)}));
     }
     messages.push(json!({"role":"user","content":image_content(prompt, images)}));
     let control = Control {

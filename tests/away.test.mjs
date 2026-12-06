@@ -463,6 +463,88 @@ test("A paired Telegram request can start a job in chat and deliver it after a r
   }
 });
 
+test("Telegram keeps overlapping requests and quoted status replies attached to the right job", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const config = { chat_session: "work",
+    telegram: { owner: 42, chat: 42, polling: true, run_from_chat: true } };
+  const updates = [];
+  const replies = [];
+  const phases = new Map();
+  const digest = (id) => createHash("sha256").update("telegram:" + id).digest("hex");
+  let latest;
+  let expectedScope;
+  const worker = async (message) => {
+    const { action, turn_id, prompt, run_id } = message;
+    switch (action) {
+      case "pending_reviews": return [];
+      case "chat_say":
+        if (prompt === "Working on this?") {
+          assert.deepEqual(message.telegram_delivery, expectedScope);
+          return { reply: expectedScope.run_id
+            ? expectedScope.run_id + " · " + expectedScope.state : "That request never started." };
+        }
+        if (prompt === "Make an invitation") return {};
+        assert.equal(prompt, "Make the matcha carousel");
+        assert.equal(turn_id, digest(10));
+        phases.set("carousel", "running");
+        latest = "carousel";
+        return { run_id: "carousel" };
+      case "chat_run":
+        assert.equal(message.allow_parallel, true);
+        assert.equal(message.request.task, "Remake the party invitation as a short animation");
+        assert.equal(phases.get("carousel"), "running");
+        phases.set("invitation", "running");
+        latest = "invitation";
+        return { id: latest, phase: "running" };
+      case "chat_reply":
+        assert.equal(turn_id, digest(14));
+        return { error: "This chat already has an active run" };
+      case "chat_open": return { run_id: latest };
+      case "status": return { id: run_id, phase: phases.get(run_id) };
+      case "artifact": return Buffer.from("Finished " + run_id);
+      default: assert.fail(`Unexpected worker action ${action}`);
+    }
+  };
+  const service = awayService(config, db, worker, {
+    async telegramUpdates() { return updates.splice(0); },
+    async chatReply(channel, key, reply, file, replyTo) {
+      const message_id = 1000 + replies.length;
+      replies.push({ message_id, reply, replyTo });
+      return { message_id };
+    },
+  });
+  async function send(id, text, replyTo) {
+    updates.push({ update_id: id, message: { message_id: id, text,
+      from: { id: 42 }, chat: { id: 42, type: "private" },
+      ...(replyTo ? { reply_to_message: { message_id: replyTo } } : {}) } });
+    await service.pollTelegram();
+    await service.publish();
+    return replies.at(-1).reply;
+  }
+  assert.match(await send(10, "Make the matcha carousel"), /send the result/);
+  assert.match(await send(11, "/run Remake the party invitation as a short animation"), /invitation · running/);
+  expectedScope = { quoted_turn: digest(10), run_id: "carousel", state: "pending" };
+  assert.equal(await send(12, "Working on this?", 10), "carousel · pending");
+  expectedScope = { quoted_turn: digest(11), run_id: "invitation", state: "pending" };
+  assert.equal(await send(13, "Working on this?", 11), "invitation · pending");
+  await send(14, "Make an invitation");
+  phases.set("carousel", "succeeded");
+  await service.publish();
+  assert.equal(replies.at(-1).replyTo, 10);
+  const carouselReply = replies.at(-1).message_id;
+  expectedScope = { quoted_turn: digest(14), state: "automatic" };
+  assert.equal(await send(15, "Working on this?", 14), "That request never started.");
+  assert.equal(await send(16, "/result", 14), "There’s no job attached to the message you replied to.");
+  expectedScope = { quoted_turn: digest(10), run_id: "carousel", state: "sent" };
+  assert.equal(await send(17, "Working on this?", carouselReply), "carousel · sent");
+  assert.match(await send(18, "/result", 10), /Finished carousel/);
+  phases.set("invitation", "succeeded");
+  await service.publish();
+  await service.publish();
+  assert.deepEqual(replies.filter(({ reply }) => reply.startsWith("Finished ")).map(({ replyTo }) => replyTo), [10, 11]);
+});
+
 test("Telegram retries a deferred result after restart and fences an unconfirmed send", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "yh-telegram-retry-"));
   const path = join(root, "away.sqlite");

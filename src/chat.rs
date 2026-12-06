@@ -50,6 +50,8 @@ pub struct GitHubFix {
 pub struct TelegramDelivery {
     pub run_id: Option<String>,
     pub state: TelegramDeliveryState,
+    #[serde(default)]
+    pub quoted_turn: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -332,6 +334,20 @@ impl Ledger {
             .transpose()
     }
 
+    pub fn chat_images(&self, session: &str, turn: &str) -> Result<Option<(String, Vec<String>)>> {
+        let images: Option<String> = self
+            .connection()?
+            .query_row(
+                "SELECT images FROM chat_turn_images WHERE session_id=?1 AND turn_id=?2",
+                params![session, turn],
+                |row| row.get(0),
+            )
+            .optional()?;
+        images
+            .map(|images| Ok((turn.to_owned(), serde_json::from_str(&images)?)))
+            .transpose()
+    }
+
     pub fn latest_chat_result(&self, session: &str) -> Result<Option<String>> {
         Ok(self
             .connection()?
@@ -347,6 +363,19 @@ impl Ledger {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    pub fn chat_has_run(&self, session: &str, run: &str) -> Result<bool> {
+        Ok(self.connection()?.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM chat_sessions WHERE id=?1 AND run_id=?2
+                UNION ALL SELECT 1 FROM chat_turn_execution WHERE session_id=?1 AND run_id=?2
+                UNION ALL SELECT 1 FROM events WHERE run_id=?2 AND kind='admitted'
+                    AND json_extract(data, '$.chat_session')=?1
+             )",
+            params![session, run],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn finish_chat_turn(

@@ -119,6 +119,10 @@ export function gitHubFixes(config, db, worker, now, client = gitHubClient(confi
   return {
     chatTarget,
     status,
+    runFor(session, key) {
+      const fix = find.get(key);
+      return fix?.session === session ? fix.run_id : null;
+    },
     async start(session, key, goal, deadline) {
       let fix = find.get(key);
       if (!fix) {

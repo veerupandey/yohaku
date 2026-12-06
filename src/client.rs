@@ -56,6 +56,8 @@ pub enum Command {
         session_id: String,
         request_key: String,
         request: StartRequest,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_parallel: bool,
     },
     ChatGithubDraft {
         session_id: String,
@@ -192,6 +194,7 @@ impl Client {
             session_id: session_id.to_owned(),
             request_key: request_key.to_owned(),
             request,
+            allow_parallel: false,
         })
     }
 
