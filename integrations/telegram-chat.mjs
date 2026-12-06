@@ -251,7 +251,7 @@ export async function sendTelegramChat(endpoint, chatId, text, file, replyTo) {
       if (replyParameters) form.set("reply_parameters", JSON.stringify(replyParameters));
       const media = pages.map((bytes, i) => {
         const field = `slide${i + 1}`;
-        form.set(field, new Blob([bytes], { type: "image/png" }), `${field}.png`);
+        form.set(field, new Blob([bytes], { type: "image/jpeg" }), `${field}.jpg`);
         return { type: "photo", media: "attach://" + field,
           ...(i === 0 ? { caption: caption.text, caption_entities: caption.entities } : {}) };
       });
@@ -259,6 +259,7 @@ export async function sendTelegramChat(endpoint, chatId, text, file, replyTo) {
       const receipt = await send("sendMediaGroup", form);
       if (Array.isArray(receipt) && receipt.length === pages.length) return receipt;
       if (receipt?.status !== 400) throw telegramSendFailure(receipt?.status, "Telegram did not confirm the full carousel");
+      console.error("Telegram rejected the carousel preview; sending its original PDF.");
     }
   }
   async function upload(field) {
@@ -310,13 +311,13 @@ async function carouselPages(bytes) {
       return null;
     }
     await runMediaTool(dir, "/usr/bin/pdftoppm", [
-      "-f", "1", "-l", String(count), "-scale-to", "1800", "-png",
+      "-f", "1", "-l", String(count), "-scale-to", "1800", "-jpeg", "-jpegopt", "quality=97,optimize=y",
       "/input/carousel.pdf", "/output/slide",
     ], { mounts: ["--bind", dir, "/output"] });
     const width = String(count).length;
     const pages = await Promise.all(Array.from({ length: count }, (_, i) =>
-      readFile(join(dir, `slide-${String(i + 1).padStart(width, "0")}.png`))));
-    return pages.every((page) => mediaType(page)?.[1] === "png") ? pages : null;
+      readFile(join(dir, `slide-${String(i + 1).padStart(width, "0")}.jpg`))));
+    return pages.every((page) => startsWith(page, [255, 216, 255])) ? pages : null;
   } catch {
     // Rendering is local and precedes delivery. A verified PDF is still usable.
     return null;

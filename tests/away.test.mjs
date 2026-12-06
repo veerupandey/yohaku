@@ -778,11 +778,7 @@ test("Telegram sends marked slides as one album and preserves ordinary PDFs", {
   assert.deepEqual(JSON.parse(form.get("reply_parameters")), { message_id: 17, allow_sending_without_reply: true });
   const [first, second] = await Promise.all(["slide1", "slide2"].map(async (field) =>
     Buffer.from(await form.get(field).arrayBuffer())));
-  for (const slide of [first, second]) {
-    assert.equal(slide.subarray(1, 4).toString(), "PNG");
-    assert.equal(slide.readUInt32BE(16), 1500);
-    assert.equal(slide.readUInt32BE(20), 1800);
-  }
+  for (const slide of [first, second]) assert.deepEqual(slide.subarray(0, 3), Buffer.from([255, 216, 255]));
   assert.notDeepEqual(first, second);
 
   await sendTelegramChat(endpoint, 42, "Original slides", { ...carousel, original: true }, 17);

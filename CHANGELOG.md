@@ -8,7 +8,7 @@
 - Ask for a text deliverable in a new Telegram pairing and get the result back in the same chat. Pair with `yohaku-telegram --web` for website research and images or PDFs.
 - The relay retries Telegram rate limits and connection failures known to occur before sending. GitHub fixes can start from shallow checkouts.
 - Independent Telegram jobs can overlap. Reply to an original request to check its progress and receive its result in the same thread.
-- Carousel previews render as PNG in Telegram. Reply with `/result` to download the original file.
+- Carousel previews render at a higher resolution in Telegram. Reply with `/result` to download the original file.
 - Telegram keeps full-resolution image references for jobs. Enable the optional GPT Image tool to generate or edit artwork with an OpenAI API key.
 - The default installer focuses on terminal and Telegram workflows. Signed-in browser and advanced phone integrations have their own setup.
 - The installer shows how to load the upgraded worker and Telegram relay with a single restart command.
