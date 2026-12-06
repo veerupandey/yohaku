@@ -1,10 +1,9 @@
 # Yohaku from Telegram
 
-[Watch the 15-second iPhone demo](yohaku-telegram-demo.mp4). The video cuts between the native Telegram and GitHub views and closes on the passing check.
+[Watch the 15-second iPhone demo](yohaku-telegram-demo.mp4). The native Telegram capture follows two messages, from a festive Gen Z brief to a five-slide request. Yohaku researched the product and its official photos, handed the findings to an imagineer, and delivered the five verified slides as one swipeable album. The edit shortens the waits.
 
-- A plain message asks for an Instagram ad for Bare & Fair’s saffron face oil. Yohaku uses the product photo from the site, checks the PNG, and sends the finished image in the same chat. [Bare & Fair’s product page](https://bareandfair.ca/products/saffron-turmeric-face-oil)
-- The recording reopens the earlier `/fix` request for a square-root regression. The agent chose a patch, and the relay ran the check in a clean checkout before opening the draft and sending its link. [Failing baseline](https://github.com/veerupandey/sqrt_test/actions/runs/47555701361) · [Draft PR #2](https://github.com/veerupandey/sqrt_test/pull/2) · [Passing CI](https://github.com/veerupandey/sqrt_test/actions/runs/47556540894/job/145787964430)
+The campaign, **Light up your night**, uses the official photos of Bare & Fair’s Saffron & Turmeric Face Oil. [Product page](https://bareandfair.ca/products/saffron-turmeric-face-oil)
 
-The earlier [restart recovery pilot](https://github.com/veerupandey/sqrt_test/pull/1) resumed the worker under the same run ID and recovered the same draft after a relay restart.
+An earlier iPhone demo shows a finished Bare & Fair ad and a tested draft PR for a square-root regression. The relay ran the check in a clean checkout before opening the draft and sending its link. A separate restart pilot recovered the same draft after the worker and relay restarted. [Ad and draft PR demo (MP4)](https://github.com/veerupandey/yohaku/releases/download/v0.1.0/yohaku-telegram-demo.mp4) · [Draft PR #2](https://github.com/veerupandey/sqrt_test/pull/2) · [Restart pilot](https://github.com/veerupandey/sqrt_test/pull/1)
 
 [Set up your own Telegram bot](away-controls.md#set-up-telegram) or [connect a repository for `/fix`](away-controls.md#fix-a-github-check-from-telegram).

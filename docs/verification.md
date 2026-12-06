@@ -28,6 +28,8 @@ A hosted media request generated a 3.6 MB PNG that passed the worker verifier. I
 
 The live CLI demo fetched Bare & Fair’s product page. Yohaku reduced the page to two readable extracts, ran product and image researchers in parallel, handed their findings to an imagineer, and composed five slides with the official product photos. The verifier accepted five distinct 1080 × 1350 JPGs in the ZIP and the retrieved bytes matched the verified digest. [Watch the run](yohaku-cli-demo.mp4)
 
+The live iPhone demo started a separate carousel job from a follow-up in the private Telegram chat. Yohaku fetched the official page, supplied extracts to its researchers, and used their findings to develop **Light up your night**. The worker verified that the carousel PDF had five pages, and the relay delivered them as one Telegram album. Each slide opened in the native photo viewer. [Watch the Telegram run](yohaku-telegram-demo.mp4)
+
 ## Parallel specialists
 
 With `serve --specialists`, a hosted lead agent delegated two independent file lookups and combined their findings into the expected artifact using nine of sixteen shared model calls. The Linux fixture checked that specialists overlapped, received only the workspace reader, and kept their completed findings available when the lead resumed after a worker restart. The Stop fixture confirmed cancellation before reporting the run stopped. [Specialist setup](quickstart.md#run-parallel-specialists)

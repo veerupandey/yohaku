@@ -6,9 +6,9 @@ Yohaku is an open-source agent runner for Telegram and the terminal. Describe th
 
 [Download Yohaku](https://github.com/veerupandey/yohaku/releases/latest) · [Quick start](#quick-start) · [Provider settings](docs/quickstart.md#use-environment-variables) · [Terminal demo](#chat-from-your-terminal)
 
-<a href="https://github.com/veerupandey/yohaku/releases/latest/download/yohaku-telegram-demo.mp4"><img src="docs/telegram-demo.gif" width="290" alt="Yohaku completes a real task in Telegram on an iPhone"></a>
+<a href="https://github.com/veerupandey/yohaku/releases/download/v0.1.0/yohaku-telegram-carousel.mp4"><img src="docs/telegram-demo.gif" width="290" alt="Yohaku delivers five Instagram slides in a native Telegram album on iPhone"></a>
 
-One Telegram chat, two real outcomes. Yohaku sends a finished Bare & Fair ad and returns a draft PR for a failing square-root check. [Download the iPhone demo (MP4)](https://github.com/veerupandey/yohaku/releases/latest/download/yohaku-telegram-demo.mp4) · [Demo details](docs/telegram-demo.md) · [Draft PR #2](https://github.com/veerupandey/sqrt_test/pull/2)
+A creative brief in Telegram becomes a five-slide Instagram carousel. Yohaku researches Bare & Fair’s product, develops the campaign, and sends the finished album back to the same chat. [Download the iPhone demo (MP4)](https://github.com/veerupandey/yohaku/releases/download/v0.1.0/yohaku-telegram-carousel.mp4) · [Demo details and GitHub pilot](docs/telegram-demo.md)
 
 ## Quick start
 
