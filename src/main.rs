@@ -341,6 +341,7 @@ impl RunOptions {
             network: self.network,
             input,
             input_run: None,
+            reference_images: Vec::new(),
             repository_revision: self.revision.clone(),
             repository_fingerprint: None,
             model_fingerprint: None,

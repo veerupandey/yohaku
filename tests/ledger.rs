@@ -22,6 +22,7 @@ fn fixture_request() -> StartRequest {
         mcp_fingerprint: None,
         review_source: None,
         input_run: None,
+        reference_images: Vec::new(),
     }
 }
 

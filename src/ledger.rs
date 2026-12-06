@@ -43,6 +43,8 @@ pub struct StartRequest {
     pub input: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_images: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,6 +260,16 @@ impl Ledger {
                     && Uuid::parse_str(source).is_ok_and(|id| id.to_string() == *source)
             }),
             "Invalid previous result reference"
+        );
+        ensure!(
+            request.reference_images.len() <= crate::chat::MAX_CHAT_IMAGES
+                && request
+                    .reference_images
+                    .iter()
+                    .map(String::len)
+                    .sum::<usize>()
+                    <= crate::chat::MAX_CHAT_IMAGE_DATA,
+            "Reference images exceed the chat attachment limit"
         );
         ensure!(
             now_ms()? < request.deadline_unix_ms,

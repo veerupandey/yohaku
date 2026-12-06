@@ -3,6 +3,7 @@ use crate::{
     shell::digest,
 };
 use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -178,6 +179,13 @@ pub(super) fn prepare(
         .context("Read the previous verified result")?;
         save_snapshot(stage.path().join("input.snapshot"), &bytes)?;
     }
+    if let Some(path) = references(&folder, run) {
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        for image in reference_files(run) {
+            let (name, bytes) = image?;
+            save_snapshot(path.join(name), &bytes)?;
+        }
+    }
     let archive_sha256 = if let Some(revision) = &run.request.repository_revision {
         let repository = repository.context("The admitted Git checkout is unavailable")?;
         ensure!(
@@ -235,7 +243,44 @@ pub(super) fn verify(workspace: &Path, run: &Run) -> Result<Binding> {
         )
         .context("The previous result snapshot changed")?;
     }
+    if let Some(path) = references(workspace, run) {
+        open_workspace(&path)?;
+        ensure!(
+            fs::read_dir(&path)?.count() == run.request.reference_images.len(),
+            "The reference image set changed"
+        );
+        for image in reference_files(run) {
+            let (name, bytes) = image?;
+            ensure!(
+                read_artifact(&path.join(name), None)? == bytes,
+                "A reference image changed"
+            );
+        }
+    }
     Ok(binding)
+}
+
+pub(super) fn references(workspace: &Path, run: &Run) -> Option<PathBuf> {
+    (!run.request.reference_images.is_empty()).then(|| workspace.with_file_name("references"))
+}
+
+fn reference_files(run: &Run) -> impl Iterator<Item = Result<(String, Vec<u8>)>> + '_ {
+    run.request
+        .reference_images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            let (header, data) = image.split_once(',').context("Invalid reference image")?;
+            let extension = match header {
+                "data:image/jpeg;base64" => "jpg",
+                "data:image/png;base64" => "png",
+                _ => anyhow::bail!("Unsupported reference image format"),
+            };
+            Ok((
+                format!("image-{}.{extension}", index + 1),
+                STANDARD.decode(data)?,
+            ))
+        })
 }
 
 fn repository_fingerprint(path: &Path) -> Result<String> {

@@ -75,6 +75,8 @@ FIRST_TELEGRAM_TASK = "Create a short checklist for getting a shipment ready."
 FIRST_TELEGRAM_RESULT = "## Shipment checklist\n- Check the address\n- Pack and label the box"
 CAROUSEL_TASK = "Make a five-slide carousel for this release"
 REFINE_CAROUSEL = "Make it more polished"
+REFINE_WITH_IMAGE = "Use the attached reference image to revise the carousel"
+FAILED_REVISION = "User request:\nTry\n\nTask details:\nUse the red, blue and green reference images."
 KEEP_CHECK = "Remember that notes.txt should read Release ready for owner/fixture"
 DRAFT_TASK = "Fix the release check and send me the draft PR"
 LESSON = "Use the carousel PDF subject marker so Telegram renders individual slides."
@@ -202,9 +204,11 @@ def knowledge_turn(prompt, messages, names, reply):
             state, = [json.loads(message["content"][len(prefix):]) for message in messages
                       if message["role"] == "user" and message["content"].startswith(prefix)]
             assert state["phase"] == "failed", state
+            assert state["task"] == "Try" and state["note"] is None, state
             previous = state["previous_verified_result"]
             assert previous["format"] == "PDF" and previous["task"] == CAROUSEL_TASK, previous
             assert previous["size"] > 48 * 1024 and previous["id"] != state["id"], previous
+            assert not any(isinstance(message["content"], list) for message in messages), messages
             call("start_run", task=prompt, use_previous_result=True)
         elif not results:
             assert "YOHAKU_PREVIOUS_WORKSPACE" in messages[0]["content"]
@@ -213,6 +217,7 @@ def knowledge_turn(prompt, messages, names, reply):
                 "set -e\n"
                 f"printf '%s  %s\\n' '{expected}' \"$YOHAKU_INPUT\" | sha256sum --check\n"
                 "grep -qx 'Keep original typography' \"$YOHAKU_PREVIOUS_WORKSPACE/reference.txt\"\n"
+                "test -z \"${YOHAKU_REFERENCES:-}\"\n"
                 "if (printf bad >> \"$YOHAKU_INPUT\") 2>/dev/null; then exit 17; fi\n"
                 "if (printf bad >> \"$YOHAKU_PREVIOUS_WORKSPACE/reference.txt\") 2>/dev/null; then exit 18; fi\n"
                 + write_carousel(polished=True)
@@ -220,6 +225,21 @@ def knowledge_turn(prompt, messages, names, reply):
         else:
             assert json.loads(results[-1])["exit_code"] == 0, results
             done("The polished carousel is ready.")
+    elif prompt == REFINE_WITH_IMAGE:
+        if "start_run" in names:
+            assert messages[-1]["content"][1]["image_url"]["url"] == IMAGE
+            call("start_run", task=prompt, use_previous_result=True)
+        elif not results:
+            expected = hashlib.sha256(b64decode(IMAGE.split(",", 1)[1])).hexdigest()
+            call("shell", command=(
+                "set -e\n"
+                f"printf '%s  %s\\n' '{expected}' \"$YOHAKU_REFERENCES/image-1.png\" | sha256sum --check\n"
+                "if (printf bad >> \"$YOHAKU_REFERENCES/image-1.png\") 2>/dev/null; then exit 17; fi\n"
+                + write_carousel(polished=True)
+            ), timeout_s=5)
+        else:
+            assert json.loads(results[-1])["exit_code"] == 0, results
+            done("The carousel uses the attached reference.")
     elif CAROUSEL_TASK in prompt:
         if "start_run" in names:
             call("start_run", task=CAROUSEL_TASK)
@@ -318,7 +338,7 @@ def provider(gate, requests, specialist_finish, specialist_stop):
                 prompt = SPECIALIST_TASK
             requests[prompt] += 1
             names = [spec["function"]["name"] for spec in body.get("tools", [])]
-            if prompt in (FIRST_TELEGRAM_TASK, KEEP_STYLE, CORRECT_STYLE, KEEP_CHECK, REFINE_CAROUSEL) or prompt.startswith("Recall verified lesson ") or (
+            if prompt in (FIRST_TELEGRAM_TASK, KEEP_STYLE, CORRECT_STYLE, KEEP_CHECK, REFINE_CAROUSEL, REFINE_WITH_IMAGE) or prompt.startswith("Recall verified lesson ") or (
                 CAROUSEL_TASK in prompt or DRAFT_TASK in prompt
             ):
                 return knowledge_turn(prompt, messages, names, self.json_reply)
@@ -412,8 +432,15 @@ def provider(gate, requests, specialist_finish, specialist_stop):
                 self.json_reply({"role": "assistant", "content": GITHUB_URL})
             elif prompt in (IMAGE_PROMPT, IMAGE_FOLLOW_UP):
                 assert not body.get("tools")
-                assert current[1:] == [{"type": "image_url", "image_url": {"url": IMAGE}}], current
+                image_turns = [message["content"] for message in messages if message["role"] == "user"
+                               and isinstance(message["content"], list)]
+                image_turn, = image_turns
+                assert image_turn[0]["text"] == IMAGE_PROMPT
+                assert image_turn[1:] == [{"type": "image_url", "image_url": {"url": IMAGE}}], image_turn
+                assert prompt != IMAGE_FOLLOW_UP or current == IMAGE_FOLLOW_UP, current
                 self.json_reply({"role": "assistant", "content": "I received the image."})
+            elif prompt == FAILED_REVISION:
+                self.json_reply({"role": "assistant", "content": "Needs input: Re-upload the red, blue and green reference images."})
             elif prompt == BLOCK_TASK:
                 self.json_reply({"role": "assistant", "content": BLOCK_NOTE})
             elif prompt == PATCH_TASK:
@@ -1072,7 +1099,15 @@ def exercise(binary, cgroup, root):
         print("PASS  Telegram corrected a CLI preference, then used it with a discovered skill and MCP tool to deliver five slides.")
         print("PASS  The verified carousel lesson was recalled from a new CLI session after worker restart.")
 
-        call("chat", "--resume", "telegram-knowledge", input=f"/run {BLOCK_TASK}\n/detach\n")
+        call("chat", "--resume", "telegram-knowledge", "--image", str(photo), "--prompt", IMAGE_PROMPT)
+        for _ in range(12):
+            call("chat", "--resume", "telegram-knowledge", "--prompt", AGENT_QUESTION)
+        failed_request = {
+            "task": FAILED_REVISION,
+            "input_sha256": hashlib.sha256(FAILED_REVISION.encode()).hexdigest(),
+            "deadline_unix_ms": time.time_ns() // 1_000_000 + 60_000, "max_model_calls": 4,
+        }
+        rpc("chat_run", session_id="telegram-knowledge", request_key="old-failed-revision", request=failed_request)
         failed = rpc("chat_open", session_id="telegram-knowledge", create=False)["run_id"]
         wait_for(lambda: rpc("status", run_id=failed)["phase"] == "failed",
                  "The intermediate job did not fail")
@@ -1085,7 +1120,11 @@ def exercise(binary, cgroup, root):
         assert request["input_run"] == carousel and "input" not in request, request
         assert call("artifact", revision_run).stdout == carousel_pdf(polished=True)
         assert call("artifact", carousel).stdout == carousel_pdf()
-        print("PASS  A Telegram revision reopened its earlier album and read-only working files after a failed job and restart.")
+        print("PASS  A Telegram revision reopened its album after restart without inheriting stale images or the failed job's invented requirements.")
+        revised_with_attachment = call("chat", "--resume", "telegram-knowledge", "--agent",
+                                        "--image", str(photo), "--prompt", REFINE_WITH_IMAGE)
+        assert revised_with_attachment.stdout == carousel_pdf(polished=True)
+        print("PASS  A current reference image reached the revision workspace as an exact read-only file.")
 
         assert "I’ll remember" in call("chat", "--resume", "cli-knowledge", "--prompt", KEEP_CHECK).stdout
         assert "send the draft here" in " ".join(relay(3, "create", DRAFT_TASK)["replies"])

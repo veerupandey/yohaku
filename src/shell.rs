@@ -218,6 +218,8 @@ impl Shell {
         }
         let previous = self.previous_workspace(run);
         reads.extend(previous.iter().cloned());
+        let references = workspace::references(&self.workspace(run), run);
+        reads.extend(references.iter().cloned());
         ensure!(
             !run.request.network || self.network_available,
             "The worker's requested network namespace is unavailable"
@@ -240,6 +242,9 @@ impl Shell {
         }
         if let Some(path) = previous {
             command.env("YOHAKU_PREVIOUS_WORKSPACE", path);
+        }
+        if let Some(path) = references {
+            command.env("YOHAKU_REFERENCES", path);
         }
         if let Some(toolchain) = &self.browser_toolchain {
             command.env("YOHAKU_BROWSER_TOOLCHAIN", toolchain);

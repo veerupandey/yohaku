@@ -9,6 +9,7 @@
 - The relay retries Telegram rate limits and connection failures known to occur before sending. GitHub fixes can start from shallow checkouts.
 - The installer shows how to load the upgraded worker and Telegram relay with a single restart command.
 - Ask for edits to a file or carousel in the same conversation. Yohaku reopens the last verified result and can reuse its working files.
+- Chat jobs receive their selected reference images as files. Retries preserve the user's brief and avoid treating old attachments or failure reports as new requirements.
 
 ## 0.1.0
 

@@ -299,21 +299,22 @@ impl Ledger {
         Ok(true)
     }
 
-    pub fn latest_chat_images(&self, session: &str) -> Result<Vec<String>> {
-        let saved: Option<String> = self
+    pub fn latest_chat_images(&self, session: &str) -> Result<Option<(String, Vec<String>)>> {
+        let saved: Option<(String, String)> = self
             .connection()?
             .query_row(
-                "SELECT i.images FROM chat_turns t JOIN chat_turn_images i
-             ON t.session_id=i.session_id AND t.id=i.turn_id
-             WHERE t.session_id=?1 AND t.reply IS NOT NULL ORDER BY t.rowid DESC LIMIT 1",
-                [session],
-                |row| row.get(0),
+                "SELECT t.id,i.images FROM (
+                    SELECT rowid,id,reply FROM chat_turns
+                    WHERE session_id=?1 ORDER BY rowid DESC LIMIT ?2
+                 ) t JOIN chat_turn_images i ON i.session_id=?1 AND i.turn_id=t.id
+                 WHERE t.reply IS NOT NULL ORDER BY t.rowid DESC LIMIT 1",
+                params![session, RECENT_TURNS],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        Ok(saved
-            .map(|images| serde_json::from_str(&images))
-            .transpose()?
-            .unwrap_or_default())
+        saved
+            .map(|(turn, images)| Ok((turn, serde_json::from_str(&images)?)))
+            .transpose()
     }
 
     pub fn latest_chat_result(&self, session: &str) -> Result<Option<String>> {
