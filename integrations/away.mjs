@@ -409,6 +409,9 @@ function phoneChat(config, db, worker, delivery, now, githubClient) {
       const reason = channel === "telegram" && note === "The artifact verifier rejected the candidate"
         ? "The file failed its delivery check."
         : note;
+      if (channel === "telegram" && !includeRunId && reason) {
+        return reason.replace(/^Needs input:\s*/, "");
+      }
       return [heading, reason].filter(Boolean).join("\n");
     }
     const artifact = await worker({ action: "artifact", run_id: run.id });

@@ -367,6 +367,9 @@ test("Telegram posts one verified result after a relay restart and accepts follo
   phase = "failed";
   assert.equal((await service.submit(5, task)).status, 200);
   await service.publish();
+  assert.equal(replies.at(-1), "Attach the fixture file.");
+  assert.equal((await service.submit(6, "/result")).status, 200);
+  await service.publish();
   assert.match(replies.at(-1), /^Run run-2 · failed\nNeeds input: Attach the fixture file\.$/);
   assert.equal(artifactReads, 2);
 });

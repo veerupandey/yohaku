@@ -2,6 +2,7 @@ use anyhow::{ensure, Context, Result};
 use kageha_sandbox::ProcessSandbox;
 use sha2::{Digest, Sha256};
 use std::{
+    fmt,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -11,6 +12,20 @@ use std::{
     time::{Duration, Instant},
 };
 use yohaku::ledger::{now_ms, Run, MAX_ARTIFACT_BYTES};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RejectedArtifact {
+    File,
+    FinalText,
+}
+
+impl fmt::Display for RejectedArtifact {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("The artifact verifier rejected the candidate")
+    }
+}
+
+impl std::error::Error for RejectedArtifact {}
 
 pub(super) struct Verifier {
     path: PathBuf,
@@ -62,10 +77,7 @@ impl Verifier {
         let end = Instant::now() + Duration::from_millis(deadline.min(3000));
         loop {
             if let Some(status) = child.try_wait()? {
-                ensure!(
-                    status.success(),
-                    "The artifact verifier rejected the candidate"
-                );
+                ensure!(status.success(), RejectedArtifact::File);
                 return Ok(());
             }
             if Instant::now() >= end {
@@ -107,7 +119,16 @@ pub(super) fn verify_and_save(
     let parent = workspace
         .parent()
         .context("Run state directory is missing")?;
-    verify_candidate(run, verifier, parent, &bytes)?;
+    verify_candidate(run, verifier, parent, &bytes).map_err(|error| {
+        if source == "answer"
+            && run.request.repository_revision.is_none()
+            && error.is::<RejectedArtifact>()
+        {
+            RejectedArtifact::FinalText.into()
+        } else {
+            error
+        }
+    })?;
     save_snapshot(parent.join("verified.result"), &bytes)?;
     Ok((format!("{:x}", Sha256::digest(&bytes)), bytes.len(), source))
 }

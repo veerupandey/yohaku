@@ -326,6 +326,7 @@ impl Ledger {
             .connection()?
             .query_row(
                 "SELECT COALESCE(json_extract(data, '$.evidence.input_needed'),
+                             json_extract(data, '$.evidence.agent_message'),
                              json_extract(data, '$.evidence.reason'))
              FROM events WHERE run_id=?1 AND kind='completion' ORDER BY cursor DESC LIMIT 1",
                 [id],

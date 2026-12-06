@@ -1,5 +1,5 @@
 use crate::{
-    artifact::{read_artifact, verify_and_save, Verifier},
+    artifact::{read_artifact, verify_and_save, RejectedArtifact, Verifier},
     browser::Browser,
     chat_worker::{user_request, ChatWorker, RunContext},
     knowledge::Knowledge,
@@ -795,7 +795,11 @@ impl Worker {
                     .completion
                     .as_ref()
                     .and_then(|completion| completion.result["message"].as_str());
-                let input_needed = answer.filter(|text| text.starts_with("Needs input: "));
+                let input_needed = answer
+                    .map(str::trim)
+                    .and_then(|text| text.strip_prefix("Needs input:"))
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
                 let check = match input_needed {
                     Some(_) => Err(anyhow::anyhow!(
                         "The agent needs input to complete this run"
@@ -810,14 +814,30 @@ impl Worker {
                         json!({"artifact_sha256": digest, "artifact_source": source, "size": size, "input_sha256": run.request.input_sha256,
                             "repository_revision": binding.repository_revision, "archive_sha256": binding.archive_sha256}),
                     ),
-                    Err(error) => (
-                        Phase::Failed,
-                        json!({
-                            "reason": format!("{error:#}"),
-                            "input_needed": input_needed
-                                .map(|text| &text[..text.floor_char_boundary(text.len().min(1024))]),
-                        }),
-                    ),
+                    Err(error) => {
+                        let clip = |text: &str| {
+                            text[..text.floor_char_boundary(text.len().min(1024))].to_owned()
+                        };
+                        let agent_message = (error.downcast_ref::<RejectedArtifact>()
+                            == Some(&RejectedArtifact::FinalText))
+                        .then(|| {
+                            answer.map(|text| {
+                                format!(
+                                    "The job ended before producing a file.\n\n{}",
+                                    clip(text.trim())
+                                )
+                            })
+                        })
+                        .flatten();
+                        (
+                            Phase::Failed,
+                            json!({
+                                "reason": format!("{error:#}"),
+                                "input_needed": input_needed.map(|text| format!("Needs input: {}", clip(text))),
+                                "agent_message": agent_message,
+                            }),
+                        )
+                    }
                 };
                 let completed =
                     self.ledger
@@ -1036,6 +1056,9 @@ fn spec(
     };
     if browser_toolchain {
         content.push_str("\n\nA read-only browser toolchain is available at YOHAKU_BROWSER_TOOLCHAIN. Launch a browser with a private profile and use your own scripts. Save scripts, browser state, and output at relative paths in the current working directory. The workspace persists across shell calls. Each call has a fresh /tmp.");
+    }
+    if run.request.network {
+        content.push_str("\n\nWhen a job depends on a linked visual, try the public page, its media metadata, and public preview assets before asking the user. Use the available visuals if they support the requested result. A caption alone does not establish the design. If the missing visual is essential, end with 'Needs input: ' followed by a short request for exactly what would unblock you.");
     }
     if run.request.input.is_some() {
         content.push_str("\n\nYOHAKU_INPUT is an environment variable containing the path to the immutable input snapshot. Read it with cat \"$YOHAKU_INPUT\" or open that path from your script.");

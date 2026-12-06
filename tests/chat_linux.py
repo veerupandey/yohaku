@@ -57,6 +57,8 @@ IMAGE_FOLLOW_UP = "Does the same attachment remain available?"
 STOP_TASK = "Wait in the fixture sandbox"
 BLOCK_TASK = "Use the missing fixture input"
 BLOCK_NOTE = "Needs input: Attach the missing fixture file."
+VISUAL_INPUT_TASK = "Make a graphic based on the linked fixture post"
+VISUAL_INPUT_REPLY = "I could see the caption. Please send a screenshot of the post so I can match its visual layout."
 PATCH_TASK = "Polish the release note and return a Git patch"
 LARGE_TASK = "Create the large binary transport fixture"
 LARGE_ARTIFACT = bytes(range(256)) * 10000
@@ -443,6 +445,8 @@ def provider(gate, requests, specialist_finish, specialist_stop):
                 self.json_reply({"role": "assistant", "content": "Needs input: Re-upload the red, blue and green reference images."})
             elif prompt == BLOCK_TASK:
                 self.json_reply({"role": "assistant", "content": BLOCK_NOTE})
+            elif prompt == VISUAL_INPUT_TASK:
+                self.json_reply({"role": "assistant", "content": VISUAL_INPUT_REPLY})
             elif prompt == PATCH_TASK:
                 assert body.get("tools")
                 self.json_reply({"role": "assistant", "content": PATCH.decode()})
@@ -913,11 +917,17 @@ def exercise(binary, cgroup, root):
         unavailable = call("chat", "--name", "unconfigured-job", "--agent", "--prompt", UNCONFIGURED_JOB)
         assert "needs a result check" in unavailable.stdout
         assert rpc("chat_open", session_id="unconfigured-job", create=False)["run_id"] is None
-        verifier.write_text('#!/bin/sh\ntest -s "$1" && ! grep -Eq "^invalid format$|^diff --git " "$1"\n')
+        verifier.write_text('#!/bin/sh\ntest -s "$1" && ! grep -Eq "^invalid format$|^diff --git |^I could see the caption\\." "$1"\n')
         verifier.chmod(0o700)
         workers[-1].terminate()
         workers[-1].wait(timeout=5)
         start()
+        visual = json.loads(call("start", "--task", VISUAL_INPUT_TASK).stdout)
+        wait_for(lambda: rpc("status", run_id=visual["id"])["phase"] == "failed",
+                 "The missing visual job did not finish")
+        assert VISUAL_INPUT_REPLY in rpc("run_note", run_id=visual["id"])
+        rpc("artifact", run_id=visual["id"], error=True)
+        print("PASS  A natural screenshot request survives a rejected text result without publishing an artifact.")
         github_session = "github-chat"
         configured = call("chat", "--name", github_session, "--agent", "--prompt", AGENT_TASK)
         assert configured.stdout.encode() == ARTIFACT
