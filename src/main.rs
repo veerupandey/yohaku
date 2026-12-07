@@ -1,686 +1,521 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use base64::Engine;
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
-
-#[cfg(target_os = "linux")]
-mod artifact;
-#[cfg(target_os = "linux")]
-mod browser;
-mod chat_input;
-mod chat_terminal;
-#[cfg(target_os = "linux")]
-mod chat_worker;
-#[cfg(target_os = "linux")]
-mod chrome;
-mod git_patch;
-#[cfg(target_os = "linux")]
-mod knowledge;
-#[cfg(target_os = "linux")]
-mod linux;
-mod mcp_config;
-#[cfg(target_os = "linux")]
-mod mcp_worker;
-#[cfg(target_os = "linux")]
-mod model_provider;
-mod review;
-#[cfg(target_os = "linux")]
-mod shell;
-#[cfg(target_os = "linux")]
-mod worker;
-#[cfg(target_os = "linux")]
-mod workspace;
-
-use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use serde_json::json;
+use std::{
+    fs,
+    io::{self, BufRead, Read, Write},
+    path::{Path, PathBuf},
+    sync::{atomic::AtomicBool, Arc},
+};
 use yohaku::{
-    client::Client,
-    ledger::{now_ms, Phase, Run, StartRequest, MAX_INPUT_BYTES},
+    agent::{self, AgentOptions},
+    chrome_cdp, connect, daemon, handoff,
+    model::{ModelClient, ProviderConfig},
+    schedule, secrets,
+    session::{self, SessionPaths},
+    setup,
 };
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "A durable Linux agent runner built on Kageha",
-    after_help = "Run yohaku without arguments to open chat. Use yohaku setup to connect a provider."
+    about = "Yohaku — lean Freehand autonomous agent harness for macOS, Linux, and Windows"
 )]
-struct Args {
-    /// Print a readable summary for run controls. JSON is the default.
-    #[arg(long, global = true)]
-    human: bool,
+struct Cli {
+    /// Directory for sessions, memory, skills, chrome-profile, and daemon state.
+    #[arg(long, env = "YOHAKU_STATE_DIR", global = true)]
+    state_dir: Option<PathBuf>,
+
+    /// Explicit signed-in Chrome CDP URL (ws:// or http://).
+    #[arg(long, env = "YOHAKU_CHROME_CDP_URL", global = true)]
+    chrome_cdp: Option<String>,
+
+    /// Chrome user data directory containing DevToolsActivePort.
+    #[arg(long, env = "YOHAKU_CHROME_DATA_DIR", global = true)]
+    chrome_data_dir: Option<PathBuf>,
+
     #[command(subcommand)]
-    command: Option<Action>,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
-enum Action {
-    /// Connect a model provider and start the local worker.
-    Setup,
-    /// Start the independent Linux worker and its local control socket.
-    Serve {
-        #[arg(long)]
-        state_dir: PathBuf,
-        #[arg(long)]
-        cgroup_root: Option<PathBuf>,
-        #[cfg(feature = "test-fixture")]
-        #[arg(long, hide = true)]
-        fixture: bool,
-        /// Read-only toolchain directory available to scripts running a private browser.
-        #[arg(long)]
-        browser_toolchain: Option<PathBuf>,
-        /// Private operator grant for one existing signed-in Chromium tab.
-        #[arg(long)]
-        signed_in_browser: Option<PathBuf>,
-        /// Enable opt-in isolated networking through RootlessKit.
-        #[arg(long, env = "YOHAKU_RUN_NETWORK")]
-        run_network: bool,
-        /// Operator-supplied read-only verifier for runs without an expected digest.
-        #[arg(long)]
-        artifact_verifier: Option<PathBuf>,
-        /// Operator-granted Git repository for revision-pinned runs.
-        #[arg(long)]
-        repository: Option<PathBuf>,
-        /// Use this verifier for jobs pinned to the configured repository.
-        #[arg(long, requires = "repository")]
-        repository_verifier: Option<PathBuf>,
-        /// Read MCP registrations from this file instead of the user config.
-        #[arg(long)]
-        mcp_config: Option<PathBuf>,
-        /// Let the lead agent delegate independent analysis to parallel specialists.
-        #[arg(long)]
-        specialists: bool,
-    },
-    /// Admit work and return its durable run ID as JSON.
-    Start {
-        /// Worker socket, otherwise YOHAKU_SOCKET or the user service's socket.
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        /// Supply a stable key and absolute deadline for idempotent retries.
-        #[arg(long, requires = "deadline_unix_ms")]
-        request_key: Option<String>,
-        #[arg(long)]
-        task: String,
-        #[command(flatten)]
-        options: RunOptions,
-    },
-    /// Open or resume a chat on the worker. Run options apply to /run.
+enum Command {
+    /// Interactive chat or one-shot prompt (auto-uses running daemon if available).
     Chat {
-        /// Worker socket, otherwise YOHAKU_SOCKET or the user service's socket.
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        /// Open an existing chat session on this worker.
-        #[arg(long, value_name = "SESSION")]
-        resume: Option<String>,
-        /// Give a new chat session a name.
-        #[arg(long, conflicts_with = "resume", value_name = "SESSION")]
-        name: Option<String>,
-        /// Resume the conversation with the latest user message on this worker.
-        #[arg(long, conflicts_with_all = ["resume", "name"])]
-        last: bool,
-        /// Copy completed messages into a new chat, with an optional --name.
-        #[arg(long, conflicts_with_all = ["resume", "last"], value_name = "SESSION")]
-        fork: Option<String>,
-        /// Print recent session names, newest message first.
-        #[arg(long, conflicts_with_all = ["resume", "name", "last", "fork", "prompt", "image"])]
-        list: bool,
-        /// Send one message and print its final reply. Use '-' to read stdin.
-        #[arg(long, value_name = "TEXT")]
+        /// Session name (persists workspace, history, memory, and background browsers).
+        #[arg(short, long, default_value = "default")]
+        session: String,
+        /// Send a single prompt and print the reply. Use '-' to read stdin.
+        #[arg(short, long)]
         prompt: Option<String>,
-        /// Stream one-shot chat events as JSON Lines.
-        #[arg(long, requires = "prompt")]
-        json: bool,
-        /// Let the model start verified jobs from plain messages using these run options.
-        #[arg(long, conflicts_with = "list")]
-        agent: bool,
-        /// Attach a JPEG or PNG to the next message. Repeat for up to three.
-        #[arg(short, long, value_name = "FILE")]
+        /// Attach one or more image files to the prompt.
+        #[arg(short, long)]
         image: Vec<PathBuf>,
-        #[command(flatten)]
-        options: RunOptions,
+        /// Print full JSON output (for scripts).
+        #[arg(long)]
+        json: bool,
     },
-    /// Show the current run state.
-    Status {
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        run_id: String,
+    /// Interactive 60-second setup wizard (provider, Telegram, browser, background service).
+    Setup,
+    /// Manage the always-on background service (launchd / systemd / Windows Task Scheduler).
+    Service {
+        /// Action: install, uninstall, start, stop, status, logs.
+        action: String,
     },
-    /// Wait for a run and return its outcome as the exit status.
-    Wait {
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        run_id: String,
-        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=7200))]
-        timeout_s: u64,
-    },
-    /// Read the run's persisted model-call budget and wall clock.
-    Meter {
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        run_id: String,
-    },
-    /// Read durable run events after a saved cursor.
-    Events {
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        run_id: String,
-        #[arg(long, default_value_t = 0)]
-        after: i64,
-    },
-    /// Fence releases and request Stop.
-    Stop {
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        run_id: String,
-    },
-    /// Acknowledge Continue for an active run.
-    Continue {
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        run_id: String,
-        #[arg(long)]
-        command_id: Option<String>,
-    },
-    /// Write the verified artifact bytes to stdout.
-    Artifact {
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        run_id: String,
-    },
-    /// Check or apply a verified run's patch to its pinned Git checkout.
-    Apply {
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        /// The local Git checkout, or a path inside it.
-        #[arg(short = 'C', long, default_value = ".")]
-        directory: PathBuf,
-        /// Show whether Git can apply the patch without changing files.
+    /// Run 1-second health diagnostics across provider, daemon, Telegram, Chrome CDP, and tools.
+    Doctor,
+    /// Check for or install the latest Yohaku release for this OS/arch.
+    Upgrade {
+        /// Only check if a newer release is available without installing.
         #[arg(long)]
         check: bool,
-        run_id: String,
     },
-    /// Review a verified patch against its pinned Git revision.
-    Review {
+    /// Run the daemon (loopback TCP + built-in Telegram poller when TELEGRAM_BOT_TOKEN is set).
+    Serve {
+        /// Local TCP port to bind (0 = ephemeral port recorded in daemon.json).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Disable built-in Telegram polling even if TELEGRAM_BOT_TOKEN is set.
         #[arg(long)]
-        socket: Option<PathBuf>,
-        /// Extra instructions about what to inspect.
-        #[arg(long)]
-        focus: Option<String>,
-        /// Admit the review and return its run without waiting.
-        #[arg(long, conflicts_with = "json")]
-        detach: bool,
-        /// Print the review as JSON.
-        #[arg(long)]
-        json: bool,
-        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=7200))]
-        duration_s: u64,
-        #[arg(long, default_value_t = 20)]
-        max_model_calls: u32,
-        run_id: String,
+        no_telegram: bool,
     },
-    /// Manage the worker's MCP server registrations.
-    Mcp {
-        #[arg(long, global = true)]
-        config: Option<PathBuf>,
+    /// Launch (or reuse) Yohaku's persistent signed-in Chrome profile with CDP enabled.
+    Browser {
+        #[arg(long, default_value_t = 9222)]
+        port: u16,
+        #[arg(long)]
+        headless: bool,
+        /// Optional URL to open.
+        url: Option<String>,
+    },
+    /// Guided 1-command onboarding for browser, gmail, linkedin, or 1password.
+    Connect {
+        /// Service to connect: browser, gmail, linkedin, 1password.
+        service: String,
+        #[arg(long, default_value_t = 9222)]
+        port: u16,
+    },
+    /// Manage blind secrets (Keychain / DPAPI / 1Password op:// / chmod 600 vault; never sent to LLM).
+    Secret {
         #[command(subcommand)]
-        command: mcp_config::McpCommand,
+        action: SecretAction,
     },
-    /// Verify the worker's delegated cgroup and workspace sandbox.
-    Preflight {
-        /// An existing cgroup v2 directory delegated to the worker.
+    /// Start a 1-time phone/web handoff link (secret-drop or live browser).
+    Handoff {
+        /// Mode: 'secret' or 'browser'.
+        mode: String,
+        /// Secret name (required when mode is 'secret').
+        name: Option<String>,
         #[arg(long)]
-        cgroup_root: PathBuf,
+        cdp: Option<String>,
+        #[arg(long, default_value_t = 300)]
+        ttl: u64,
+        #[arg(long)]
+        local_only: bool,
     },
-    /// Exercise verified Stop with a disposable browser-independent process fixture.
-    VerifyStop {
-        #[arg(long)]
-        cgroup_root: PathBuf,
+    /// List saved sessions, newest first.
+    Sessions,
+    /// List self-learned skill playbooks in <state_dir>/skills.
+    Skills,
+    /// Reset a session's conversation history and meter (keeps workspace files).
+    Reset {
+        #[arg(default_value = "default")]
+        session: String,
     },
-    #[command(hide = true)]
-    ProviderCheck,
-    /// Generate a private Kageha adapter for a selected tab in an open Chrome profile.
-    PrepareChrome {
-        #[arg(long)]
-        chrome_data_dir: PathBuf,
-        #[arg(long)]
-        tab_url: String,
-        #[arg(long)]
-        workspace: String,
-        #[arg(long)]
-        adapter: PathBuf,
+    /// Print token, cache, wall-time, and cost meter for a session.
+    Meter {
+        #[arg(default_value = "default")]
+        session: String,
     },
-    /// Ask Chrome to approve the adapter and write a private grant for the selected tab.
-    AttachChrome {
-        #[arg(long)]
-        daemon_state: PathBuf,
-        #[arg(long)]
-        tab_url: String,
-        #[arg(long)]
-        workspace: String,
-        #[arg(long)]
-        grant: PathBuf,
-        /// Allow the run to read the tab without sending browser input.
-        #[arg(long)]
-        read_only: bool,
+    /// Show the discovered signed-in Chrome CDP endpoint (if any).
+    Cdp,
+    /// React to the latest Telegram message in this session with an emoji.
+    React {
+        /// Emoji to react with (e.g. 👀, 👍, 🔥, ⚡, 🤔, 👨‍💻, 🎉, 🙏, 🫡).
+        emoji: String,
+        #[arg(short, long, env = "YOHAKU_SESSION", default_value = "telegram")]
+        session: String,
+    },
+    /// Send a brief mid-task progress update to Telegram without ending the current turn.
+    Notify {
+        text: String,
+        #[arg(short, long, env = "YOHAKU_SESSION", default_value = "telegram")]
+        session: String,
+    },
+    /// Manage proactive scheduled tasks and reminders (<state_dir>/schedules.json).
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
     },
 }
 
-#[derive(clap::Args, Default)]
-struct RunOptions {
-    #[arg(long)]
-    deadline_unix_ms: Option<u64>,
-    /// Run time limit in seconds. Defaults to 300 for a new run.
-    #[arg(long, conflicts_with = "deadline_unix_ms", value_parser = clap::value_parser!(u64).range(1..=86400))]
-    duration_s: Option<u64>,
-    #[arg(long, default_value_t = 20)]
-    max_model_calls: u32,
-    #[arg(long)]
-    artifact_sha256: Option<String>,
-    #[arg(long)]
-    browser_grant: Option<String>,
-    /// Offer Continue and Stop through the configured owner notification service.
-    #[arg(long)]
-    away_controls: bool,
-    /// Let this run's scripts use the worker's isolated network.
-    #[arg(long)]
-    network: bool,
-    /// Import an immutable input snapshot of up to 48 KiB.
-    #[arg(long)]
-    input: Option<PathBuf>,
-    /// Import the verified result of an earlier run on this worker (up to 48 KiB).
-    #[arg(long, conflicts_with = "input", value_name = "RUN_ID")]
-    from_run: Option<String>,
-    /// Import the tracked files at this full Git commit ID.
-    #[arg(long)]
-    revision: Option<String>,
-    /// Grant this run the configured tools for an MCP server. Repeat to grant more.
-    #[arg(long = "mcp", value_name = "SERVER")]
-    mcp_servers: Vec<String>,
+#[derive(Subcommand)]
+enum ScheduleAction {
+    /// List scheduled jobs.
+    List,
+    /// Add a one-shot (--in) or recurring (--every) scheduled prompt.
+    Add {
+        /// Prompt to run when the schedule fires.
+        prompt: String,
+        /// Optional job ID (auto-generated if omitted).
+        #[arg(long)]
+        id: Option<String>,
+        /// Session to run in (default: telegram).
+        #[arg(short, long, env = "YOHAKU_SESSION", default_value = "telegram")]
+        session: String,
+        /// Delay before first run (e.g. 30s, 15m, 2h, 1d).
+        #[arg(long = "in", value_name = "DURATION")]
+        in_dur: Option<String>,
+        /// Repeat interval (e.g. 1h, 24h, 7d).
+        #[arg(long, value_name = "DURATION")]
+        every: Option<String>,
+    },
+    /// Remove a scheduled job by ID.
+    Remove { id: String },
 }
 
-impl RunOptions {
-    fn request(&self, client: &Client, task: String) -> Result<StartRequest> {
-        let input = if let Some(run_id) = &self.from_run {
-            Some(
-                client
-                    .artifact(run_id)
-                    .with_context(|| format!("Read verified result from run {run_id}"))?,
-            )
-        } else {
-            self.input
-                .as_deref()
-                .map(|path| -> Result<_> {
-                    let mut data = Vec::new();
-                    let file = std::fs::File::open(path)?;
-                    anyhow::ensure!(file.metadata()?.is_file(), "Input must be a regular file");
-                    file.take((MAX_INPUT_BYTES + 1) as u64)
-                        .read_to_end(&mut data)?;
-                    Ok(data)
-                })
-                .transpose()?
-        };
-        anyhow::ensure!(
-            input
-                .as_ref()
-                .is_none_or(|data| data.len() <= MAX_INPUT_BYTES),
-            "Imported input exceeds 48 KiB"
-        );
-        Ok(StartRequest {
-            input_sha256: format!(
-                "{:x}",
-                Sha256::digest(input.as_deref().unwrap_or(task.as_bytes()))
-            ),
-            task,
-            deadline_unix_ms: match self.deadline_unix_ms {
-                Some(deadline) => deadline,
-                None => now_ms()? + self.duration_s.unwrap_or(300) * 1_000,
-            },
-            max_model_calls: self.max_model_calls,
-            artifact_sha256: self.artifact_sha256.clone(),
-            verifier_sha256: None,
-            browser_grant: self.browser_grant.clone(),
-            away_controls: self.away_controls,
-            network: self.network,
-            input,
-            input_run: None,
-            reference_images: Vec::new(),
-            repository_revision: self.revision.clone(),
-            repository_fingerprint: None,
-            model_fingerprint: None,
-            mcp_servers: self.mcp_servers.clone(),
-            mcp_defaults: false,
-            mcp_fingerprint: None,
-            review_source: None,
-        })
-    }
+#[derive(Subcommand)]
+enum SecretAction {
+    /// Save a blind secret (reads hidden TTY prompt, or stdin with --stdin).
+    Set {
+        name: String,
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// List stored secret env var names (never prints values).
+    List,
+    /// Delete a stored secret.
+    Delete { name: String },
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
-    let human = args.human;
-    let Some(command) = args.command else {
-        return default_chat();
+    session::load_config_env();
+    let cli = Cli::parse();
+    let state_dir = cli.state_dir.unwrap_or_else(session::default_state_dir);
+    let options = AgentOptions {
+        chrome_cdp: cli.chrome_cdp,
+        chrome_data_dir: cli.chrome_data_dir,
+        ..AgentOptions::default()
     };
-    match command {
-        Action::Setup => setup(),
-        Action::Start {
-            socket,
-            request_key,
-            task,
-            options,
-        } => {
-            let client = worker_client(socket)?;
-            let request = options.request(&client, task)?;
-            print_run(
-                &client.start(
-                    request_key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                    request,
-                )?,
-                human,
-            )
-        }
-        Action::Chat {
-            socket,
-            resume,
-            name,
-            last,
-            fork,
-            list,
-            prompt,
-            json,
-            agent,
-            image,
-            options,
-        } => {
-            let socket = socket.or_else(|| {
-                std::env::var_os("YOHAKU_SOCKET")
-                    .filter(|value| !value.is_empty())
-                    .map(PathBuf::from)
-            });
-            let client = worker_client(socket.clone())?;
-            if list {
-                for id in client.chats()? {
-                    println!("{id}");
-                }
-                return Ok(());
-            }
-            let resume =
-                if last {
-                    Some(client.chats()?.into_iter().next().context(
-                        "No chat sessions on this worker. Use yohaku chat to start one.",
-                    )?)
-                } else {
-                    resume
-                };
-            let create = resume.is_none();
-            let images = chat_terminal::load_images(&image)?;
-            let prompt = prompt.map(chat_terminal::read_prompt).transpose()?;
-            let session = match fork {
-                Some(source) => client.fork_chat(source, name)?,
-                None => client.chat(resume.or(name), create)?,
-            };
-            match prompt {
-                Some(prompt) => {
-                    let execution = agent
-                        .then(|| options.request(&client, prompt.clone()))
-                        .transpose()?;
-                    chat_terminal::reply_once(
-                        &client,
-                        &session.id,
-                        &prompt,
-                        &images,
-                        execution,
-                        json,
-                    )
-                }
-                None => {
-                    chat_terminal::open(client, session, socket.as_deref(), options, images, agent)
-                }
-            }
-        }
-        Action::Status { socket, run_id } => {
-            print_run(&worker_client(socket)?.status(run_id)?, human)
-        }
-        Action::Wait {
-            socket,
-            run_id,
-            timeout_s,
-        } => {
-            let Some(run) =
-                worker_client(socket)?.wait(&run_id, std::time::Duration::from_secs(timeout_s))?
-            else {
-                if human {
-                    println!("The wait window elapsed for run {run_id}.");
-                } else {
-                    print_json(&serde_json::json!({"run_id": run_id, "wait": "timed_out"}))?;
-                }
-                std::process::exit(124);
-            };
-            print_run(&run, human)?;
-            std::process::exit(match run.phase {
-                Phase::Succeeded => 0,
-                Phase::NeedsReview => 2,
-                Phase::Stopped => 130,
-                _ => 1,
-            });
-        }
-        Action::Meter { socket, run_id } => print_json(&worker_client(socket)?.meter(run_id)?),
-        Action::Events {
-            socket,
-            run_id,
-            after,
-        } => print_json(&worker_client(socket)?.events(run_id, after)?),
-        Action::Stop { socket, run_id } => print_run(&worker_client(socket)?.stop(run_id)?, human),
-        Action::Continue {
-            socket,
-            run_id,
-            command_id,
-        } => print_run(
-            &worker_client(socket)?.continue_run(
-                run_id,
-                command_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-            )?,
-            human,
-        ),
-        Action::Artifact { socket, run_id } => Ok(std::io::stdout()
-            .lock()
-            .write_all(&worker_client(socket)?.artifact(run_id)?)?),
-        Action::Apply {
-            socket,
-            directory,
-            check,
-            run_id,
-        } => git_patch::apply(&worker_client(socket)?, &run_id, &directory, check),
-        Action::Review {
-            socket,
-            focus,
-            detach,
-            json,
-            duration_s,
-            max_model_calls,
-            run_id,
-        } => {
-            let client = worker_client(socket)?;
-            let source = client.status(&run_id)?;
-            anyhow::ensure!(
-                source.phase == Phase::Succeeded,
-                "Run {run_id} has no verified patch"
-            );
-            let revision = source
-                .request
-                .repository_revision
-                .context("The source run has no pinned Git revision")?;
-            let options = RunOptions {
-                from_run: Some(run_id.clone()),
-                revision: Some(revision),
-                max_model_calls,
-                duration_s: Some(duration_s),
-                ..RunOptions::default()
-            };
-            let mut task = format!(
-                "Review the verified patch from run {run_id} for correctness and regressions."
-            );
-            if let Some(focus) = focus {
-                task.push_str(&format!("\n\nReview focus:\n{focus}"));
-            }
-            let mut request = options.request(&client, task)?;
-            request.review_source = Some(run_id);
-            let run = client.start(uuid::Uuid::new_v4().to_string(), request)?;
-            if detach {
-                return print_run(&run, human);
-            }
-            review::wait(&client, &run, json)
-        }
-        Action::Mcp { config, command } => mcp_config::manage(config, command),
-        #[cfg(target_os = "linux")]
-        Action::Serve {
-            state_dir,
-            cgroup_root,
-            #[cfg(feature = "test-fixture")]
-            fixture,
-            browser_toolchain,
-            signed_in_browser,
-            run_network,
-            artifact_verifier,
-            repository,
-            repository_verifier,
-            mcp_config,
-            specialists,
-        } => worker::serve(
-            &state_dir,
-            cgroup_root.as_deref(),
-            #[cfg(feature = "test-fixture")]
-            fixture,
-            #[cfg(not(feature = "test-fixture"))]
-            false,
-            browser_toolchain.as_deref(),
-            signed_in_browser.as_deref(),
-            run_network,
-            artifact_verifier.as_deref(),
-            repository.as_deref(),
-            repository_verifier.as_deref(),
-            mcp_config.as_deref(),
-            specialists,
-        ),
-        #[cfg(target_os = "linux")]
-        Action::Preflight { cgroup_root } => linux::preflight(&cgroup_root),
-        #[cfg(target_os = "linux")]
-        Action::VerifyStop { cgroup_root } => linux::verify_stop(&cgroup_root),
-        #[cfg(target_os = "linux")]
-        Action::ProviderCheck => {
-            println!("{}", model_provider::configured()?.protocol);
+
+    match cli.command {
+        Some(Command::Setup) => setup::run_setup(&state_dir),
+        Some(Command::Service { action }) => setup::service_cmd(&state_dir, &action),
+        Some(Command::Doctor) => setup::run_doctor(&state_dir),
+        Some(Command::Upgrade { check }) => setup::run_upgrade(&state_dir, check),
+        Some(Command::Browser { port, headless, url }) => {
+            let ep = chrome_cdp::launch_browser(&state_dir, port, headless, url.as_deref())?;
+            println!("ws:      {}", ep.ws_url);
+            println!("http:    {}", ep.http_url);
+            println!("profile: {}", state_dir.join("chrome-profile").display());
             Ok(())
         }
-        #[cfg(target_os = "linux")]
-        Action::PrepareChrome {
-            chrome_data_dir,
-            tab_url,
-            workspace,
-            adapter,
-        } => chrome::prepare(&chrome_data_dir, &tab_url, &workspace, &adapter),
-        #[cfg(target_os = "linux")]
-        Action::AttachChrome {
-            daemon_state,
-            tab_url,
-            workspace,
-            grant,
-            read_only,
-        } => {
+        Some(Command::Connect { service, port }) => connect::run(&state_dir, &service, port),
+        Some(Command::Secret { action }) => match action {
+            SecretAction::Set { name, stdin } => {
+                let value = if stdin {
+                    let mut buf = String::new();
+                    io::stdin().read_to_string(&mut buf)?;
+                    buf
+                } else {
+                    connect::read_hidden(&format!("Secret value for {name}: "))?
+                };
+                let norm = secrets::set(&state_dir, &name, &value)?;
+                println!("Saved blind secret {}", secrets::env_var_name(&norm));
+                Ok(())
+            }
+            SecretAction::List => {
+                let names = secrets::list_names(&state_dir);
+                if names.is_empty() {
+                    println!("No blind secrets stored.");
+                } else {
+                    for n in names {
+                        println!("{}", secrets::env_var_name(&n));
+                    }
+                }
+                Ok(())
+            }
+            SecretAction::Delete { name } => {
+                if secrets::delete(&state_dir, &name)? {
+                    println!("Deleted secret {name}.");
+                } else {
+                    println!("Secret '{name}' not found.");
+                }
+                Ok(())
+            }
+        },
+        Some(Command::Handoff {
+            mode,
+            name,
+            cdp,
+            ttl,
+            local_only,
+        }) => {
+            let session = handoff::start(
+                &state_dir,
+                &mode,
+                name.as_deref(),
+                cdp.as_deref(),
+                ttl,
+                local_only,
+            )?;
             println!(
                 "{}",
-                chrome::attach(&daemon_state, &tab_url, &workspace, &grant, read_only)?
+                json!({
+                    "url": session.url,
+                    "mode": session.mode,
+                    "expires_in_s": session.expires_in_s,
+                })
             );
+            let _ = io::stdout().flush();
+            let outcome = session.wait();
+            if outcome == "expired" {
+                std::process::exit(124);
+            }
             Ok(())
         }
-        #[cfg(not(target_os = "linux"))]
-        Action::Serve { .. }
-        | Action::ProviderCheck
-        | Action::Preflight { .. }
-        | Action::VerifyStop { .. }
-        | Action::PrepareChrome { .. }
-        | Action::AttachChrome { .. } => {
-            anyhow::bail!("The worker requires Linux with a delegated cgroup v2")
+        Some(Command::Sessions) => {
+            for name in session::list_sessions(&state_dir)? {
+                println!("{name}");
+            }
+            Ok(())
+        }
+        Some(Command::Skills) => {
+            let skills = session::list_skills(&state_dir);
+            if skills.is_empty() {
+                println!("No skills learned yet ({})", state_dir.join("skills").display());
+            } else {
+                for name in skills {
+                    println!("{name}");
+                }
+            }
+            Ok(())
+        }
+        Some(Command::Reset { session }) => {
+            if daemon::call(&state_dir, &json!({"action": "reset", "session": session})).is_err() {
+                let paths = SessionPaths::from_root(&state_dir, &session);
+                paths.ensure_dirs()?;
+                paths.reset()?;
+            }
+            println!("Reset session '{session}'.");
+            Ok(())
+        }
+        Some(Command::Meter { session }) => {
+            let paths = SessionPaths::from_root(&state_dir, &session);
+            println!("{}: {}", paths.session_id, paths.load_meter().summary_line());
+            Ok(())
+        }
+        Some(Command::Cdp) => {
+            match chrome_cdp::discover(
+                Some(&state_dir),
+                options.chrome_cdp.as_deref(),
+                options.chrome_data_dir.as_deref(),
+            ) {
+                Some(ep) => {
+                    println!("ws:   {}", ep.ws_url);
+                    println!("http: {}", ep.http_url);
+                }
+                None => println!("No active Chrome CDP endpoint found."),
+            }
+            Ok(())
+        }
+        Some(Command::React { emoji, session }) => {
+            let res = daemon::call(
+                &state_dir,
+                &json!({"action": "react", "session": session, "emoji": emoji}),
+            )?;
+            println!("{res}");
+            Ok(())
+        }
+        Some(Command::Notify { text, session }) => {
+            let res = daemon::call(
+                &state_dir,
+                &json!({"action": "notify", "session": session, "text": text}),
+            )?;
+            println!("{res}");
+            Ok(())
+        }
+        Some(Command::Schedule { action }) => match action {
+            ScheduleAction::List => {
+                let jobs = schedule::load(&state_dir);
+                println!("{}", schedule::format_summary(&jobs));
+                Ok(())
+            }
+            ScheduleAction::Add {
+                prompt,
+                id,
+                session,
+                in_dur,
+                every,
+            } => {
+                let in_s = in_dur.as_deref().map(schedule::parse_duration_s).transpose()?;
+                let every_s = every.as_deref().map(schedule::parse_duration_s).transpose()?;
+                let job = schedule::add(&state_dir, id.as_deref(), &session, &prompt, in_s, every_s)?;
+                println!("{}", serde_json::to_string_pretty(&job)?);
+                Ok(())
+            }
+            ScheduleAction::Remove { id } => {
+                if schedule::remove(&state_dir, &id)? {
+                    println!("Removed schedule '{id}'.");
+                } else {
+                    println!("Schedule '{id}' not found.");
+                }
+                Ok(())
+            }
+        },
+        Some(Command::Serve { port, no_telegram }) => {
+            let provider = ProviderConfig::from_env()?;
+            daemon::serve(state_dir, port, provider, options, !no_telegram)
+        }
+        Some(Command::Chat {
+            session,
+            prompt,
+            image,
+            json,
+        }) => run_chat(&state_dir, &session, prompt, &image, json, &options),
+        None => {
+            // Auto-launch 60-second setup wizard on first run if no provider or daemon is configured.
+            if daemon::call(&state_dir, &json!({"action": "ping"})).is_err()
+                && ProviderConfig::from_env().is_err()
+            {
+                setup::run_setup(&state_dir)?;
+                session::load_config_env();
+            }
+            run_chat(&state_dir, "default", None, &[], false, &options)
         }
     }
 }
 
-fn setup() -> Result<()> {
-    anyhow::ensure!(
-        cfg!(target_os = "linux"),
-        "Provider setup runs on the Linux worker"
+fn run_chat(
+    state_dir: &Path,
+    session_name: &str,
+    prompt: Option<String>,
+    images: &[PathBuf],
+    as_json: bool,
+    options: &AgentOptions,
+) -> Result<()> {
+    let image_urls: Vec<String> = images
+        .iter()
+        .map(|p| encode_image_data_url(p))
+        .collect::<Result<_>>()?;
+
+    let daemon_info = daemon::call(state_dir, &json!({"action": "ping"})).ok();
+    let local_model = if daemon_info.is_none() {
+        let provider = ProviderConfig::from_env()?;
+        Some((provider.model.clone(), ModelClient::new(provider)?))
+    } else {
+        None
+    };
+    let paths = SessionPaths::from_root(state_dir, session_name);
+    paths.ensure_dirs()?;
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let send_turn = |text: &str, imgs: Vec<String>| -> Result<serde_json::Value> {
+        if daemon_info.is_some() {
+            daemon::call(
+                state_dir,
+                &json!({"action": "say", "session": paths.session_id, "text": text, "images": imgs}),
+            )
+        } else {
+            let (_, model) = local_model.as_ref().unwrap();
+            let out = agent::run_turn(model, &paths, options, text, imgs, &cancel, |status| {
+                eprint!("\r\x1b[2K[{status}]");
+                let _ = io::stderr().flush();
+            })?;
+            eprint!("\r\x1b[2K");
+            Ok(serde_json::to_value(out)?)
+        }
+    };
+
+    if let Some(raw_prompt) = prompt {
+        let text = if raw_prompt == "-" {
+            let mut buf = String::new();
+            io::stdin().read_to_string(&mut buf)?;
+            buf
+        } else {
+            raw_prompt
+        };
+        let out = send_turn(&text, image_urls)?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        } else {
+            println!("{}", out["reply"].as_str().unwrap_or(""));
+            for file in out["files"].as_array().into_iter().flatten() {
+                if let Some(f) = file.as_str() {
+                    eprintln!("[outbox] {f}");
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let model_label = daemon_info
+        .as_ref()
+        .and_then(|d| d["model"].as_str())
+        .or_else(|| local_model.as_ref().map(|(m, _)| m.as_str()))
+        .unwrap_or("unknown");
+    let mode = if daemon_info.is_some() { "daemon" } else { "local" };
+    eprintln!(
+        "Yohaku ({model_label}, {mode}, session '{}') — workspace: {}",
+        paths.session_id,
+        paths.workspace.display()
     );
-    let home = std::env::var_os("HOME").context("Set HOME to locate the Yohaku installation")?;
-    let helper = PathBuf::from(home).join(".local/share/yohaku/setup.sh");
-    let status = std::process::Command::new(helper)
-        .status()
-        .context("Open provider setup. Install Yohaku with yohaku-linux.run first")?;
-    anyhow::ensure!(status.success(), "Provider setup did not finish");
-    Ok(())
-}
+    eprintln!("Commands: /reset, /meter, /quit");
 
-fn default_chat() -> Result<()> {
-    let socket = std::env::var_os("YOHAKU_SOCKET")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    let client = worker_client(socket.clone())?;
-    let session = match client.chat(None, true) {
-        Err(error)
-            if cfg!(target_os = "linux")
-                && socket.is_none()
-                && error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
-                    matches!(
-                        cause.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                    )
-                }) =>
-        {
-            setup()?;
-            client.chat(None, true)?
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut pending_images = image_urls;
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        result => result?,
-    };
-    chat_terminal::open(
-        client,
-        session,
-        socket.as_deref(),
-        RunOptions::default(),
-        vec![],
-        false,
-    )
-}
-
-fn worker_client(socket: Option<PathBuf>) -> Result<Client> {
-    if let Some(path) = socket.or_else(|| {
-        std::env::var_os("YOHAKU_SOCKET")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    }) {
-        return Ok(Client::new(path));
+        match trimmed {
+            "/quit" | "/exit" => break,
+            "/reset" => {
+                if daemon_info.is_some() {
+                    let _ = daemon::call(state_dir, &json!({"action": "reset", "session": paths.session_id}));
+                } else {
+                    paths.reset()?;
+                }
+                eprintln!("Session '{}' reset.", paths.session_id);
+                continue;
+            }
+            "/meter" => {
+                eprintln!("{}", paths.load_meter().summary_line());
+                continue;
+            }
+            _ => {}
+        }
+        let imgs = std::mem::take(&mut pending_images);
+        let out = send_turn(trimmed, imgs)?;
+        writeln!(stdout, "\n{}\n", out["reply"].as_str().unwrap_or(""))?;
+        for file in out["files"].as_array().into_iter().flatten() {
+            if let Some(f) = file.as_str() {
+                eprintln!("[outbox] {f}");
+            }
+        }
+        stdout.flush()?;
     }
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .context("Set HOME, YOHAKU_SOCKET, or pass --socket to locate the Yohaku worker")?;
-    Ok(Client::new(state.join("yohaku/worker.sock")))
-}
-
-fn print_json(value: &impl serde::Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string(value)?);
     Ok(())
 }
 
-fn print_run(run: &Run, human: bool) -> Result<()> {
-    if !human {
-        return print_json(run);
-    }
-    let phase = match run.phase {
-        Phase::Queued => "queued",
-        Phase::Running => "running",
-        Phase::NeedsReview => "awaiting review",
-        Phase::StopRequested => "stopping",
-        Phase::Stopped => "stopped",
-        Phase::Succeeded => "succeeded",
-        Phase::Failed => "failed",
+fn encode_image_data_url(path: &Path) -> Result<String> {
+    let bytes = fs::read(path).with_context(|| format!("read image {}", path.display()))?;
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => bail!("unsupported image format: {}", path.display()),
     };
-    println!("Run {} is {phase}.", run.id);
-    Ok(())
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:{mime};base64,{b64}"))
 }

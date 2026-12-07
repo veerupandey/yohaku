@@ -1,63 +1,101 @@
 # Yohaku
 
-**Give the agent a goal. Let it figure out how to get there.**
+**One self-contained binary. Zero Node.js, Docker, or VM required. Works on macOS, Linux, and Windows.**
 
-Yohaku is an open-source agent runner for Telegram and the terminal. Describe the outcome in plain language. The agent investigates, runs independent steps in parallel, and can repair a result that fails its check. The Linux worker keeps the job running after you disconnect and verifies the result before delivery.
+Inspired by Microsoft Research’s *Freehand: The Bitter Lesson Comes to Agent Harnesses*, Yohaku gives frontier models structural freedom instead of rigid cages:
 
-[Download Yohaku](https://github.com/veerupandey/yohaku/releases/latest) · [Quick start](#quick-start) · [Provider settings](docs/quickstart.md#use-environment-variables) · [Terminal demo](#chat-from-your-terminal)
+- **One tool (`bash` / PowerShell)** in a persistent workspace — background browsers stay alive across user replies.
+- **Self-managed memory & compounding skills** — editable `history.json`, `memory.md`, and `$YOHAKU_SKILLS` playbooks that get smarter every day.
+- **Live resource & cost meter** — context tokens, cached tokens, wall time, and estimated cost reported after each tool call (with frozen per-turn prompts for ~80–95% KV cache hit rates).
+- **Full browser autonomy** — signed-in Chrome (`yohaku browser` or your personal Chrome via CDP), plus headless, private/incognito, or persistent Chromium/Playwright scripts written directly by the agent.
+- **Blind secrets & 1-time phone handoffs** — passwords never touch Telegram or LLM APIs. Stored in macOS Keychain, Windows DPAPI, 1Password (`op://`), or `chmod 600` vault, injected as `YOHAKU_SECRET_*`, and auto-redacted from tool outputs.
+- **Built-in Telegram & always-on service** — one binary runs both the local daemon and Telegram poller cleanly via `launchd`, `systemd`, or Windows Task Scheduler.
 
-<a href="https://github.com/veerupandey/yohaku/releases/download/v0.1.0/yohaku-telegram-carousel.mp4"><img src="docs/telegram-demo.gif" width="290" alt="Yohaku delivers five Instagram slides in a native Telegram album on iPhone"></a>
+---
 
-A creative brief in Telegram becomes a five-slide Instagram carousel. Yohaku researches Bare & Fair’s product, develops the campaign, and sends the finished album back to the same chat. [Download the iPhone demo (MP4)](https://github.com/veerupandey/yohaku/releases/download/v0.1.0/yohaku-telegram-carousel.mp4) · [Demo details and GitHub pilot](docs/telegram-demo.md)
+## Install (1 Line)
 
-## Quick start
+### macOS & Linux
+```sh
+curl -fsSL https://raw.githubusercontent.com/veerupandey/yohaku/main/install.sh | sh
+```
 
-Download `yohaku-linux.run` from the latest release. On Ubuntu 24.04, run these commands as your regular Linux user. [Linux installer](https://github.com/veerupandey/yohaku/releases/latest/download/yohaku-linux.run)
+### Windows (PowerShell)
+```powershell
+irm https://raw.githubusercontent.com/veerupandey/yohaku/main/install.ps1 | iex
+```
 
-~~~sh
-bash yohaku-linux.run
-~/.local/bin/yohaku
-~~~
+### Build from source
+```sh
+cargo build --release
+cp target/release/yohaku ~/.local/bin/yohaku
+```
 
-Choose your ChatGPT sign-in through Codex, an OpenAI or Anthropic API key, or an OpenAI-compatible endpoint. Yohaku uses a saved Codex login or exported provider settings automatically. Run `yohaku setup` to connect a provider and start the worker without opening chat. [Provider setup](docs/quickstart.md)
+---
 
-To chat and run jobs in Telegram, create a bot and run `~/.local/bin/yohaku-telegram`. Paste the token at the hidden prompt and send the pairing code to your bot. Add `--web` for website research and carousels. [BotFather](https://t.me/BotFather) · [Telegram and GitHub setup](docs/away-controls.md)
+## 60-Second Quick Start
 
-With chat jobs and a repository connected, try “Can you fix the failing check and open a draft PR?” Yohaku checks the patch in a clean checkout and posts the draft link in the same conversation. Reopen that chat in your terminal to pick up where you left off.
+```sh
+yohaku setup              # Choose provider, optional Telegram bot, browser & auto-start service
+yohaku doctor             # Verify model, daemon, Telegram, Chrome CDP, and tools
+yohaku                    # Start chatting (shares live sessions with Telegram)
+```
 
-## Chat from your terminal
+### Connect Accounts (1 Command)
+```sh
+yohaku connect browser    # Launches persistent Yohaku Chrome (CDP port 9222)
+yohaku connect linkedin   # Opens LinkedIn sign-in + saves linkedin.md playbook
+yohaku connect gmail      # Connects Gmail via blind App Password (IMAP) or Chrome
+yohaku connect 1password  # Verifies 1Password CLI (`op://` blind secret references)
+```
 
-![Yohaku researches Bare & Fair, hands the findings to an imagineer, and delivers five verified Instagram slides](docs/cli-chat.gif)
+### Manage Secrets & 1-Time Handoffs
+```sh
+yohaku secret set workday_pass      # Hidden prompt -> Keychain / DPAPI / chmod 600 vault
+yohaku secret list                  # Lists YOHAKU_SECRET_* names only (never values)
+yohaku handoff secret workday_pass  # 1-time mobile link (Tailscale -> cloudflared -> localhost)
+yohaku handoff browser              # 1-time live browser view for passkeys / SSO / 2FA
+```
 
-A live brief becomes a five-slide Instagram carousel. Yohaku researches the product and its official photos in parallel, turns the findings into a festive campaign, and returns five verified JPGs. [Download the CLI demo (MP4)](https://github.com/veerupandey/yohaku/releases/latest/download/yohaku-cli-demo.mp4)
+### Always-On Background Service & Self-Upgrade
+```sh
+yohaku service install    # Auto-starts daemon + Telegram on login (launchd / systemd / Task Scheduler)
+yohaku service status     # Check live status
+yohaku service logs       # View recent logs
+yohaku upgrade            # Download latest release, verify SHA-256, swap binary & restart
+```
 
-~~~sh
-~/.local/bin/yohaku chat --name launch
-~/.local/bin/yohaku chat --last
-~~~
+### Proactive Schedules & Telegram Helpers
+```sh
+yohaku schedule add --in 2h "Check Gmail for interview reply"
+yohaku schedule add --every 24h "Scan LinkedIn for Senior AI Engineer roles in Vancouver"
+yohaku schedule list
+yohaku notify "Applied to #1, starting #2..."   # Mid-task Telegram progress ping
+yohaku react "🔥"                               # Native emoji reaction on latest message
+```
 
-Replies stream as they arrive. Use `/attach` to add an image mid-chat, `/status` to check a job, and `/detach` to leave it running. Open chat with `--agent` and a configured verifier to let Yohaku decide when your message calls for a job. Pick up the same conversation from Telegram or the terminal. [CLI guide](docs/quickstart.md#chat-from-the-terminal)
+### Telegram Commands
+`/start`, `/help`, `/new [name]`, `/use <name>`, `/sessions`, `/skills`, `/schedules`, `/secrets`, `/handoff <secret NAME | browser>`, `/reset`, `/stop`, `/meter`, `/cdp` (plus automatic voice-note transcription)
 
-## What Yohaku handles
+---
 
-- **Keep the work.** Reopen a conversation or run and recover its history and result.
-- **Remember how you work.** In v0.2, preferences and lessons from verified jobs follow you between the CLI and Telegram. [Skills and preferences](docs/quickstart.md#give-yohaku-skills-and-preferences)
-- **Recover after a restart.** Resume from verified state. Surface uncertain actions for review.
-- **Stop a run.** Fence new work and confirm the run’s processes and granted browser activity have stopped.
-- **Check the result.** Verify the output with a digest or a read-only verifier you provide.
+## Session Layout
 
-![Yohaku architecture showing clients, the Linux worker, its durable ledger, the isolated run, and result verification](docs/architecture.svg)
+Each session lives in `~/.local/share/yohaku/sessions/<session>/` (`%LOCALAPPDATA%\yohaku\sessions\<session>\` on Windows):
 
-## Integrate Yohaku
+| Path | Env Var | Purpose |
+| --- | --- | --- |
+| `workspace/` | `YOHAKU_WORKSPACE` | Persistent working directory for shell commands |
+| `history.json` | `YOHAKU_HISTORY` | Self-managed conversation transcript (editable JSON) |
+| `memory.md` | `YOHAKU_MEMORY` | Persistent session notes |
+| `../memory.md` | `YOHAKU_GLOBAL_MEMORY` | Cross-session preferences & autonomy rules |
+| `../skills/` | `YOHAKU_SKILLS` | Self-learned markdown playbooks reused across sessions |
+| `../schedules.json` | `YOHAKU_SCHEDULES` | Proactive one-shot reminders & recurring scheduled prompts |
+| `../sessions/` | `YOHAKU_SESSIONS` | All past sessions (searchable via shell) |
+| `../chrome-profile/` | `YOHAKU_CHROME_PROFILE` | Persistent signed-in Chrome profile |
+| `inbox/` | `YOHAKU_INBOX` | Incoming Telegram/CLI attachments |
+| `outbox/` | `YOHAKU_OUTBOX` | Files placed here are delivered automatically with your reply |
 
-- Audit links in a pinned Git checkout. [Repository walkthrough](docs/repository-run.md)
-- Have the agent write and review a patch, then apply it after a local Git check. [Review and apply a verified patch](docs/quickstart.md#apply-a-verified-patch)
-- Let the lead agent hand independent investigations to specialists working in parallel. [Run parallel specialists](docs/quickstart.md#run-parallel-specialists)
-- Connect stdio or HTTP MCP tools and let the agent find the ones it needs. [Connect MCP tools](docs/quickstart.md#connect-mcp-tools)
-- Use the [Rust example](examples/preview.rs) or [forward the worker socket over SSH](docs/quickstart.md#connect-over-ssh).
-- Give a run its own browser for public-web research. [Browser setup](docs/browser-execution.md#run-owned-browser)
-- Give an agent your own scripts and return images, animations, or videos to Telegram. [Extend Yohaku](docs/away-controls.md#extend-yohaku)
-- Operate and back up a private worker. [Operations guide](docs/operations.md)
-- Build and test a source checkout. [Development and release checks](docs/development.md)
+---
 
 Yohaku is maintained by [Rakesh Pandey](https://github.com/veerupandey). [MIT License](LICENSE) · [Security policy](SECURITY.md)

@@ -1,0 +1,101 @@
+name: CI & Cross-Platform Releases
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            bin: yohaku
+          - name: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            ext: tar.gz
+            bin: yohaku
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            bin: yohaku
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: tar.gz
+            bin: yohaku
+          - name: windows-x86_64
+            os: windows-2025
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            bin: yohaku.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Check shell installer syntax
+        if: runner.os != 'Windows'
+        run: sh -n install.sh
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/yohaku" dist/yohaku
+          tar -czf "dist/yohaku-${{ matrix.name }}.tar.gz" -C dist yohaku
+          (cd dist && (sha256sum "yohaku-${{ matrix.name }}.tar.gz" 2>/dev/null || shasum -a 256 "yohaku-${{ matrix.name }}.tar.gz") > "yohaku-${{ matrix.name }}.tar.gz.sha256")
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\yohaku.exe" dist\yohaku.exe
+          Compress-Archive -Path dist\yohaku.exe -DestinationPath "dist\yohaku-${{ matrix.name }}.zip" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "dist\yohaku-${{ matrix.name }}.zip").Hash.ToLower()
+          "$hash  yohaku-${{ matrix.name }}.zip" | Set-Content "dist\yohaku-${{ matrix.name }}.zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yohaku-${{ matrix.name }}
+          path: |
+            dist/yohaku-${{ matrix.name }}.${{ matrix.ext }}
+            dist/yohaku-${{ matrix.name }}.${{ matrix.ext }}.sha256
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
