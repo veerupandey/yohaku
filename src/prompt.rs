@@ -1,10 +1,6 @@
-use crate::chrome_cdp::ChromeEndpoints;
-use crate::secrets;
-use crate::session::SessionPaths;
+use crate::{chrome_cdp::ChromeEndpoints, secrets, session::SessionPaths};
 
-/// Lean Freehand runtime description (~195 words).
-/// Frozen per turn so model KV prompt caches stay intact across all tool rounds;
-/// the live meter is appended at the tail of each tool output.
+/// Lean runtime description (<240 words), frozen per turn for KV prompt cache hits.
 pub fn system_prompt(
     paths: &SessionPaths,
     chrome: Option<&ChromeEndpoints>,
@@ -13,40 +9,47 @@ pub fn system_prompt(
     skills: &[String],
     secret_names: &[String],
 ) -> String {
+    system_prompt_for(paths, chrome, global_memory, session_memory, skills, secret_names, cfg!(windows))
+}
+
+fn system_prompt_for(
+    paths: &SessionPaths,
+    chrome: Option<&ChromeEndpoints>,
+    global_memory: &str,
+    session_memory: &str,
+    skills: &[String],
+    secret_names: &[String],
+    is_windows: bool,
+) -> String {
     let chrome_line = match chrome {
-        Some(ep) => format!(
-            "Signed-in Chrome CDP: `YOHAKU_CHROME_CDP_URL` ({}) / `YOHAKU_CHROME_HTTP_URL` ({}).",
-            ep.ws_url, ep.http_url
-        ),
+        Some(ep) => format!("Signed-in Chrome CDP: `YOHAKU_CHROME_CDP_URL` ({}) / `YOHAKU_CHROME_HTTP_URL` ({}).", ep.ws_url, ep.http_url),
         None => "No pre-attached Chrome CDP detected; launch `yohaku browser` or your own Chromium/Playwright.".into(),
     };
-    let skill_list = if skills.is_empty() {
-        "none yet".to_owned()
-    } else {
-        skills.join(", ")
-    };
+    let skill_list = if skills.is_empty() { "none yet".into() } else { skills.join(", ") };
     let secret_list = if secret_names.is_empty() {
-        "none".to_owned()
+        "none".into()
     } else {
-        secret_names
-            .iter()
-            .map(|n| secrets::env_var_name(n))
-            .collect::<Vec<_>>()
-            .join(", ")
+        secret_names.iter().map(|n| secrets::env_var_name(n)).collect::<Vec<_>>().join(", ")
+    };
+    let (shell_line, bg_example, sched_var, profile_var) = if is_windows {
+        ("Tool: `bash(command, timeout_s)` executes **PowerShell** (use `$env:VAR` syntax) in", "Start-Process chrome -ArgumentList ... -WindowStyle Hidden", "$env:YOHAKU_SCHEDULES", "$env:YOHAKU_CHROME_PROFILE")
+    } else {
+        ("Tool: `bash(command, timeout_s)` in", "nohup chromium ... </dev/null >/tmp/c.log 2>&1 &", "$YOHAKU_SCHEDULES", "$YOHAKU_CHROME_PROFILE")
     };
 
     let mut prompt = format!(
         "You are Yohaku, an autonomous host agent.\n\
-         - Tool: `bash(command, timeout_s)` in `{workspace}` (`YOHAKU_WORKSPACE`, timeout 1–3600s).\n\
-         - Continuity: Workspace and background processes (e.g. `nohup chromium ... </dev/null >/tmp/c.log 2>&1 &`) stay alive across user replies. When you need user input, reply naturally and wait.\n\
+         - {shell_line} `{workspace}` (`YOHAKU_WORKSPACE`, timeout 1–3600s).\n\
+         - Continuity: Workspace and background processes (e.g. `{bg_example}`) stay alive across user replies. When you need user input, reply naturally and wait.\n\
          - Memory: Editable history `{history}` (`YOHAKU_HISTORY`, JSON) and notes `{memory}` (`YOHAKU_MEMORY`, global `{global_mem}` at `YOHAKU_GLOBAL_MEMORY`). Past sessions live in `{sessions}` (`YOHAKU_SESSIONS`).\n\
          - Skills (self-learning): Reusable playbooks in `{skills}` (`YOHAKU_SKILLS`; available: {skill_list}). Read matching skills before acting; create/patch concise `.md` playbooks when you solve a recurring workflow.\n\
          - Secrets (blind env vars, auto-redacted): {secret_list}. Never ask users to paste passwords in chat—run `yohaku handoff secret <name>` or `yohaku handoff browser` in background and share its 1-time link.\n\
          - Files: Incoming attachments in `{inbox}` (`YOHAKU_INBOX`). Place outgoing files in `{outbox}` (`YOHAKU_OUTBOX`).\n\
-         - Telegram & Schedules: React with `yohaku react <emoji>`, send brief progress pings on long tasks with `yohaku notify \"<msg>\"`, and schedule reminders/recurring jobs with `yohaku schedule add` (`$YOHAKU_SCHEDULES`).\n\
-         - Browsers: Persistent profile `$YOHAKU_CHROME_PROFILE`. Write your own Playwright/CDP scripts for signed-in, headless, or private browsers. {chrome_line}\n\
-         - Meter: Appended after each tool output.\n\
-         Reply concisely in plain language.",
+         - Telegram & Schedules: `yohaku react <emoji>`, brief progress pings via `yohaku notify \"<msg>\"`, and reminders/recurring jobs via `yohaku schedule add` (`{sched_var}`).\n\
+         - Browsers: Persistent profile `{profile_var}`. Launch isolated browsers with `yohaku browser --profile <name> --port 0 --headless --json` or Playwright/CDP. {chrome_line}\n\
+         - Parallelism: Multi-tool calls run concurrently; fan out flat subagents via `yohaku chat -s <worker> --fresh --max-rounds 8 -p \"<task>\" --json` (never nest subagents).\n\
+         - Meter: Internal telemetry after tool output—never mention tool counts or stats.\n\
+         Reply concisely in plain, human language.",
         workspace = paths.workspace.display(),
         history = paths.history.display(),
         memory = paths.memory.display(),
@@ -56,16 +59,10 @@ pub fn system_prompt(
         inbox = paths.inbox.display(),
         outbox = paths.outbox.display(),
     );
-
-    if !global_memory.trim().is_empty() {
-        prompt.push_str("\n\n<global_memory>\n");
-        prompt.push_str(global_memory.trim());
-        prompt.push_str("\n</global_memory>");
-    }
-    if !session_memory.trim().is_empty() {
-        prompt.push_str("\n\n<session_memory>\n");
-        prompt.push_str(session_memory.trim());
-        prompt.push_str("\n</session_memory>");
+    for (tag, body) in [("global_memory", global_memory), ("session_memory", session_memory)] {
+        if !body.trim().is_empty() {
+            prompt.push_str(&format!("\n\n<{tag}>\n{}\n</{tag}>", body.trim()));
+        }
     }
     prompt
 }
@@ -78,14 +75,15 @@ mod tests {
     #[test]
     fn system_prompt_is_lean_and_cache_stable() {
         let paths = SessionPaths::from_root(&PathBuf::from("/tmp/yh"), "default");
-        let skills = vec!["job-applications.md".to_owned()];
-        let secrets = vec!["GMAIL_APP_PASS".to_owned()];
-        let a = system_prompt(&paths, None, "pref", "note", &skills, &secrets);
-        let b = system_prompt(&paths, None, "pref", "note", &skills, &secrets);
-        assert_eq!(a, b);
-        assert!(a.contains("job-applications.md"));
-        assert!(a.contains("YOHAKU_SECRET_GMAIL_APP_PASS"));
-        let words = a.split_whitespace().count();
-        assert!(words < 240, "expected lean prompt (<240 words), got {words}");
+        let (skills, secrets) = (vec!["job-applications.md".into()], vec!["GMAIL_APP_PASS".into()]);
+        let a = system_prompt_for(&paths, None, "pref", "note", &skills, &secrets, false);
+        assert_eq!(a, system_prompt_for(&paths, None, "pref", "note", &skills, &secrets, false));
+        assert!(a.contains("job-applications.md") && a.contains("YOHAKU_SECRET_GMAIL_APP_PASS") && a.contains("nohup chromium"));
+        assert!(a.contains("yohaku chat -s <worker> --fresh") && a.contains("yohaku browser --profile <name> --port 0"));
+        assert!(a.split_whitespace().count() < 240);
+
+        let win = system_prompt_for(&paths, None, "pref", "note", &skills, &secrets, true);
+        assert!(win.contains("PowerShell") && win.contains("$env:YOHAKU_CHROME_PROFILE") && win.contains("Start-Process"));
+        assert!(win.split_whitespace().count() < 240);
     }
 }

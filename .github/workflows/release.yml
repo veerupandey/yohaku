@@ -29,12 +29,12 @@ jobs:
             bin: yohaku
           - name: linux-x86_64
             os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
             ext: tar.gz
             bin: yohaku
           - name: linux-arm64
             os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
             ext: tar.gz
             bin: yohaku
           - name: windows-x86_64
@@ -52,12 +52,27 @@ jobs:
       - name: Run unit tests
         run: cargo test --locked
 
+      - name: Install musl toolchain on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
       - name: Check shell installer syntax
         if: runner.os != 'Windows'
         run: sh -n install.sh
 
       - name: Build release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Verify static Linux binary
+        if: runner.os == 'Linux'
+        run: |
+          file "target/${{ matrix.target }}/release/yohaku"
+          file "target/${{ matrix.target }}/release/yohaku" | grep -Eq 'statically linked|static-pie linked'
 
       - name: Package Unix archive
         if: runner.os != 'Windows'

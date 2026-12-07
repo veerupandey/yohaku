@@ -26,16 +26,25 @@ try {
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Expand-Archive -Path $ZipPath -DestinationPath $Tmp -Force
-    Copy-Item -Force (Join-Path $Tmp "yohaku.exe") (Join-Path $InstallDir "yohaku.exe")
+    $DestExe = Join-Path $InstallDir "yohaku.exe"
+    Copy-Item -Force (Join-Path $Tmp "yohaku.exe") $DestExe
 
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if (-not ($UserPath -split ';' | Where-Object { $_ -eq $InstallDir })) {
-        [Environment]::SetEnvironmentVariable("Path", "$UserPath;$InstallDir", "User")
+    $PathEntries = if ([string]::IsNullOrWhiteSpace($UserPath)) { @() } else { $UserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } }
+    if (-not ($PathEntries | Where-Object { $_ -eq $InstallDir })) {
+        $NewUserPath = if ($PathEntries.Count -eq 0) { $InstallDir } else { ($PathEntries + $InstallDir) -join ';' }
+        [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
+    }
+    if (-not (($env:Path -split ';') | Where-Object { $_ -eq $InstallDir })) {
         $env:Path = "$env:Path;$InstallDir"
     }
 
-    Write-Host "Installed Yohaku to $(Join-Path $InstallDir 'yohaku.exe')"
-    Write-Host "Run 'yohaku setup' to configure your model, Telegram bot, and background service."
+    Write-Host "Installed Yohaku to $DestExe"
+    if (-not $env:YOHAKU_NO_SETUP -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+        & $DestExe setup
+    } else {
+        Write-Host "Run 'yohaku setup' to configure your model, Telegram bot, and background service."
+    }
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Tmp
 }

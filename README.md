@@ -1,101 +1,91 @@
-# Yohaku
+<p align="center">
+  <img src="docs/hero-banner.png" alt="Yohaku (余白) — When AI is already this capable, stop caging it — give it room to work.">
+</p>
 
-**One self-contained binary. Zero Node.js, Docker, or VM required. Works on macOS, Linux, and Windows.**
+<p align="center">
+  <a href="https://github.com/veerupandey/yohaku/releases/latest"><img src="https://img.shields.io/badge/release-v0.4.0-f59e0b?style=for-the-badge" alt="Release v0.4.0"></a>
+  <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-10b981?style=for-the-badge" alt="macOS · Linux · Windows">
+  <img src="https://img.shields.io/badge/runtime-Single%20Rust%20Binary-0ea5e9?style=for-the-badge" alt="Single Rust Binary">
+  <a href="https://t.me/BotFather"><img src="https://img.shields.io/badge/interface-Telegram%20%2B%20CLI-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram + CLI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-8b5cf6?style=for-the-badge" alt="MIT License"></a>
+</p>
 
-Inspired by Microsoft Research’s *Freehand: The Bitter Lesson Comes to Agent Harnesses*, Yohaku gives frontier models structural freedom instead of rigid cages:
+<br>
 
-- **One tool (`bash` / PowerShell)** in a persistent workspace — background browsers stay alive across user replies.
-- **Self-managed memory & compounding skills** — editable `history.json`, `memory.md`, and `$YOHAKU_SKILLS` playbooks that get smarter every day.
-- **Live resource & cost meter** — context tokens, cached tokens, wall time, and estimated cost reported after each tool call (with frozen per-turn prompts for ~80–95% KV cache hit rates).
-- **Full browser autonomy** — signed-in Chrome (`yohaku browser` or your personal Chrome via CDP), plus headless, private/incognito, or persistent Chromium/Playwright scripts written directly by the agent.
-- **Blind secrets & 1-time phone handoffs** — passwords never touch Telegram or LLM APIs. Stored in macOS Keychain, Windows DPAPI, 1Password (`op://`), or `chmod 600` vault, injected as `YOHAKU_SECRET_*`, and auto-redacted from tool outputs.
-- **Built-in Telegram & always-on service** — one binary runs both the local daemon and Telegram poller cleanly via `launchd`, `systemd`, or Windows Task Scheduler.
+Frontier AI is already remarkably capable. Yet most agent frameworks spend thousands of lines trying to cage it — rigid workflows, brittle tool wrappers, and narrow guardrails for every single step.
+
+**Yohaku gets out of the way.**
+
+It is a single, quiet binary that gives frontier models a real shell, a real browser, persistent memory, and the room to choose their own approach. Describe the outcome you want from Telegram or your terminal. When you stop caging capable AI and let it work, you get extraordinary results.
+
+<p align="center">
+  <a href="https://github.com/veerupandey/yohaku/releases/download/v0.4.0/yohaku-iphone-demo.mp4">
+    <img src="docs/yohaku-iphone-demo.gif" width="290" alt="Real iPhone Telegram capture of Yohaku auditing bareandfair.ca, creating two studio visuals, and delivering a 4-page Q2 Launch Brief PDF">
+  </a>
+</p>
+
+<p align="center">
+  <sub>
+    One message on iPhone → live desktop &amp; mobile audit of <a href="https://bareandfair.ca">bareandfair.ca</a>, two studio product visuals, and a 4-page executive PDF in 2m 37s.<br>
+    <a href="docs/iphone-demo.md">Read the walkthrough</a> · <a href="https://github.com/veerupandey/yohaku/releases/download/v0.4.0/yohaku-iphone-demo.mp4">Watch HD MP4</a>
+  </sub>
+</p>
 
 ---
 
-## Install (1 Line)
+## What it is
 
-### macOS & Linux
+<p align="center">
+  <img src="docs/capabilities.png" alt="Yohaku capabilities: One Quiet Binary, Real Shell & Browsers, Compounding Skills, Blind Secrets & Handoffs">
+</p>
+
+---
+
+## Architecture
+
+<p align="center">
+  <img src="docs/architecture.png" alt="Yohaku system architecture: single Rust binary with local execution, persistent Chrome CDP browsers, blind secrets vault, and redacted model API boundary">
+</p>
+
+---
+
+## Start on Telegram (60 seconds)
+
+### 1. Install Yohaku
+
+**macOS & Linux**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/veerupandey/yohaku/main/install.sh | sh
 ```
 
-### Windows (PowerShell)
+**Windows (PowerShell)**
 ```powershell
 irm https://raw.githubusercontent.com/veerupandey/yohaku/main/install.ps1 | iex
 ```
 
-### Build from source
+### 2. Create your private bot
+- Open **[@BotFather](https://t.me/BotFather)** in Telegram and send `/newbot`.
+- Choose a name and username — BotFather replies with your **bot token**.
+
+### 3. Connect & say hello
 ```sh
-cargo build --release
-cp target/release/yohaku ~/.local/bin/yohaku
+yohaku setup     # Paste your model API key + BotFather token, and enable the background service
+yohaku doctor    # Verify everything is green
 ```
+
+Open your new bot in Telegram and send `Hi` — your first message locks you in as the sole owner.
+
+> **Prefer the terminal?** Skip the BotFather token during setup and run `yohaku`. Terminal and Telegram always share the same live sessions.
+
+> [!TIP]
+> **Recommended for always-on deployment:** Because Yohaku gives your agent full shell and browser freedom, consider hosting it on a dedicated Linux cloud VM (Hetzner, DigitalOcean, AWS, GCP, etc.) or an isolated machine for clean blast-radius separation. The static Linux binary installs in one line with zero dependencies, requires no open inbound ports, and stays reachable 24/7 from Telegram and 1-time mobile handoffs.
 
 ---
 
-## 60-Second Quick Start
-
-```sh
-yohaku setup              # Choose provider, optional Telegram bot, browser & auto-start service
-yohaku doctor             # Verify model, daemon, Telegram, Chrome CDP, and tools
-yohaku                    # Start chatting (shares live sessions with Telegram)
-```
-
-### Connect Accounts (1 Command)
-```sh
-yohaku connect browser    # Launches persistent Yohaku Chrome (CDP port 9222)
-yohaku connect linkedin   # Opens LinkedIn sign-in + saves linkedin.md playbook
-yohaku connect gmail      # Connects Gmail via blind App Password (IMAP) or Chrome
-yohaku connect 1password  # Verifies 1Password CLI (`op://` blind secret references)
-```
-
-### Manage Secrets & 1-Time Handoffs
-```sh
-yohaku secret set workday_pass      # Hidden prompt -> Keychain / DPAPI / chmod 600 vault
-yohaku secret list                  # Lists YOHAKU_SECRET_* names only (never values)
-yohaku handoff secret workday_pass  # 1-time mobile link (Tailscale -> cloudflared -> localhost)
-yohaku handoff browser              # 1-time live browser view for passkeys / SSO / 2FA
-```
-
-### Always-On Background Service & Self-Upgrade
-```sh
-yohaku service install    # Auto-starts daemon + Telegram on login (launchd / systemd / Task Scheduler)
-yohaku service status     # Check live status
-yohaku service logs       # View recent logs
-yohaku upgrade            # Download latest release, verify SHA-256, swap binary & restart
-```
-
-### Proactive Schedules & Telegram Helpers
-```sh
-yohaku schedule add --in 2h "Check Gmail for interview reply"
-yohaku schedule add --every 24h "Scan LinkedIn for Senior AI Engineer roles in Vancouver"
-yohaku schedule list
-yohaku notify "Applied to #1, starting #2..."   # Mid-task Telegram progress ping
-yohaku react "🔥"                               # Native emoji reaction on latest message
-```
-
-### Telegram Commands
-`/start`, `/help`, `/new [name]`, `/use <name>`, `/sessions`, `/skills`, `/schedules`, `/secrets`, `/handoff <secret NAME | browser>`, `/reset`, `/stop`, `/meter`, `/cdp` (plus automatic voice-note transcription)
-
----
-
-## Session Layout
-
-Each session lives in `~/.local/share/yohaku/sessions/<session>/` (`%LOCALAPPDATA%\yohaku\sessions\<session>\` on Windows):
-
-| Path | Env Var | Purpose |
-| --- | --- | --- |
-| `workspace/` | `YOHAKU_WORKSPACE` | Persistent working directory for shell commands |
-| `history.json` | `YOHAKU_HISTORY` | Self-managed conversation transcript (editable JSON) |
-| `memory.md` | `YOHAKU_MEMORY` | Persistent session notes |
-| `../memory.md` | `YOHAKU_GLOBAL_MEMORY` | Cross-session preferences & autonomy rules |
-| `../skills/` | `YOHAKU_SKILLS` | Self-learned markdown playbooks reused across sessions |
-| `../schedules.json` | `YOHAKU_SCHEDULES` | Proactive one-shot reminders & recurring scheduled prompts |
-| `../sessions/` | `YOHAKU_SESSIONS` | All past sessions (searchable via shell) |
-| `../chrome-profile/` | `YOHAKU_CHROME_PROFILE` | Persistent signed-in Chrome profile |
-| `inbox/` | `YOHAKU_INBOX` | Incoming Telegram/CLI attachments |
-| `outbox/` | `YOHAKU_OUTBOX` | Files placed here are delivered automatically with your reply |
-
----
-
-Yohaku is maintained by [Rakesh Pandey](https://github.com/veerupandey). [MIT License](LICENSE) · [Security policy](SECURITY.md)
+<p align="center">
+  <a href="docs/reference.md">CLI &amp; Session Reference</a> ·
+  <a href="docs/iphone-demo.md">iPhone Demo</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="LICENSE">MIT License</a>
+</p>

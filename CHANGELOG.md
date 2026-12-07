@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0
+
+Leaner, faster, first-class parallel execution across tools, browsers, subagents, and Telegram, plus cross-platform polish and static Linux releases.
+
+- **Codebase trim & hot-path speedups**: Trimmed `src/*.rs` by ~45% (down to ~3.4k production lines) with zero feature loss; added pooled HTTP keep-alive clients, cached blind secret resolution (mtime + 60s TTL), adaptive 2ms `bash` polling, and reduced per-round disk/CDP overhead (~3–4ms cold CLI latency).
+- **First-class parallelism & hierarchical cancellation**:
+  - Non-blocking multi-session Telegram dispatch: slash commands (`/new`, `/use`, `/sessions`, `/stop [session|all]`, `/meter`, `/cdp`, `/handoff`) never block behind active turns, and distinct Telegram sessions execute concurrently in per-session FIFO queues.
+  - Subagent fan-out & controls: added `--fresh`, `--model`, `--max-rounds` to `yohaku chat`, `yohaku stop [session | --all]`, automatic `parent_session` tracking with recursive parent→child cancellation, TCP client-disconnect abort detection, and daemon-enforced subagent recursion depth (`YOHAKU_MAX_SUBAGENT_DEPTH`, default `1`) and concurrency (`YOHAKU_MAX_SUBAGENTS`, default `6`) guardrails to prevent nested fork bombs.
+  - Parallel isolated browsers: added `--profile <name|path>`, `--port 0` (auto-assign free port), and `--json` to `yohaku browser`.
+- **Reliable, instant phone handoffs (`HandoffHub`)**: Fixed `cloudflared` `SIGPIPE` crash and `trycloudflare.com` `NXDOMAIN` caching by draining stderr, verifying authoritative DNS (`kevin.ns.cloudflare.com:53`) + `/_health`, handling concurrent Safari connections, and keeping one warm daemon tunnel so `/handoff` links return in milliseconds.
+- **Resilience, fresh-user polish & cross-platform fixes**: Auto-recovery with backup for corrupted `history.json`, automatic binary `PATH` propagation inside agent `bash` calls and Linux systemd / Windows services, non-blocking `stdin` on macOS Keychain & DPAPI secret CLIs, Windows `LOCALAPPDATA` browser auto-discovery without `HOME`, OS-aware PowerShell prompts, hidden auto-restarting Windows Task Scheduler service with logs, batched Windows DPAPI reads, `/bin/sh` Unix fallback, interactive `install.sh` PATH + setup support, statically linked `musl` Linux releases (`x86_64` & `arm64`), and a new end-to-end iPhone Telegram demo (`docs/iphone-demo.md`).
+
 ## 0.3.0
 
 Complete Freehand-philosophy rewrite into a **single self-contained cross-platform binary** (macOS, Linux, Windows) with zero Kageha, bubblewrap, cgroup, or Node.js dependencies.

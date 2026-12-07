@@ -1,41 +1,30 @@
 use crate::{
     agent::{self, AgentOptions},
-    chrome_cdp,
+    chrome_cdp, handoff,
     model::{ModelClient, ProviderConfig},
     schedule, secrets,
-    session::{self, SessionPaths},
+    session::{self, env_str, write_atomic, SessionPaths},
     telegram,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
     thread,
     time::Duration,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DaemonInfo {
-    pub port: u16,
-    pub token: String,
-    pub pid: u32,
-}
+pub struct DaemonInfo { pub port: u16, pub token: String, pub pid: u32 }
 
 #[derive(Debug, Deserialize)]
-struct Envelope {
-    token: String,
-    #[serde(flatten)]
-    request: Request,
-}
+struct Envelope { token: String, #[serde(flatten)] request: Request }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -43,399 +32,322 @@ pub enum Request {
     Say {
         session: String,
         text: String,
-        #[serde(default)]
-        images: Vec<String>,
+        #[serde(default)] images: Vec<String>,
+        #[serde(default)] parent_session: Option<String>,
+        #[serde(default)] model: Option<String>,
+        #[serde(default)] max_rounds: Option<usize>,
+        #[serde(default)] fresh: bool,
     },
-    Stop {
-        session: String,
-    },
-    Reset {
-        session: String,
-    },
-    Meter {
-        session: String,
-    },
-    SessionInfo {
-        session: String,
-    },
+    Stop { #[serde(default)] session: String, #[serde(default)] all: bool },
+    Reset { session: String },
+    Meter { session: String },
     Sessions,
     Skills,
     Secrets,
     Cdp,
-    React {
-        session: String,
-        emoji: String,
-    },
-    Notify {
-        session: String,
-        text: String,
-    },
+    React { session: String, emoji: String },
+    Notify { session: String, text: String },
+    Handoff { mode: String, #[serde(default)] name: Option<String>, #[serde(default)] cdp: Option<String>, #[serde(default)] ttl: Option<u64> },
     Ping,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub enum Response {
-    Ok { data: Value },
-    Error { message: String },
-}
+pub enum Response { Ok { data: Value }, Error { message: String } }
 
 pub struct Shared {
     pub state_dir: PathBuf,
     pub provider: ProviderConfig,
     pub options: AgentOptions,
+    pub handoff_hub: Arc<handoff::HandoffHub>,
     token: String,
     session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     active_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    child_sessions: Mutex<HashMap<String, HashSet<String>>>,
+    session_depths: Mutex<HashMap<String, usize>>,
     telegram_auth: Mutex<Option<(String, String)>>,
     telegram_targets: Mutex<HashMap<String, (i64, i64)>>,
 }
 
 impl Shared {
+    pub fn new(state_dir: PathBuf, provider: ProviderConfig, options: AgentOptions, token: String) -> Self {
+        let handoff_hub = Arc::new(handoff::HandoffHub::new(state_dir.clone()));
+        Self {
+            state_dir, provider, options, handoff_hub, token,
+            session_locks: Mutex::new(HashMap::new()),
+            active_cancels: Mutex::new(HashMap::new()),
+            child_sessions: Mutex::new(HashMap::new()),
+            session_depths: Mutex::new(HashMap::new()),
+            telegram_auth: Mutex::new(None),
+            telegram_targets: Mutex::new(HashMap::new()),
+        }
+    }
+
     pub fn set_telegram_auth(&self, api_base: String, token: String) {
         *self.telegram_auth.lock().unwrap() = Some((api_base, token));
     }
 
     pub fn set_telegram_target(&self, session: &str, chat_id: i64, message_id: i64) {
-        let key = session::sanitize_session_id(session);
-        self.telegram_targets
-            .lock()
-            .unwrap()
-            .insert(key, (chat_id, message_id));
+        self.telegram_targets.lock().unwrap().insert(session::sanitize_session_id(session), (chat_id, message_id));
     }
 
     pub fn resolve_telegram_chat(&self, session: &str) -> Option<(String, String, i64)> {
         let (api_base, token) = self.telegram_auth.lock().unwrap().clone()?;
         let key = session::sanitize_session_id(session);
-        if let Some((chat_id, _)) = self.telegram_targets.lock().unwrap().get(&key).copied() {
-            return Some((api_base, token, chat_id));
-        }
-        let persisted = fs::read_to_string(self.state_dir.join("telegram-chat.txt"))
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .or_else(|| {
-                std::env::var("TELEGRAM_OWNER_ID")
-                    .ok()
-                    .and_then(|s| s.trim().parse::<i64>().ok())
-            })?;
-        Some((api_base, token, persisted))
-    }
-    fn lock_for(&self, session: &str) -> Arc<Mutex<()>> {
-        let mut map = self.session_locks.lock().unwrap();
-        map.entry(session.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        let chat_id = self.telegram_targets.lock().unwrap().get(&key).map(|&(c, _)| c)
+            .or_else(|| fs::read_to_string(self.state_dir.join("telegram-chat.txt")).ok().and_then(|s| s.trim().parse().ok()))
+            .or_else(|| env_str("TELEGRAM_OWNER_ID").and_then(|s| s.parse().ok()))?;
+        Some((api_base, token, chat_id))
     }
 
-    fn set_cancel(&self, session: &str, flag: Arc<AtomicBool>) {
-        self.active_cancels
-            .lock()
-            .unwrap()
-            .insert(session.to_owned(), flag);
+    pub fn active_sessions(&self) -> Vec<String> {
+        let mut list: Vec<String> = self.active_cancels.lock().unwrap().keys().cloned().collect();
+        list.sort();
+        list
     }
 
-    fn clear_cancel(&self, session: &str) {
-        self.active_cancels.lock().unwrap().remove(session);
+    fn register_turn<'a>(&'a self, session: &str, parent: Option<&str>, flag: Arc<AtomicBool>) -> Result<TurnGuard<'a>> {
+        let max_depth = env_str("YOHAKU_MAX_SUBAGENT_DEPTH").and_then(|s| s.parse().ok()).unwrap_or(1usize);
+        let max_children = env_str("YOHAKU_MAX_SUBAGENTS").and_then(|s| s.parse().ok()).unwrap_or(6usize);
+        self.register_turn_with_limits(session, parent, flag, max_depth, max_children)
     }
 
-    fn cancel(&self, session: &str) -> bool {
-        if let Some(flag) = self.active_cancels.lock().unwrap().get(session) {
-            flag.store(true, Ordering::Relaxed);
-            true
+    fn register_turn_with_limits<'a>(&'a self, session: &str, parent: Option<&str>, flag: Arc<AtomicBool>, max_depth: usize, max_children: usize) -> Result<TurnGuard<'a>> {
+        let clean_parent = parent.filter(|p| *p != session).map(str::to_owned);
+        let depth = if let Some(ref p) = clean_parent {
+            let parent_depth = self.session_depths.lock().unwrap().get(p).copied().unwrap_or(0);
+            let next = parent_depth + 1;
+            if next > max_depth {
+                bail!("Subagent recursion limit reached (max depth {max_depth}); execute directly in bash instead of spawning nested yohaku chat workers.");
+            }
+            let mut graph = self.child_sessions.lock().unwrap();
+            let entry = graph.entry(p.clone()).or_default();
+            if !entry.contains(session) && entry.len() >= max_children {
+                bail!("Active subagent limit ({max_children}) reached for parent '{p}'; wait for running workers or execute directly in bash.");
+            }
+            entry.insert(session.to_owned());
+            next
         } else {
-            false
+            0
+        };
+        self.session_depths.lock().unwrap().insert(session.to_owned(), depth);
+        self.active_cancels.lock().unwrap().insert(session.to_owned(), flag);
+        Ok(TurnGuard { shared: self, session: session.to_owned(), parent: clean_parent })
+    }
+
+    fn cancel_tree(&self, root: &str, include_root: bool) -> Vec<String> {
+        let targets = {
+            let graph = self.child_sessions.lock().unwrap();
+            let (mut seen, mut q, mut out) = (HashSet::from([root.to_owned()]), VecDeque::from([root.to_owned()]), Vec::new());
+            if include_root { out.push(root.to_owned()); }
+            while let Some(curr) = q.pop_front() {
+                for child in graph.get(&curr).into_iter().flatten() {
+                    if seen.insert(child.clone()) { out.push(child.clone()); q.push_back(child.clone()); }
+                }
+            }
+            out
+        };
+        let cancels = self.active_cancels.lock().unwrap();
+        targets.into_iter().filter(|id| cancels.get(id).is_some_and(|f| { f.store(true, Ordering::Relaxed); true })).collect()
+    }
+
+    pub fn cancel(&self, session: &str) -> Vec<String> { self.cancel_tree(session, true) }
+
+    pub fn cancel_all(&self) -> Vec<String> {
+        let mut stopped: Vec<String> = self.active_cancels.lock().unwrap().iter().map(|(id, f)| { f.store(true, Ordering::Relaxed); id.clone() }).collect();
+        stopped.sort();
+        stopped
+    }
+}
+
+struct TurnGuard<'a> { shared: &'a Shared, session: String, parent: Option<String> }
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.active_cancels.lock().unwrap().remove(&self.session);
+        self.shared.session_depths.lock().unwrap().remove(&self.session);
+        if let Some(ref p) = self.parent {
+            let mut g = self.shared.child_sessions.lock().unwrap();
+            if let Some(set) = g.get_mut(p) {
+                set.remove(&self.session);
+                if set.is_empty() { g.remove(p); }
+            }
         }
     }
 }
 
-pub fn daemon_info_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("daemon.json")
-}
+pub fn daemon_info_path(state_dir: &Path) -> PathBuf { state_dir.join("daemon.json") }
 
-pub fn serve(
-    state_dir: PathBuf,
-    port: u16,
-    provider: ProviderConfig,
-    options: AgentOptions,
-    enable_telegram: bool,
-) -> Result<()> {
+pub fn serve(state_dir: PathBuf, port: u16, provider: ProviderConfig, options: AgentOptions, enable_telegram: bool) -> Result<()> {
     fs::create_dir_all(&state_dir)?;
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .with_context(|| format!("bind loopback TCP 127.0.0.1:{port}"))?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("bind 127.0.0.1:{port}"))?;
     let actual_port = listener.local_addr()?.port();
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    write_atomic(&daemon_info_path(&state_dir), &serde_json::to_vec_pretty(&DaemonInfo { port: actual_port, token: token.clone(), pid: std::process::id() })?, true)?;
 
-    let info = DaemonInfo {
-        port: actual_port,
-        token: token.clone(),
-        pid: std::process::id(),
-    };
-    write_daemon_info(&state_dir, &info)?;
+    let chrome = chrome_cdp::discover(Some(&state_dir), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref());
+    eprintln!("Yohaku ready on 127.0.0.1:{actual_port}\n  model: {} ({:?})\n  state: {}", provider.model, provider.protocol, state_dir.display());
+    eprintln!("  chrome CDP: {}", chrome.as_ref().map(|e| e.ws_url.as_str()).unwrap_or("none detected"));
 
-    let chrome = chrome_cdp::discover(
-        Some(&state_dir),
-        options.chrome_cdp.as_deref(),
-        options.chrome_data_dir.as_deref(),
-    );
-    eprintln!("Yohaku ready on 127.0.0.1:{actual_port}");
-    eprintln!("  model: {} ({:?})", provider.model, provider.protocol);
-    eprintln!("  state: {}", state_dir.display());
-    match &chrome {
-        Some(ep) => eprintln!("  chrome CDP: {}", ep.ws_url),
-        None => eprintln!("  chrome CDP: none detected (agent can launch/connect on its own)"),
+    let shared = Arc::new(Shared::new(state_dir.clone(), provider, options, token));
+    if enable_telegram && env_str("YOHAKU_NO_TUNNEL").is_none() && !env_str("TELEGRAM_API_BASE").is_some_and(|u| u.contains("127.0.0.1")) {
+        shared.handoff_hub.start_background();
     }
-
-    let shared = Arc::new(Shared {
-        state_dir: state_dir.clone(),
-        provider,
-        options,
-        token,
-        session_locks: Mutex::new(HashMap::new()),
-        active_cancels: Mutex::new(HashMap::new()),
-        telegram_auth: Mutex::new(None),
-        telegram_targets: Mutex::new(HashMap::new()),
-    });
-
     if enable_telegram {
-        if let Ok(bot_token) = std::env::var("TELEGRAM_BOT_TOKEN") {
-            let bot_token = bot_token.trim().to_owned();
-            if !bot_token.is_empty() {
-                let owner_id = std::env::var("TELEGRAM_OWNER_ID")
-                    .ok()
-                    .map(|v| v.trim().to_owned())
-                    .filter(|v| !v.is_empty());
-                let tg_shared = shared.clone();
-                let tg_state = state_dir.clone();
-                thread::Builder::new()
-                    .name("yohaku-telegram".into())
-                    .spawn(move || {
-                        telegram::run_forever(bot_token, owner_id, tg_state, tg_shared);
-                    })?;
-            }
+        if let Some(bot_token) = env_str("TELEGRAM_BOT_TOKEN") {
+            let (owner, sh, st) = (env_str("TELEGRAM_OWNER_ID"), shared.clone(), state_dir.clone());
+            thread::Builder::new().name("yohaku-telegram".into()).spawn(move || telegram::run_forever(bot_token, owner, st, sh))?;
         }
     }
-
     {
-        let sched_state = state_dir.clone();
-        let sched_shared = shared.clone();
-        thread::Builder::new()
-            .name("yohaku-schedule".into())
-            .spawn(move || schedule::run_ticker(sched_state, sched_shared))?;
+        let (st, sh) = (state_dir.clone(), shared.clone());
+        thread::Builder::new().name("yohaku-schedule".into()).spawn(move || schedule::run_ticker(st, sh))?;
     }
 
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(stream) => {
-                let shared = shared.clone();
-                thread::spawn(move || {
-                    if let Err(err) = handle_connection(stream, &shared) {
-                        eprintln!("client error: {err:#}");
-                    }
-                });
-            }
-            Err(err) => eprintln!("accept error: {err}"),
-        }
+    for stream in listener.incoming().flatten() {
+        let sh = shared.clone();
+        thread::spawn(move || { if let Err(err) = handle_connection(stream, &sh) { eprintln!("client error: {err:#}"); } });
     }
-
     Ok(())
 }
 
-/// Send one authenticated JSON-line request to the local `yohaku serve` daemon.
 pub fn call(state_dir: &Path, payload: &Value) -> Result<Value> {
-    let raw = fs::read_to_string(daemon_info_path(state_dir))
-        .context("daemon is not running (no daemon.json)")?;
-    let info: DaemonInfo = serde_json::from_str(&raw)?;
+    let info: DaemonInfo = serde_json::from_str(&fs::read_to_string(daemon_info_path(state_dir)).context("daemon is not running (no daemon.json)")?)?;
     call_addr(info.port, &info.token, payload)
 }
 
 pub fn call_addr(port: u16, token: &str, payload: &Value) -> Result<Value> {
-    let mut stream = TcpStream::connect_timeout(
-        &format!("127.0.0.1:{port}").parse()?,
-        Duration::from_secs(2),
-    )
-    .with_context(|| format!("connect to 127.0.0.1:{port}"))?;
+    let mut stream = TcpStream::connect_timeout(&format!("127.0.0.1:{port}").parse()?, Duration::from_secs(2))
+        .with_context(|| format!("connect to 127.0.0.1:{port}"))?;
     let mut req = payload.clone();
-    if let Some(obj) = req.as_object_mut() {
-        obj.insert("token".into(), json!(token));
-    }
+    if let Some(obj) = req.as_object_mut() { obj.insert("token".into(), json!(token)); }
     writeln!(stream, "{}", serde_json::to_string(&req)?)?;
     stream.flush()?;
-    let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
-    if n == 0 {
-        bail!("empty reply from daemon");
-    }
+    if BufReader::new(stream).read_line(&mut line)? == 0 { bail!("empty reply from daemon"); }
     let reply: Value = serde_json::from_str(&line)?;
-    if reply["status"].as_str() != Some("ok") {
-        bail!("{}", reply["message"].as_str().unwrap_or("daemon error"));
-    }
+    if reply["status"].as_str() != Some("ok") { bail!("{}", reply["message"].as_str().unwrap_or("daemon error")); }
     Ok(reply["data"].clone())
 }
 
-fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+fn handle_connection(mut stream: TcpStream, shared: &Arc<Shared>) -> Result<()> {
     let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
-    if n == 0 {
-        return Ok(());
-    }
-
+    if BufReader::new(stream.try_clone()?).read_line(&mut line)? == 0 { return Ok(()); }
     let response = match serde_json::from_str::<Envelope>(&line) {
         Ok(env) if constant_time_eq(env.token.as_bytes(), shared.token.as_bytes()) => {
-            match dispatch(env.request, shared) {
+            let (done_flag, cancel_ov) = if let Request::Say { ref session, .. } = env.request {
+                let (cancel, done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+                if let Ok(mut probe) = stream.try_clone() {
+                    let (d, c, sh, sid) = (done.clone(), cancel.clone(), shared.clone(), session::sanitize_session_id(session));
+                    thread::spawn(move || {
+                        let _ = probe.set_read_timeout(Some(Duration::from_millis(120)));
+                        let mut buf = [0u8; 1];
+                        while !d.load(Ordering::Relaxed) {
+                            match probe.read(&mut buf) {
+                                Ok(0) => { c.store(true, Ordering::Relaxed); sh.cancel_tree(&sid, false); break; }
+                                Err(e) if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                                    c.store(true, Ordering::Relaxed); sh.cancel_tree(&sid, false); break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+                (Some(done), Some(cancel))
+            } else { (None, None) };
+            let res = dispatch_with_cancel(env.request, shared, cancel_ov);
+            if let Some(d) = done_flag { d.store(true, Ordering::Relaxed); }
+            match res {
                 Ok(data) => Response::Ok { data },
-                Err(err) => Response::Error {
-                    message: format!("{err:#}"),
-                },
+                Err(err) => Response::Error { message: format!("{err:#}") },
             }
         }
-        Ok(_) => Response::Error {
-            message: "unauthorized daemon token".into(),
-        },
-        Err(err) => Response::Error {
-            message: format!("invalid request: {err}"),
-        },
+        Ok(_) => Response::Error { message: "unauthorized daemon token".into() },
+        Err(err) => Response::Error { message: format!("invalid request: {err}") },
     };
-
     writeln!(stream, "{}", serde_json::to_string(&response)?)?;
     stream.flush()?;
     Ok(())
 }
 
 pub fn dispatch(req: Request, shared: &Shared) -> Result<Value> {
+    dispatch_with_cancel(req, shared, None)
+}
+
+fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<Arc<AtomicBool>>) -> Result<Value> {
     match req {
         Request::React { session, emoji } => {
-            let key = session::sanitize_session_id(&session);
-            let target = shared.telegram_targets.lock().unwrap().get(&key).copied();
+            let target = shared.telegram_targets.lock().unwrap().get(&session::sanitize_session_id(&session)).copied();
             let auth = shared.telegram_auth.lock().unwrap().clone();
             match (auth, target) {
-                (Some((api_base, token)), Some((chat_id, msg_id))) => {
-                    let applied = telegram::send_reaction(&api_base, &token, chat_id, msg_id, &emoji)?;
-                    Ok(json!({ "ok": true, "emoji": applied }))
-                }
+                (Some((base, tok)), Some((cid, mid))) => Ok(json!({ "ok": true, "emoji": telegram::send_reaction(&base, &tok, cid, mid, &emoji)? })),
                 _ => Ok(json!({ "ok": false, "reason": "no active Telegram message for this session" })),
             }
         }
-        Request::Notify { session, text } => {
-            match shared.resolve_telegram_chat(&session) {
-                Some((api_base, token, chat_id)) => {
-                    telegram::send_proactive_text(&api_base, &token, chat_id, &text)?;
-                    Ok(json!({ "ok": true }))
-                }
-                None => Ok(json!({ "ok": false, "reason": "no Telegram chat configured" })),
-            }
-        }
+        Request::Notify { session, text } => match shared.resolve_telegram_chat(&session) {
+            Some((base, tok, cid)) => { telegram::send_proactive_text(&base, &tok, cid, &text)?; Ok(json!({ "ok": true })) }
+            None => Ok(json!({ "ok": false, "reason": "no Telegram chat configured" })),
+        },
+        Request::Handoff { mode, name, cdp, ttl } => match shared.handoff_hub.register(&mode, name.as_deref(), cdp.as_deref(), ttl.unwrap_or(300))? {
+            Some((url, expires_in_s)) => Ok(json!({ "ready": true, "url": url, "mode": mode, "expires_in_s": expires_in_s })),
+            None => Ok(json!({ "ready": false })),
+        },
         Request::Ping => Ok(json!({ "ok": true, "model": shared.provider.model })),
-        Request::Cdp => {
-            let ep = chrome_cdp::discover(
-                Some(&shared.state_dir),
-                shared.options.chrome_cdp.as_deref(),
-                shared.options.chrome_data_dir.as_deref(),
-            );
-            Ok(match ep {
-                Some(ep) => json!({ "connected": true, "ws_url": ep.ws_url, "http_url": ep.http_url }),
-                None => json!({ "connected": false }),
-            })
-        }
-        Request::Secrets => {
-            let names: Vec<String> = secrets::list_names(&shared.state_dir)
-                .into_iter()
-                .map(|n| secrets::env_var_name(&n))
-                .collect();
-            Ok(json!({ "secrets": names }))
-        }
-        Request::Sessions => {
-            let list = session::list_sessions(&shared.state_dir)?;
-            Ok(json!({ "sessions": list }))
-        }
-        Request::Skills => {
-            let list = session::list_skills(&shared.state_dir);
-            Ok(json!({ "skills": list, "dir": shared.state_dir.join("skills") }))
-        }
-        Request::SessionInfo { session } => {
-            let paths = SessionPaths::from_root(&shared.state_dir, &session);
-            paths.ensure_dirs()?;
-            Ok(json!({
-                "session": paths.session_id,
-                "workspace": paths.workspace,
-                "inbox": paths.inbox,
-                "outbox": paths.outbox,
-                "history": paths.history,
-                "memory": paths.memory,
-            }))
-        }
+        Request::Cdp => Ok(match chrome_cdp::discover(Some(&shared.state_dir), shared.options.chrome_cdp.as_deref(), shared.options.chrome_data_dir.as_deref()) {
+            Some(ep) => json!({ "connected": true, "ws_url": ep.ws_url, "http_url": ep.http_url }),
+            None => json!({ "connected": false }),
+        }),
+        Request::Secrets => Ok(json!({ "secrets": secrets::list_names(&shared.state_dir).into_iter().map(|n| secrets::env_var_name(&n)).collect::<Vec<_>>() })),
+        Request::Sessions => Ok(json!({ "sessions": session::list_sessions(&shared.state_dir)?, "active": shared.active_sessions() })),
+        Request::Skills => Ok(json!({ "skills": session::list_skills(&shared.state_dir), "dir": shared.state_dir.join("skills") })),
         Request::Meter { session } => {
             let paths = SessionPaths::from_root(&shared.state_dir, &session);
             let meter = paths.load_meter();
-            Ok(json!({
-                "session": paths.session_id,
-                "meter": meter,
-                "summary": meter.summary_line(),
-            }))
+            Ok(json!({ "session": paths.session_id, "meter": meter, "summary": meter.summary_line() }))
         }
-        Request::Stop { session } => {
-            let id = session::sanitize_session_id(&session);
-            let stopped = shared.cancel(&id);
-            Ok(json!({ "session": id, "stopped": stopped }))
+        Request::Stop { session, all } => {
+            let cancelled = if all { shared.cancel_all() } else { shared.cancel(&session::sanitize_session_id(&session)) };
+            Ok(json!({ "all": all, "session": session, "stopped": !cancelled.is_empty(), "cancelled": cancelled }))
         }
         Request::Reset { session } => {
             let paths = SessionPaths::from_root(&shared.state_dir, &session);
-            let lock = shared.lock_for(&paths.session_id);
-            let _guard = lock.lock().unwrap();
+            let lock = shared.session_locks.lock().unwrap().entry(paths.session_id.clone()).or_default().clone();
+            let _g = lock.lock().unwrap();
             paths.ensure_dirs()?;
             paths.reset()?;
             Ok(json!({ "session": paths.session_id, "reset": true }))
         }
-        Request::Say {
-            session,
-            text,
-            images,
-        } => {
+        Request::Say { session, text, images, parent_session, model: model_ov, max_rounds, fresh } => {
             let paths = SessionPaths::from_root(&shared.state_dir, &session);
-            let lock = shared.lock_for(&paths.session_id);
-            let _guard = lock.lock().unwrap();
-            let cancel = Arc::new(AtomicBool::new(false));
-            shared.set_cancel(&paths.session_id, cancel.clone());
-            let model = ModelClient::new(shared.provider.clone())?;
-            let result = agent::run_turn(
-                &model,
-                &paths,
-                &shared.options,
-                &text,
-                images,
-                &cancel,
-                |_| {},
-            );
-            shared.clear_cancel(&paths.session_id);
-            let out = result?;
-            Ok(serde_json::to_value(out)?)
+            let lock = shared.session_locks.lock().unwrap().entry(paths.session_id.clone()).or_default().clone();
+            let _g = lock.lock().unwrap();
+            let cancel = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            let clean_parent = parent_session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(session::sanitize_session_id);
+            if clean_parent.as_deref().is_some_and(|p| shared.active_cancels.lock().unwrap().get(p).is_some_and(|f| f.load(Ordering::Relaxed))) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                let meter = paths.load_meter();
+                return Ok(serde_json::to_value(agent::TurnOutput { session: paths.session_id, reply: "Stopped.".into(), files: Vec::new(), meter, cancelled: true })?);
+            }
+            let _turn_guard = shared.register_turn(&paths.session_id, clean_parent.as_deref(), cancel.clone())?;
+            if fresh { paths.ensure_dirs()?; paths.reset()?; }
+            let mut provider = shared.provider.clone();
+            if let Some(m) = model_ov.as_deref().map(str::trim).filter(|s| !s.is_empty()) { provider.model = m.to_owned(); }
+            let mut opts = shared.options.clone();
+            if let Some(cap) = max_rounds { opts.max_rounds = cap.clamp(1, 200); }
+            let effective_text = if clean_parent.is_some() {
+                format!("[Subagent worker: complete your task directly in bash; do NOT spawn nested `yohaku chat` subagents.]\n{text}")
+            } else {
+                text
+            };
+            Ok(serde_json::to_value(agent::run_turn(&ModelClient::new(provider)?, &paths, &opts, &effective_text, images, &cancel, |_| {})?)?)
         }
     }
 }
 
-fn write_daemon_info(state_dir: &Path, info: &DaemonInfo) -> Result<()> {
-    let path = daemon_info_path(state_dir);
-    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
-    fs::write(&tmp, serde_json::to_vec_pretty(info)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    }
-    fs::rename(&tmp, &path)?;
-    Ok(())
-}
-
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[cfg(test)]
@@ -443,38 +355,114 @@ mod tests {
     use super::*;
     use crate::model::Protocol;
 
+    fn spawn_mock_llm(handler: impl Fn(Value) -> Value + Send + Sync + 'static) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handler = Arc::new(handler);
+        thread::spawn(move || for mut stream in listener.incoming().flatten() {
+            let h = handler.clone();
+            thread::spawn(move || {
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let (mut l, mut cl) = (String::new(), 0usize);
+                while r.read_line(&mut l).unwrap_or(0) > 0 && !l.trim().is_empty() {
+                    if let Some((k, v)) = l.trim().split_once(':') { if k.eq_ignore_ascii_case("content-length") { cl = v.trim().parse().unwrap_or(0); } }
+                    l.clear();
+                }
+                let mut body = vec![0u8; cl];
+                let _ = r.read_exact(&mut body);
+                let resp = serde_json::to_vec(&h(serde_json::from_slice(&body).unwrap_or(Value::Null))).unwrap();
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", resp.len()).as_bytes());
+                let _ = stream.write_all(&resp);
+            });
+        });
+        format!("http://127.0.0.1:{port}/v1/chat/completions")
+    }
+
     #[test]
     fn loopback_tcp_auth_rejects_bad_token_and_handles_ping() {
         let dir = std::env::temp_dir().join(format!("yh-daemon-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let token = "secret-test-token".to_owned();
-        let shared = Arc::new(Shared {
-            state_dir: dir.clone(),
-            provider: ProviderConfig {
-                protocol: Protocol::OpenAiCompat,
-                url: "http://127.0.0.1:1".into(),
-                api_key: String::new(),
-                model: "test-model".into(),
-            },
-            options: AgentOptions::default(),
-            token: token.clone(),
-            session_locks: Mutex::new(HashMap::new()),
-            active_cancels: Mutex::new(HashMap::new()),
-            telegram_auth: Mutex::new(None),
-            telegram_targets: Mutex::new(HashMap::new()),
-        });
+        let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: "http://127.0.0.1:1".into(), api_key: String::new(), model: "test-model".into() }, AgentOptions::default(), "secret-tok".into()));
         let s2 = shared.clone();
-        thread::spawn(move || {
-            for stream in listener.incoming().take(2).flatten() {
-                let _ = handle_connection(stream, &s2);
-            }
-        });
-
+        thread::spawn(move || for st in listener.incoming().take(2).flatten() { let _ = handle_connection(st, &s2); });
         assert!(call_addr(port, "wrong-token", &json!({"action": "ping"})).is_err());
-        let ok = call_addr(port, &token, &json!({"action": "ping"})).unwrap();
-        assert_eq!(ok["model"], "test-model");
+        assert_eq!(call_addr(port, "secret-tok", &json!({"action": "ping"})).unwrap()["model"], "test-model");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runs_distinct_sessions_concurrently_and_applies_fresh_and_model_override() {
+        let dir = std::env::temp_dir().join(format!("yh-par-{}", uuid::Uuid::new_v4().simple()));
+        let s1 = SessionPaths::from_root(&dir, "s1");
+        s1.ensure_dirs().unwrap();
+        s1.save_history(&[json!({"role": "user", "content": "stale"})]).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b2 = barrier.clone();
+        let url = spawn_mock_llm(move |req| {
+            b2.wait();
+            json!({"choices": [{"message": {"role": "assistant", "content": format!("model={} msgs={}", req["model"].as_str().unwrap_or("?"), req["messages"].as_array().map(|a| a.len()).unwrap_or(0))}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
+        });
+        let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "default-model".into() }, AgentOptions::default(), "tok".into()));
+        let (sh1, sh2) = (shared.clone(), shared.clone());
+        let t1 = thread::spawn(move || dispatch(Request::Say { session: "s1".into(), text: "hi 1".into(), images: vec![], parent_session: None, model: Some("fast-model".into()), max_rounds: Some(5), fresh: true }, &sh1).unwrap());
+        let t2 = thread::spawn(move || dispatch(Request::Say { session: "s2".into(), text: "hi 2".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false }, &sh2).unwrap());
+        assert_eq!(t1.join().unwrap()["reply"], "model=fast-model msgs=2");
+        assert_eq!(t2.join().unwrap()["reply"], "model=default-model msgs=2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelling_parent_recursively_cancels_child_and_grandchild() {
+        let shared = Shared::new(std::env::temp_dir(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: "http://127.0.0.1:1".into(), api_key: String::new(), model: "m".into() }, AgentOptions::default(), "tok".into());
+        let (pf, cf, gf) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (_g1, _g2, _g3) = (
+            shared.register_turn_with_limits("parent", None, pf.clone(), 2, 6).unwrap(),
+            shared.register_turn_with_limits("child", Some("parent"), cf.clone(), 2, 6).unwrap(),
+            shared.register_turn_with_limits("grandchild", Some("child"), gf.clone(), 2, 6).unwrap(),
+        );
+        assert_eq!(shared.active_sessions(), vec!["child", "grandchild", "parent"]);
+        assert_eq!(shared.cancel("parent").len(), 3);
+        assert!(pf.load(Ordering::Relaxed) && cf.load(Ordering::Relaxed) && gf.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn enforces_subagent_depth_and_concurrency_caps() {
+        let shared = Shared::new(std::env::temp_dir(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: "http://127.0.0.1:1".into(), api_key: String::new(), model: "m".into() }, AgentOptions::default(), "tok".into());
+        let f = || Arc::new(AtomicBool::new(false));
+        let _root = shared.register_turn_with_limits("root", None, f(), 1, 2).unwrap();
+        let _c1 = shared.register_turn_with_limits("w1", Some("root"), f(), 1, 2).unwrap();
+        let _c2 = shared.register_turn_with_limits("w2", Some("root"), f(), 1, 2).unwrap();
+        // Depth 2 rejected (prevents subagent fork bombs)
+        assert!(shared.register_turn_with_limits("nested", Some("w1"), f(), 1, 2).is_err());
+        // 3rd concurrent child rejected (cap = 2)
+        assert!(shared.register_turn_with_limits("w3", Some("root"), f(), 1, 2).is_err());
+        drop(_c2);
+        // Once a slot frees up, a new worker succeeds
+        let _c3 = shared.register_turn_with_limits("w3", Some("root"), f(), 1, 2).unwrap();
+    }
+
+    #[test]
+    fn tcp_client_disconnect_cancels_running_daemon_turn() {
+        let dir = std::env::temp_dir().join(format!("yh-disc-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let sleep_cmd = if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" };
+        let url = spawn_mock_llm(move |_| json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": sleep_cmd, "timeout_s": 30}).to_string()}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "m".into() }, AgentOptions::default(), "disc-tok".into()));
+        let s2 = shared.clone();
+        let srv = thread::spawn(move || { if let Ok((st, _)) = listener.accept() { let _ = handle_connection(st, &s2); } });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        writeln!(client, "{}", json!({"token": "disc-tok", "action": "say", "session": "abort-me", "text": "sleep"})).unwrap();
+        client.flush().unwrap();
+        for _ in 0..50 { if shared.active_sessions().iter().any(|s| s == "abort-me") { break; } thread::sleep(Duration::from_millis(20)); }
+        drop(client);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !shared.active_sessions().is_empty() && std::time::Instant::now() < deadline { thread::sleep(Duration::from_millis(50)); }
+        assert!(shared.active_sessions().is_empty());
+        let _ = srv.join();
         let _ = fs::remove_dir_all(&dir);
     }
 }

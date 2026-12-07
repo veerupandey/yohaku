@@ -46,11 +46,32 @@ mv -f "${INSTALL_DIR}/yohaku.new" "${INSTALL_DIR}/yohaku"
 echo "Installed Yohaku to ${INSTALL_DIR}/yohaku"
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
-  *) echo "Add to your PATH:  export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;
+  *)
+    PATH_LINE="export PATH=\"${INSTALL_DIR}:\$PATH\""
+    if [ "${YOHAKU_NO_MODIFY_PATH:-0}" != "1" ]; then
+      SHELL_NAME=$(basename "${SHELL:-}")
+      case "$SHELL_NAME" in
+        zsh)  RC_FILE="${HOME}/.zshrc" ;;
+        bash) RC_FILE="${HOME}/.bashrc" ;;
+        *)    RC_FILE="${HOME}/.profile" ;;
+      esac
+      if [ ! -f "$RC_FILE" ] || ! grep -Fq "$INSTALL_DIR" "$RC_FILE" 2>/dev/null; then
+        printf '\n# Yohaku\n%s\n' "$PATH_LINE" >> "$RC_FILE"
+        echo "Added ${INSTALL_DIR} to ${RC_FILE} (run: source \"${RC_FILE}\" or open a new terminal)"
+      fi
+    else
+      echo "Add to your PATH:  ${PATH_LINE}"
+    fi
+    export PATH="${INSTALL_DIR}:${PATH}"
+    ;;
 esac
 
-if [ -t 0 ]; then
-  "${INSTALL_DIR}/yohaku" setup
-else
-  echo "Run: ${INSTALL_DIR}/yohaku setup"
+if [ "${YOHAKU_NO_SETUP:-0}" != "1" ]; then
+  if [ -t 0 ]; then
+    "${INSTALL_DIR}/yohaku" setup
+  elif [ -t 1 ] && [ -r /dev/tty ]; then
+    "${INSTALL_DIR}/yohaku" setup </dev/tty
+  else
+    echo "Run: ${INSTALL_DIR}/yohaku setup"
+  fi
 fi

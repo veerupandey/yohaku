@@ -1,36 +1,34 @@
-use anyhow::{bail, ensure, Context, Result};
+use crate::session::write_atomic;
+use anyhow::{ensure, Context, Result};
 use base64::Engine;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime},
 };
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
 const KEYCHAIN_SERVICE: &str = "yohaku-secret";
+const CACHE_TTL: Duration = Duration::from_secs(60);
 
-/// Normalize a secret name into an env-safe UPPER_SNAKE_CASE identifier.
-/// Example: "gmail-app-pass" -> "GMAIL_APP_PASS".
+struct CachedSecrets {
+    backend: &'static str,
+    mtime: Option<SystemTime>,
+    loaded_at: Instant,
+    values: BTreeMap<String, String>,
+}
+
+fn secret_cache() -> &'static Mutex<HashMap<PathBuf, CachedSecrets>> {
+    static C: OnceLock<Mutex<HashMap<PathBuf, CachedSecrets>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn normalize_name(raw: &str) -> Result<String> {
-    let clean: String = raw
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let clean: String = raw.trim().chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
     let trimmed = clean.trim_matches('_').to_owned();
-    ensure!(
-        !trimmed.is_empty() && trimmed.len() <= 64,
-        "secret name must contain 1–64 letters/digits"
-    );
+    ensure!(!trimmed.is_empty() && trimmed.len() <= 64, "secret name must contain 1–64 letters/digits");
     Ok(trimmed)
 }
 
@@ -39,290 +37,161 @@ pub fn env_var_name(name: &str) -> String {
 }
 
 fn backend() -> &'static str {
-    if let Ok(b) = std::env::var("YOHAKU_SECRET_BACKEND") {
-        if b.eq_ignore_ascii_case("file") {
-            return "file";
-        }
-        if b.eq_ignore_ascii_case("keychain") {
-            return "keychain";
-        }
-        if b.eq_ignore_ascii_case("dpapi") {
-            return "dpapi";
-        }
+    match std::env::var("YOHAKU_SECRET_BACKEND").ok().as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("file") => "file",
+        Some("keychain") => "keychain",
+        Some("dpapi") => "dpapi",
+        _ if cfg!(target_os = "macos") => "keychain",
+        _ if cfg!(target_os = "windows") => "dpapi",
+        _ => "file",
     }
-    if cfg!(target_os = "macos") {
-        "keychain"
-    } else if cfg!(target_os = "windows") {
-        "dpapi"
-    } else {
-        "file"
-    }
-}
-
-fn use_keychain() -> bool {
-    backend() == "keychain"
-}
-
-fn use_dpapi() -> bool {
-    backend() == "dpapi"
-}
-
-fn dpapi_dir(state_dir: &Path) -> PathBuf {
-    state_dir.join("secrets-dpapi")
-}
-
-fn index_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("secrets-index.json")
-}
-
-fn file_vault_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("secrets.json")
 }
 
 pub fn list_names(state_dir: &Path) -> Vec<String> {
-    if use_keychain() || use_dpapi() {
-        fs::read_to_string(index_path(state_dir))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-            .unwrap_or_default()
-    } else {
+    if backend() == "file" {
         load_file_vault(state_dir).into_keys().collect()
+    } else {
+        fs::read_to_string(state_dir.join("secrets-index.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
-}
-
-fn add_to_index(state_dir: &Path, name: &str) -> Result<()> {
-    let mut names = list_names(state_dir);
-    if !names.iter().any(|n| n == name) {
-        names.push(name.to_owned());
-        names.sort();
-        write_private(&index_path(state_dir), &serde_json::to_vec_pretty(&names)?)?;
-    }
-    Ok(())
 }
 
 pub fn set(state_dir: &Path, raw_name: &str, value: &str) -> Result<String> {
     fs::create_dir_all(state_dir)?;
-    let name = normalize_name(raw_name)?;
-    let value = value.trim_end_matches(&['\r', '\n'][..]);
+    let (name, value) = (normalize_name(raw_name)?, value.trim_end_matches(&['\r', '\n'][..]));
     ensure!(!value.is_empty(), "secret value cannot be empty");
 
-    if use_keychain() {
-        let status = Command::new("security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                KEYCHAIN_SERVICE,
-                "-a",
-                &name,
-                "-w",
-                value,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .context("run macOS security CLI")?;
-        ensure!(status.success(), "failed to save secret in macOS Keychain");
-        add_to_index(state_dir, &name)?;
-    } else if use_dpapi() {
-        fs::create_dir_all(dpapi_dir(state_dir))?;
-        let dest = dpapi_dir(state_dir).join(format!("{name}.enc"));
-        let status = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "$s = ConvertTo-SecureString $env:YH_VAL -AsPlainText -Force; ConvertFrom-SecureString $s | Set-Content -LiteralPath $env:YH_OUT -NoNewline",
-            ])
-            .env("YH_VAL", value)
-            .env("YH_OUT", &dest)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .context("encrypt secret with Windows DPAPI")?;
-        ensure!(status.success(), "failed to save secret with Windows DPAPI");
-        add_to_index(state_dir, &name)?;
-    } else {
-        let mut map = load_file_vault(state_dir);
-        map.insert(name.clone(), value.to_owned());
-        write_private(&file_vault_path(state_dir), &serde_json::to_vec_pretty(&map)?)?;
+    match backend() {
+        "keychain" => {
+            let st = Command::new("security").args(["add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", &name, "-w", value]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().context("run macOS security CLI")?;
+            ensure!(st.success(), "failed to save secret in macOS Keychain (unlock Keychain or set YOHAKU_SECRET_BACKEND=file)");
+            update_index(state_dir, &name, true)?;
+        }
+        "dpapi" => {
+            let dir = state_dir.join("secrets-dpapi");
+            fs::create_dir_all(&dir)?;
+            let st = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", "$s = ConvertTo-SecureString $env:YH_VAL -AsPlainText -Force; ConvertFrom-SecureString $s | Set-Content -LiteralPath $env:YH_OUT -NoNewline"])
+                .env("YH_VAL", value)
+                .env("YH_OUT", dir.join(format!("{name}.enc")))
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().context("encrypt secret with Windows DPAPI")?;
+            ensure!(st.success(), "failed to save secret with Windows DPAPI");
+            update_index(state_dir, &name, true)?;
+        }
+        _ => {
+            let mut map = load_file_vault(state_dir);
+            map.insert(name.clone(), value.to_owned());
+            write_atomic(&state_dir.join("secrets.json"), &serde_json::to_vec_pretty(&map)?, true)?;
+        }
     }
+    if let Ok(mut c) = secret_cache().lock() { c.remove(state_dir); }
     Ok(name)
 }
 
 pub fn delete(state_dir: &Path, raw_name: &str) -> Result<bool> {
     let name = normalize_name(raw_name)?;
-    if use_keychain() || use_dpapi() {
-        if use_keychain() {
-            let _ = Command::new("security")
-                .args(["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", &name])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        } else {
-            let _ = fs::remove_file(dpapi_dir(state_dir).join(format!("{name}.enc")));
+    let removed = match backend() {
+        "keychain" => {
+            let _ = Command::new("security").args(["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", &name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            update_index(state_dir, &name, false)?
         }
-        let mut names = list_names(state_dir);
-        let before = names.len();
-        names.retain(|n| n != &name);
-        if names.len() != before {
-            write_private(&index_path(state_dir), &serde_json::to_vec_pretty(&names)?)?;
-            return Ok(true);
+        "dpapi" => {
+            let _ = fs::remove_file(state_dir.join("secrets-dpapi").join(format!("{name}.enc")));
+            update_index(state_dir, &name, false)?
         }
-        Ok(false)
-    } else {
-        let mut map = load_file_vault(state_dir);
-        let removed = map.remove(&name).is_some();
-        if removed {
-            write_private(&file_vault_path(state_dir), &serde_json::to_vec_pretty(&map)?)?;
+        _ => {
+            let mut map = load_file_vault(state_dir);
+            let had = map.remove(&name).is_some();
+            if had { write_atomic(&state_dir.join("secrets.json"), &serde_json::to_vec_pretty(&map)?, true)?; }
+            had
         }
-        Ok(removed)
-    }
+    };
+    if let Ok(mut c) = secret_cache().lock() { c.remove(state_dir); }
+    Ok(removed)
 }
 
-/// Resolve all stored secrets for blind injection into `bash` env vars.
-/// Supports `op://...` 1Password references automatically when `op` is installed.
+/// Resolve all stored secrets for blind injection (cached per state_dir with mtime + 60s TTL).
 pub fn resolve_all(state_dir: &Path) -> BTreeMap<String, String> {
-    let raw: BTreeMap<String, String> = if use_keychain() {
-        let mut map = BTreeMap::new();
-        for name in list_names(state_dir) {
-            if let Ok(val) = read_keychain(&name) {
-                map.insert(name, val);
-            }
+    let kind = backend();
+    let meta_path = state_dir.join(if kind == "file" { "secrets.json" } else { "secrets-index.json" });
+    let mtime = fs::metadata(meta_path).and_then(|m| m.modified()).ok();
+    if let Ok(cache) = secret_cache().lock() {
+        if let Some(e) = cache.get(state_dir).filter(|e| e.backend == kind && e.mtime == mtime && e.loaded_at.elapsed() < CACHE_TTL) {
+            return e.values.clone();
         }
-        map
-    } else if use_dpapi() {
-        let mut map = BTreeMap::new();
-        for name in list_names(state_dir) {
-            if let Ok(val) = read_dpapi(state_dir, &name) {
-                map.insert(name, val);
-            }
+    }
+
+    let raw: BTreeMap<String, String> = match kind {
+        "keychain" => list_names(state_dir).into_iter().filter_map(|n| {
+            let out = Command::new("security").args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", &n, "-w"]).stdin(Stdio::null()).output().ok()?;
+            out.status.success().then(|| (n, String::from_utf8_lossy(&out.stdout).trim_end_matches(&['\r', '\n'][..]).to_owned()))
+        }).collect(),
+        "dpapi" => {
+            let names = list_names(state_dir);
+            if names.is_empty() { BTreeMap::new() } else { read_all_dpapi(state_dir, &names).unwrap_or_default() }
         }
-        map
-    } else {
-        load_file_vault(state_dir)
+        _ => load_file_vault(state_dir),
     };
 
-    let mut resolved = BTreeMap::new();
-    for (name, val) in raw {
-        let final_val = if val.starts_with("op://") {
-            resolve_onepassword(&val).unwrap_or(val)
+    let resolved: BTreeMap<String, String> = raw.into_iter().filter_map(|(k, v)| {
+        let val = if v.starts_with("op://") {
+            Command::new("op").args(["read", &v]).stderr(Stdio::null()).output().ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim_end_matches(&['\r', '\n'][..]).to_owned())
+                .unwrap_or(v)
         } else {
-            val
+            v
         };
-        if !final_val.is_empty() {
-            resolved.insert(name, final_val);
-        }
+        (!val.is_empty()).then_some((k, val))
+    }).collect();
+
+    if let Ok(mut cache) = secret_cache().lock() {
+        cache.insert(state_dir.to_path_buf(), CachedSecrets { backend: kind, mtime, loaded_at: Instant::now(), values: resolved.clone() });
     }
     resolved
 }
 
-/// Scrub all secret values (raw, URL-encoded, and base64-encoded) from text so
-/// nothing ever leaks to the LLM or `history.json`.
 pub fn redact(input: &str, secrets: &BTreeMap<String, String>) -> String {
-    if input.is_empty() || secrets.is_empty() {
-        return input.to_owned();
-    }
-    let mut out = input.to_owned();
-    let mut needles: Vec<String> = Vec::new();
-    for val in secrets.values() {
-        if val.len() < 4 {
-            continue;
-        }
+    if input.is_empty() || secrets.is_empty() { return input.to_owned(); }
+    let mut needles = Vec::new();
+    for val in secrets.values().filter(|v| v.len() >= 4) {
         needles.push(val.clone());
-        let encoded = url_encode(val);
-        if encoded != *val {
-            needles.push(encoded);
-        }
+        let encoded: String = url::form_urlencoded::byte_serialize(val.as_bytes()).collect();
+        if encoded != *val { needles.push(encoded); }
         let b64 = base64::engine::general_purpose::STANDARD.encode(val.as_bytes());
-        if b64.len() >= 6 {
-            needles.push(b64);
-        }
+        if b64.len() >= 6 { needles.push(b64); }
     }
-    // Longest needles first to avoid partial replacements.
-    needles.sort_by(|a, b| b.len().cmp(&a.len()));
+    needles.sort_by_key(|b| std::cmp::Reverse(b.len()));
     needles.dedup();
-    for needle in needles {
-        if out.contains(&needle) {
-            out = out.replace(&needle, "[REDACTED]");
-        }
-    }
-    out
+    needles.into_iter().fold(input.to_owned(), |acc, n| if acc.contains(&n) { acc.replace(&n, "[REDACTED]") } else { acc })
 }
 
-fn read_dpapi(state_dir: &Path, name: &str) -> Result<String> {
-    let src = dpapi_dir(state_dir).join(format!("{name}.enc"));
+fn update_index(state_dir: &Path, name: &str, insert: bool) -> Result<bool> {
+    let mut names = list_names(state_dir);
+    let changed = if insert {
+        let add = !names.iter().any(|n| n == name);
+        if add { names.push(name.to_owned()); names.sort(); }
+        add
+    } else {
+        let before = names.len();
+        names.retain(|n| n != name);
+        names.len() != before
+    };
+    if changed { write_atomic(&state_dir.join("secrets-index.json"), &serde_json::to_vec_pretty(&names)?, true)?; }
+    Ok(changed)
+}
+
+fn read_all_dpapi(state_dir: &Path, names: &[String]) -> Result<BTreeMap<String, String>> {
     let out = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$enc = Get-Content -LiteralPath $env:YH_IN -Raw; $s = ConvertTo-SecureString $enc; [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))",
-        ])
-        .env("YH_IN", &src)
-        .output()
-        .context("decrypt Windows DPAPI secret")?;
-    ensure!(out.status.success(), "failed to decrypt Windows DPAPI secret '{name}'");
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .trim_end_matches(&['\r', '\n'][..])
-        .to_owned())
-}
-
-fn read_keychain(name: &str) -> Result<String> {
-    let out = Command::new("security")
-        .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name, "-w"])
-        .output()
-        .context("read macOS Keychain")?;
-    if !out.status.success() {
-        bail!("secret '{name}' not found in Keychain");
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .trim_end_matches(&['\r', '\n'][..])
-        .to_owned())
-}
-
-fn resolve_onepassword(reference: &str) -> Option<String> {
-    let out = Command::new("op")
-        .args(["read", reference])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(
-        String::from_utf8_lossy(&out.stdout)
-            .trim_end_matches(&['\r', '\n'][..])
-            .to_owned(),
-    )
+        .args(["-NoProfile", "-NonInteractive", "-Command", "$res = @{}; foreach ($n in (ConvertFrom-Json $env:YH_NAMES)) { $f = Join-Path $env:YH_DIR \"$n.enc\"; if (Test-Path -LiteralPath $f) { $enc = Get-Content -LiteralPath $f -Raw; $s = ConvertTo-SecureString $enc; $res[$n] = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)) } }; $res | ConvertTo-Json -Compress"])
+        .env("YH_DIR", state_dir.join("secrets-dpapi"))
+        .env("YH_NAMES", serde_json::to_string(names)?)
+        .output()?;
+    ensure!(out.status.success(), "batch DPAPI decrypt failed");
+    Ok(serde_json::from_slice(&out.stdout)?)
 }
 
 fn load_file_vault(state_dir: &Path) -> BTreeMap<String, String> {
-    fs::read_to_string(file_vault_path(state_dir))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
-    fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
+    fs::read_to_string(state_dir.join("secrets.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -335,11 +204,8 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert("WORKDAY_PASS".into(), "S3cr3t!Pass#9".into());
         let b64 = base64::engine::general_purpose::STANDARD.encode("S3cr3t!Pass#9");
-        let raw = format!("logged in with S3cr3t!Pass#9 and encoded {b64} and S3cr3t%21Pass%239");
-        let scrubbed = redact(&raw, &map);
-        assert!(!scrubbed.contains("S3cr3t!Pass#9"));
-        assert!(!scrubbed.contains(&b64));
-        assert!(!scrubbed.contains("S3cr3t%21Pass%239"));
+        let scrubbed = redact(&format!("logged in with S3cr3t!Pass#9 and encoded {b64} and S3cr3t%21Pass%239"), &map);
+        assert!(!scrubbed.contains("S3cr3t!Pass#9") && !scrubbed.contains(&b64) && !scrubbed.contains("S3cr3t%21Pass%239"));
         assert_eq!(scrubbed.matches("[REDACTED]").count(), 3);
     }
 
@@ -347,13 +213,10 @@ mod tests {
     fn file_vault_roundtrip() {
         std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
         let dir = std::env::temp_dir().join(format!("yh-sec-{}", uuid::Uuid::new_v4().simple()));
-        let name = set(&dir, "linkedin-pass", "topsecret123").unwrap();
-        assert_eq!(name, "LINKEDIN_PASS");
+        assert_eq!(set(&dir, "linkedin-pass", "topsecret123").unwrap(), "LINKEDIN_PASS");
         assert_eq!(list_names(&dir), vec!["LINKEDIN_PASS"]);
-        let resolved = resolve_all(&dir);
-        assert_eq!(resolved.get("LINKEDIN_PASS").map(String::as_str), Some("topsecret123"));
-        assert!(delete(&dir, "linkedin-pass").unwrap());
-        assert!(list_names(&dir).is_empty());
+        assert_eq!(resolve_all(&dir).get("LINKEDIN_PASS").map(String::as_str), Some("topsecret123"));
+        assert!(delete(&dir, "linkedin-pass").unwrap() && list_names(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
