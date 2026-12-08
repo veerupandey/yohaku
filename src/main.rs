@@ -1,5 +1,4 @@
-use anyhow::{bail, Context, Result};
-use base64::Engine;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::{
@@ -12,24 +11,20 @@ use std::{
 };
 use yohaku::{
     agent::{self, AgentOptions},
-    chrome_cdp, connect, daemon, handoff,
-    model::{ModelClient, ProviderConfig},
+    chrome_cdp, daemon, handoff, memory,
+    model::{self, ModelClient, ProviderConfig},
     schedule, secrets,
     session::{self, SessionPaths},
     setup,
 };
 
 #[derive(Parser)]
-#[command(version, about = "Yohaku — autonomous host agent for macOS, Linux, and Windows")]
+#[command(version, about = "Yohaku — autonomous host agent")]
 struct Cli {
-    #[arg(long, env = "YOHAKU_STATE_DIR", global = true)]
-    state_dir: Option<PathBuf>,
-    #[arg(long, env = "YOHAKU_CHROME_CDP_URL", global = true)]
-    chrome_cdp: Option<String>,
-    #[arg(long, env = "YOHAKU_CHROME_DATA_DIR", global = true)]
-    chrome_data_dir: Option<PathBuf>,
-    #[command(subcommand)]
-    command: Option<Command>,
+    #[arg(long, env = "YOHAKU_STATE_DIR", global = true)] state_dir: Option<PathBuf>,
+    #[arg(long, env = "YOHAKU_CHROME_CDP_URL", global = true)] chrome_cdp: Option<String>,
+    #[arg(long, env = "YOHAKU_CHROME_DATA_DIR", global = true)] chrome_data_dir: Option<PathBuf>,
+    #[command(subcommand)] command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -46,7 +41,6 @@ enum Command {
     Setup,
     Service { action: String },
     Doctor,
-    Upgrade { #[arg(long)] check: bool },
     Serve { #[arg(long, default_value_t = 0)] port: u16, #[arg(long)] no_telegram: bool },
     Browser {
         #[arg(long, default_value_t = 9222)] port: u16,
@@ -55,17 +49,11 @@ enum Command {
         #[arg(long)] json: bool,
         url: Option<String>,
     },
-    Connect { service: String, #[arg(long, default_value_t = 9222)] port: u16 },
     Secret { #[command(subcommand)] action: SecretAction },
-    Handoff {
-        mode: String,
-        name: Option<String>,
-        #[arg(long)] cdp: Option<String>,
-        #[arg(long, default_value_t = 300)] ttl: u64,
-        #[arg(long)] local_only: bool,
-    },
+    Handoff { mode: String, name: Option<String>, #[arg(long)] cdp: Option<String>, #[arg(long, default_value_t = 300)] ttl: u64, #[arg(long)] local_only: bool },
     Sessions,
     Skills,
+    Memory { #[command(subcommand)] action: Option<MemoryAction> },
     Reset { #[arg(default_value = "default")] session: String },
     Stop { session: Option<String>, #[arg(long)] all: bool },
     Meter { #[arg(default_value = "default")] session: String },
@@ -89,11 +77,10 @@ enum ScheduleAction {
 }
 
 #[derive(Subcommand)]
-enum SecretAction {
-    Set { name: String, #[arg(long)] stdin: bool },
-    List,
-    Delete { name: String },
-}
+enum SecretAction { Set { name: String, #[arg(long)] stdin: bool }, List, Delete { name: String } }
+
+#[derive(Subcommand)]
+enum MemoryAction { Show { #[arg(short, long, default_value = "default")] session: String }, Consolidate { #[arg(short, long)] session: Option<String> } }
 
 fn main() -> Result<()> {
     session::load_config_env();
@@ -105,21 +92,15 @@ fn main() -> Result<()> {
         Some(Command::Setup) => setup::run_setup(&state_dir),
         Some(Command::Service { action }) => setup::service_cmd(&state_dir, &action),
         Some(Command::Doctor) => setup::run_doctor(&state_dir),
-        Some(Command::Upgrade { check }) => setup::run_upgrade(&state_dir, check),
         Some(Command::Browser { port, profile, headless, json: as_json, url }) => {
             let l = chrome_cdp::launch_browser_with_profile(&state_dir, profile.as_deref(), port, headless, url.as_deref())?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&json!({"ws_url": l.endpoints.ws_url, "http_url": l.endpoints.http_url, "profile": l.profile_dir, "pid": l.pid}))?);
-            } else {
-                println!("ws:      {}\nhttp:    {}\nprofile: {}", l.endpoints.ws_url, l.endpoints.http_url, l.profile_dir.display());
-                if let Some(pid) = l.pid { println!("pid:     {pid}"); }
-            }
+            if as_json { println!("{}", serde_json::to_string_pretty(&json!({"ws_url": l.endpoints.ws_url, "http_url": l.endpoints.http_url, "profile": l.profile_dir, "pid": l.pid}))?); }
+            else { println!("ws:      {}\nhttp:    {}\nprofile: {}", l.endpoints.ws_url, l.endpoints.http_url, l.profile_dir.display()); }
             Ok(())
         }
-        Some(Command::Connect { service, port }) => connect::run(&state_dir, &service, port),
         Some(Command::Secret { action }) => match action {
             SecretAction::Set { name, stdin } => {
-                let val = if stdin { let mut b = String::new(); io::stdin().read_to_string(&mut b)?; b } else { connect::read_hidden(&format!("Secret value for {name}: "))? };
+                let val = if stdin { let mut b = String::new(); io::stdin().read_to_string(&mut b)?; b } else { setup::read_hidden(&format!("Secret value for {name}: "))? };
                 println!("Saved blind secret {}", secrets::env_var_name(&secrets::set(&state_dir, &name, &val)?));
                 Ok(())
             }
@@ -128,10 +109,7 @@ fn main() -> Result<()> {
                 if names.is_empty() { println!("No blind secrets stored."); } else { for n in names { println!("{}", secrets::env_var_name(&n)); } }
                 Ok(())
             }
-            SecretAction::Delete { name } => {
-                println!("{}", if secrets::delete(&state_dir, &name)? { format!("Deleted secret {name}.") } else { format!("Secret '{name}' not found.") });
-                Ok(())
-            }
+            SecretAction::Delete { name } => { println!("{}", if secrets::delete(&state_dir, &name)? { format!("Deleted secret {name}.") } else { format!("Secret '{name}' not found.") }); Ok(()) }
         },
         Some(Command::Handoff { mode, name, cdp, ttl, local_only }) => {
             if !local_only {
@@ -149,36 +127,34 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Sessions) => { for n in session::list_sessions(&state_dir)? { println!("{n}"); } Ok(()) }
-        Some(Command::Skills) => {
-            let skills = session::list_skills(&state_dir);
-            if skills.is_empty() { println!("No skills learned yet ({})", state_dir.join("skills").display()); } else { for n in skills { println!("{n}"); } }
-            Ok(())
-        }
+        Some(Command::Skills) => { for n in session::list_skills(&state_dir) { println!("{n}"); } Ok(()) }
+        Some(Command::Memory { action }) => match action.unwrap_or(MemoryAction::Show { session: "default".into() }) {
+            MemoryAction::Show { session } => { println!("{}", memory::format_memory_overview(&state_dir, &session)); Ok(()) }
+            MemoryAction::Consolidate { session } => {
+                let out = daemon::call(&state_dir, &json!({"action": "consolidate", "session": session}))
+                    .map(|r| r["summary"].as_str().unwrap_or("Done.").to_owned())
+                    .or_else(|_| memory::consolidate(&state_dir, &ProviderConfig::from_env()?, &options, session.as_deref(), &[], "manual", None))?;
+                println!("{out}");
+                Ok(())
+            }
+        },
         Some(Command::Reset { session }) => {
             if daemon::call(&state_dir, &json!({"action": "reset", "session": session})).is_err() {
                 let p = SessionPaths::from_root(&state_dir, &session);
-                p.ensure_dirs()?;
-                p.reset()?;
+                p.ensure_dirs()?; p.reset()?;
             }
             println!("Reset session '{session}'.");
             Ok(())
         }
         Some(Command::Stop { session, all }) => {
             let res = daemon::call(&state_dir, &json!({"action": "stop", "session": session.unwrap_or_else(|| "default".into()), "all": all}))?;
-            let cancelled: Vec<&str> = res["cancelled"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
-            println!("{}", if cancelled.is_empty() { "Nothing is running.".into() } else { format!("Stopped: {}", cancelled.join(", ")) });
+            let list: Vec<&str> = res["cancelled"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+            println!("{}", if list.is_empty() { "Nothing is running.".into() } else { format!("Stopped: {}", list.join(", ")) });
             Ok(())
         }
-        Some(Command::Meter { session }) => {
-            let p = SessionPaths::from_root(&state_dir, &session);
-            println!("{}: {}", p.session_id, p.load_meter().summary_line());
-            Ok(())
-        }
+        Some(Command::Meter { session }) => { let p = SessionPaths::from_root(&state_dir, &session); println!("{}: {}", p.session_id, p.load_meter().summary_line()); Ok(()) }
         Some(Command::Cdp) => {
-            match chrome_cdp::discover(Some(&state_dir), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref()) {
-                Some(ep) => println!("ws:   {}\nhttp: {}", ep.ws_url, ep.http_url),
-                None => println!("No active Chrome CDP endpoint found."),
-            }
+            println!("{}", chrome_cdp::discover(Some(&state_dir), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref()).map(|ep| format!("ws:   {}\nhttp: {}", ep.ws_url, ep.http_url)).unwrap_or_else(|| "No active Chrome CDP endpoint found.".into()));
             Ok(())
         }
         Some(Command::React { emoji, session }) => { println!("{}", daemon::call(&state_dir, &json!({"action": "react", "session": session, "emoji": emoji}))?); Ok(()) }
@@ -186,20 +162,13 @@ fn main() -> Result<()> {
         Some(Command::Schedule { action }) => match action {
             ScheduleAction::List => { println!("{}", schedule::format_summary(&schedule::load(&state_dir))); Ok(()) }
             ScheduleAction::Add { prompt, id, session, in_dur, every } => {
-                let in_s = in_dur.as_deref().map(schedule::parse_duration_s).transpose()?;
-                let every_s = every.as_deref().map(schedule::parse_duration_s).transpose()?;
-                println!("{}", serde_json::to_string_pretty(&schedule::add(&state_dir, id.as_deref(), &session, &prompt, in_s, every_s)?)?);
+                println!("{}", serde_json::to_string_pretty(&schedule::add(&state_dir, id.as_deref(), &session, &prompt, in_dur.as_deref().map(schedule::parse_duration_s).transpose()?, every.as_deref().map(schedule::parse_duration_s).transpose()?)?)?);
                 Ok(())
             }
-            ScheduleAction::Remove { id } => {
-                println!("{}", if schedule::remove(&state_dir, &id)? { format!("Removed schedule '{id}'.") } else { format!("Schedule '{id}' not found.") });
-                Ok(())
-            }
+            ScheduleAction::Remove { id } => { println!("{}", if schedule::remove(&state_dir, &id)? { format!("Removed schedule '{id}'.") } else { format!("Schedule '{id}' not found.") }); Ok(()) }
         },
         Some(Command::Serve { port, no_telegram }) => daemon::serve(state_dir, port, ProviderConfig::from_env()?, options, !no_telegram),
-        Some(Command::Chat { session, prompt, image, fresh, model, max_rounds, json }) => {
-            run_chat(&state_dir, &session, prompt, &image, fresh, model, max_rounds, json, &options)
-        }
+        Some(Command::Chat { session, prompt, image, fresh, model, max_rounds, json }) => run_chat(&state_dir, &session, prompt, &image, fresh, model, max_rounds, json, &options),
         None => {
             if daemon::call(&state_dir, &json!({"action": "ping"})).is_err() && ProviderConfig::from_env().is_err() {
                 setup::run_setup(&state_dir)?;
@@ -211,11 +180,11 @@ fn main() -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_chat(
-    state_dir: &Path, session_name: &str, prompt: Option<String>, images: &[PathBuf],
-    fresh: bool, model_ov: Option<String>, max_rounds: Option<usize>, as_json: bool, options: &AgentOptions,
-) -> Result<()> {
-    let image_urls: Vec<String> = images.iter().map(|p| encode_image_data_url(p)).collect::<Result<_>>()?;
+fn run_chat(state_dir: &Path, session_name: &str, prompt: Option<String>, images: &[PathBuf], fresh: bool, model_ov: Option<String>, max_rounds: Option<usize>, as_json: bool, options: &AgentOptions) -> Result<()> {
+    let image_urls: Vec<String> = images.iter().map(|p| {
+        let b = fs::read(p).with_context(|| format!("read {}", p.display()))?;
+        model::encode_image_bytes(&b, &p.to_string_lossy(), "").with_context(|| format!("unsupported image: {}", p.display()))
+    }).collect::<Result<_>>()?;
     let daemon_info = daemon::call(state_dir, &json!({"action": "ping"})).ok();
     let local_model = if daemon_info.is_none() {
         let mut p = ProviderConfig::from_env()?;
@@ -246,10 +215,7 @@ fn run_chat(
                     let _ = io::stderr().flush();
                 })
             });
-            let res = daemon::call(state_dir, &json!({
-                "action": "say", "session": paths.session_id, "text": text, "images": imgs,
-                "parent_session": parent_session, "model": model_ov, "max_rounds": max_rounds, "fresh": do_fresh,
-            }));
+            let res = daemon::call(state_dir, &json!({"action": "say", "session": paths.session_id, "text": text, "images": imgs, "parent_session": parent_session, "model": model_ov, "max_rounds": max_rounds, "fresh": do_fresh}));
             done.store(true, Ordering::Relaxed);
             if let Some(h) = spin { let _ = h.join(); }
             res
@@ -266,8 +232,7 @@ fn run_chat(
     if let Some(raw) = prompt {
         let text = if raw == "-" { let mut b = String::new(); io::stdin().read_to_string(&mut b)?; b } else { raw };
         let out = send_turn(&text, image_urls)?;
-        if as_json { println!("{}", serde_json::to_string_pretty(&out)?); }
-        else {
+        if as_json { println!("{}", serde_json::to_string_pretty(&out)?); } else {
             println!("{}", out["reply"].as_str().unwrap_or(""));
             for f in out["files"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) { eprintln!("[outbox] {f}"); }
         }
@@ -275,8 +240,7 @@ fn run_chat(
     }
 
     let label = model_ov.as_deref().or_else(|| daemon_info.as_ref().and_then(|d| d["model"].as_str())).or_else(|| local_model.as_ref().map(|(m, _)| m.as_str())).unwrap_or("unknown");
-    eprintln!("Yohaku ({label}, {}, session '{}') — {}\nCommands: /reset, /meter, /sessions, /skills, /cdp, /quit", if daemon_info.is_some() { "daemon" } else { "local" }, paths.session_id, paths.workspace.display());
-
+    eprintln!("Yohaku ({label}, {}, session '{}') — {}\nCommands: /reset, /memory, /consolidate, /meter, /sessions, /skills, /cdp, /quit", if daemon_info.is_some() { "daemon" } else { "local" }, paths.session_id, paths.workspace.display());
     let (stdin, mut stdout, prompt_tty) = (io::stdin(), io::stdout(), io::stdin().is_terminal() && io::stdout().is_terminal());
     let (mut pending_images, mut line) = (image_urls, String::new());
     loop {
@@ -287,18 +251,21 @@ fn run_chat(
         if trimmed.is_empty() { continue; }
         match trimmed {
             "/quit" | "/exit" => break,
-            "/reset" => {
-                if daemon_info.is_some() { let _ = daemon::call(state_dir, &json!({"action": "reset", "session": paths.session_id})); } else { paths.reset()?; }
-                eprintln!("Session '{}' reset.", paths.session_id);
+            "/reset" => { if daemon_info.is_some() { let _ = daemon::call(state_dir, &json!({"action": "reset", "session": paths.session_id})); } else { paths.reset()?; } eprintln!("Session '{}' reset.", paths.session_id); continue; }
+            "/meter" => { eprintln!("{}", paths.load_meter().summary_line()); continue; }
+            "/memory" => { eprintln!("{}", memory::format_memory_overview(state_dir, &paths.session_id)); continue; }
+            "/consolidate" => {
+                let msg = if daemon_info.is_some() {
+                    daemon::call(state_dir, &json!({"action": "consolidate", "session": paths.session_id})).map(|v| v["summary"].as_str().unwrap_or("Done.").to_owned())
+                } else {
+                    ProviderConfig::from_env().and_then(|cfg| memory::consolidate(state_dir, &cfg, &local_opts, Some(&paths.session_id), &[], "manual", None))
+                }.unwrap_or_else(|e| format!("Consolidate error: {e:#}"));
+                eprintln!("{msg}");
                 continue;
             }
-            "/meter" => { eprintln!("{}", paths.load_meter().summary_line()); continue; }
             "/sessions" => { eprintln!("{}", session::list_sessions(state_dir)?.join(", ")); continue; }
             "/skills" => { eprintln!("{}", session::list_skills(state_dir).join(", ")); continue; }
-            "/cdp" => {
-                eprintln!("{}", chrome_cdp::discover(Some(state_dir), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref()).map(|e| format!("CDP: {}", e.ws_url)).unwrap_or_else(|| "No active Chrome CDP endpoint.".into()));
-                continue;
-            }
+            "/cdp" => { eprintln!("{}", chrome_cdp::discover(Some(state_dir), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref()).map(|e| format!("CDP: {}", e.ws_url)).unwrap_or_else(|| "No active Chrome CDP endpoint.".into())); continue; }
             _ => {}
         }
         let out = send_turn(trimmed, std::mem::take(&mut pending_images))?;
@@ -307,12 +274,4 @@ fn run_chat(
         stdout.flush()?;
     }
     Ok(())
-}
-
-fn encode_image_data_url(path: &Path) -> Result<String> {
-    let mime = match path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref() {
-        Some("png") => "image/png", Some("jpg" | "jpeg") => "image/jpeg", Some("webp") => "image/webp", Some("gif") => "image/gif",
-        _ => bail!("unsupported image format: {}", path.display()),
-    };
-    Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(fs::read(path).with_context(|| format!("read image {}", path.display()))?)))
 }

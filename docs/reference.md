@@ -11,13 +11,11 @@ cargo build --release
 cp target/release/yohaku ~/.local/bin/yohaku
 ```
 
-## Connect Accounts
+## Signed-In Browser & Isolated Profiles
 
 ```sh
-yohaku connect browser    # Launch persistent signed-in Yohaku Chrome (CDP port 9222)
-yohaku connect linkedin   # Open LinkedIn sign-in and save a reusable playbook
-yohaku connect gmail      # Connect Gmail via blind App Password (IMAP) or Chrome
-yohaku connect 1password  # Verify 1Password CLI (`op://` blind secret references)
+yohaku browser [url]                                        # Launch persistent signed-in Yohaku Chrome (CDP port 9222)
+yohaku browser --profile worker-1 --port 0 --headless --json # Isolated parallel browser instance
 ```
 
 ## Blind Secrets & 1-Time Handoffs
@@ -32,7 +30,7 @@ yohaku handoff secret workday_pass  # 1-time mobile link (Tailscale -> cloudflar
 yohaku handoff browser              # 1-time live browser view for passkeys / SSO / 2FA
 ```
 
-## Always-On Background Service & Self-Upgrade
+## Always-On Background Service
 
 ```sh
 yohaku service install    # Auto-starts daemon + Telegram on login (launchd / systemd / Task Scheduler)
@@ -41,7 +39,6 @@ yohaku service logs       # View recent logs
 yohaku service start      # Start or restart the background service
 yohaku service stop       # Stop the background service
 yohaku service uninstall  # Remove the background service
-yohaku upgrade            # Download latest release, verify SHA-256, swap binary & restart
 ```
 
 ## Proactive Schedules & Telegram Helpers
@@ -64,11 +61,21 @@ yohaku stop worker-1          # Stops session + any child subagents it spawned
 yohaku stop --all             # Stops all currently running sessions
 ```
 
+## Autonomous Memory & Self-Learning
+
+```sh
+yohaku memory                          # View global + session memory & memory/ topic files
+yohaku memory show -s <session>        # Inspect memory for a specific session
+yohaku memory consolidate [-s <id>]    # Run an autonomous memory/skill consolidation pass now
+```
+
+Useful env overrides: `YOHAKU_CONTEXT_WINDOW` (overrides effective working window in `[meter]`), `YOHAKU_AUTO_CONSOLIDATE` (`0` disables idle daemon consolidation), `YOHAKU_MEMORY_MODEL`.
+
 ## Telegram Commands
 
-`/start`, `/help`, `/new [name]`, `/use <name>`, `/sessions`, `/skills`, `/schedules`, `/secrets`, `/handoff <secret NAME | browser>`, `/reset`, `/stop [session|all]`, `/meter`, `/cdp`
+`/start`, `/help`, `/new [name]`, `/use <name>`, `/sessions`, `/memory`, `/consolidate`, `/skills`, `/schedules`, `/secrets`, `/handoff <secret NAME | browser>`, `/reset`, `/stop [session|all]`, `/meter`, `/cdp`
 
-Distinct Telegram sessions run concurrently without blocking slash commands, and voice notes are transcribed automatically.
+Distinct Telegram sessions run concurrently without blocking slash commands, and attachments are saved directly into `$YOHAKU_INBOX`.
 
 ## Session Layout
 
@@ -77,9 +84,10 @@ Each session lives in `~/.local/share/yohaku/sessions/<session>/` (`%LOCALAPPDAT
 | Path | Env Var | Purpose |
 | --- | --- | --- |
 | `workspace/` | `YOHAKU_WORKSPACE` | Persistent working directory for shell commands |
-| `history.json` | `YOHAKU_HISTORY` | Editable conversation transcript (JSON) |
-| `memory.md` | `YOHAKU_MEMORY` | Persistent session notes |
-| `../memory.md` | `YOHAKU_GLOBAL_MEMORY` | Cross-session preferences & rules |
+| `history.json` | `YOHAKU_HISTORY` | Live-editable conversation transcript (JSON; auto-reverts rejected edits, archives & trims on context overflow) |
+| `memory.md` | `YOHAKU_MEMORY` | Persistent session notes (~4 KB inline budget) |
+| `../memory.md` | `YOHAKU_GLOBAL_MEMORY` | Cross-session preferences & index (~4 KB inline budget) |
+| `../memory/` | `YOHAKU_MEMORY_DIR` | Free-form agent-organized long-term topic files & journals |
 | `../skills/` | `YOHAKU_SKILLS` | Self-learned markdown playbooks reused across sessions |
 | `../schedules.json` | `YOHAKU_SCHEDULES` | Proactive one-shot reminders & recurring schedules |
 | `../sessions/` | `YOHAKU_SESSIONS` | All past sessions (searchable via shell) |

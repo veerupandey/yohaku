@@ -1,6 +1,6 @@
 use crate::{
     agent::{self, AgentOptions},
-    chrome_cdp, handoff,
+    chrome_cdp, handoff, memory,
     model::{ModelClient, ProviderConfig},
     schedule, secrets,
     session::{self, env_str, write_atomic, SessionPaths},
@@ -22,7 +22,6 @@ use std::{
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonInfo { pub port: u16, pub token: String, pub pid: u32 }
-
 #[derive(Debug, Deserialize)]
 struct Envelope { token: String, #[serde(flatten)] request: Request }
 
@@ -30,19 +29,18 @@ struct Envelope { token: String, #[serde(flatten)] request: Request }
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Request {
     Say {
-        session: String,
-        text: String,
-        #[serde(default)] images: Vec<String>,
-        #[serde(default)] parent_session: Option<String>,
-        #[serde(default)] model: Option<String>,
-        #[serde(default)] max_rounds: Option<usize>,
-        #[serde(default)] fresh: bool,
+        session: String, text: String, #[serde(default)] images: Vec<String>,
+        #[serde(default)] parent_session: Option<String>, #[serde(default)] model: Option<String>,
+        #[serde(default)] max_rounds: Option<usize>, #[serde(default)] fresh: bool,
     },
+    Steer { session: String, text: String, #[serde(default)] images: Vec<String> },
     Stop { #[serde(default)] session: String, #[serde(default)] all: bool },
     Reset { session: String },
     Meter { session: String },
     Sessions,
     Skills,
+    Memory { #[serde(default)] session: Option<String> },
+    Consolidate { #[serde(default)] session: Option<String> },
     Secrets,
     Cdp,
     React { session: String, emoji: String },
@@ -56,13 +54,12 @@ pub enum Request {
 pub enum Response { Ok { data: Value }, Error { message: String } }
 
 pub struct Shared {
-    pub state_dir: PathBuf,
-    pub provider: ProviderConfig,
-    pub options: AgentOptions,
-    pub handoff_hub: Arc<handoff::HandoffHub>,
+    pub state_dir: PathBuf, pub provider: ProviderConfig, pub options: AgentOptions,
+    pub handoff_hub: Arc<handoff::HandoffHub>, pub consolidate_lock: Mutex<()>,
     token: String,
     session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     active_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    steer_queues: Mutex<HashMap<String, agent::SteerQueue>>,
     child_sessions: Mutex<HashMap<String, HashSet<String>>>,
     session_depths: Mutex<HashMap<String, usize>>,
     telegram_auth: Mutex<Option<(String, String)>>,
@@ -71,65 +68,63 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(state_dir: PathBuf, provider: ProviderConfig, options: AgentOptions, token: String) -> Self {
-        let handoff_hub = Arc::new(handoff::HandoffHub::new(state_dir.clone()));
         Self {
-            state_dir, provider, options, handoff_hub, token,
-            session_locks: Mutex::new(HashMap::new()),
-            active_cancels: Mutex::new(HashMap::new()),
-            child_sessions: Mutex::new(HashMap::new()),
-            session_depths: Mutex::new(HashMap::new()),
-            telegram_auth: Mutex::new(None),
+            handoff_hub: Arc::new(handoff::HandoffHub::new(state_dir.clone())),
+            state_dir, provider, options, token, consolidate_lock: Mutex::new(()),
+            session_locks: Mutex::new(HashMap::new()), active_cancels: Mutex::new(HashMap::new()),
+            steer_queues: Mutex::new(HashMap::new()), child_sessions: Mutex::new(HashMap::new()),
+            session_depths: Mutex::new(HashMap::new()), telegram_auth: Mutex::new(None),
             telegram_targets: Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn set_telegram_auth(&self, api_base: String, token: String) {
-        *self.telegram_auth.lock().unwrap() = Some((api_base, token));
-    }
-
-    pub fn set_telegram_target(&self, session: &str, chat_id: i64, message_id: i64) {
-        self.telegram_targets.lock().unwrap().insert(session::sanitize_session_id(session), (chat_id, message_id));
-    }
+    pub fn set_telegram_auth(&self, api_base: String, token: String) { *self.telegram_auth.lock().unwrap() = Some((api_base, token)); }
+    pub fn set_telegram_target(&self, session: &str, chat_id: i64, message_id: i64) { self.telegram_targets.lock().unwrap().insert(session::sanitize_session_id(session), (chat_id, message_id)); }
 
     pub fn resolve_telegram_chat(&self, session: &str) -> Option<(String, String, i64)> {
         let (api_base, token) = self.telegram_auth.lock().unwrap().clone()?;
-        let key = session::sanitize_session_id(session);
-        let chat_id = self.telegram_targets.lock().unwrap().get(&key).map(|&(c, _)| c)
+        let chat_id = self.telegram_targets.lock().unwrap().get(&session::sanitize_session_id(session)).map(|&(c, _)| c)
             .or_else(|| fs::read_to_string(self.state_dir.join("telegram-chat.txt")).ok().and_then(|s| s.trim().parse().ok()))
             .or_else(|| env_str("TELEGRAM_OWNER_ID").and_then(|s| s.parse().ok()))?;
         Some((api_base, token, chat_id))
     }
 
-    pub fn active_sessions(&self) -> Vec<String> {
-        let mut list: Vec<String> = self.active_cancels.lock().unwrap().keys().cloned().collect();
-        list.sort();
-        list
+    pub fn session_lock(&self, session: &str) -> Arc<Mutex<()>> { self.session_locks.lock().unwrap().entry(session::sanitize_session_id(session)).or_default().clone() }
+    pub fn active_sessions(&self) -> Vec<String> { let mut l: Vec<_> = self.active_cancels.lock().unwrap().keys().cloned().collect(); l.sort(); l }
+    pub fn is_steerable(&self, session: &str) -> bool { self.steer_queues.lock().unwrap().contains_key(&session::sanitize_session_id(session)) }
+
+    pub fn try_steer(&self, session: &str, text: String, images: Vec<String>) -> bool {
+        let queues = self.steer_queues.lock().unwrap();
+        let Some(q) = queues.get(&session::sanitize_session_id(session)) else { return false };
+        q.lock().unwrap().push_back(agent::SteerMessage { text, images });
+        true
+    }
+
+    fn attach_steer_queue(&self, session: &str) -> agent::SteerQueue {
+        let q: agent::SteerQueue = Arc::new(Mutex::new(VecDeque::new()));
+        self.steer_queues.lock().unwrap().insert(session.to_owned(), q.clone());
+        q
+    }
+
+    fn detach_steer_queue(&self, session: &str) -> Vec<agent::SteerMessage> {
+        self.steer_queues.lock().unwrap().remove(session).map(|q| q.lock().unwrap().drain(..).collect()).unwrap_or_default()
     }
 
     fn register_turn<'a>(&'a self, session: &str, parent: Option<&str>, flag: Arc<AtomicBool>) -> Result<TurnGuard<'a>> {
-        let max_depth = env_str("YOHAKU_MAX_SUBAGENT_DEPTH").and_then(|s| s.parse().ok()).unwrap_or(1usize);
-        let max_children = env_str("YOHAKU_MAX_SUBAGENTS").and_then(|s| s.parse().ok()).unwrap_or(6usize);
-        self.register_turn_with_limits(session, parent, flag, max_depth, max_children)
+        self.register_turn_with_limits(session, parent, flag, env_str("YOHAKU_MAX_SUBAGENT_DEPTH").and_then(|s| s.parse().ok()).unwrap_or(1), env_str("YOHAKU_MAX_SUBAGENTS").and_then(|s| s.parse().ok()).unwrap_or(6))
     }
 
     fn register_turn_with_limits<'a>(&'a self, session: &str, parent: Option<&str>, flag: Arc<AtomicBool>, max_depth: usize, max_children: usize) -> Result<TurnGuard<'a>> {
         let clean_parent = parent.filter(|p| *p != session).map(str::to_owned);
         let depth = if let Some(ref p) = clean_parent {
-            let parent_depth = self.session_depths.lock().unwrap().get(p).copied().unwrap_or(0);
-            let next = parent_depth + 1;
-            if next > max_depth {
-                bail!("Subagent recursion limit reached (max depth {max_depth}); execute directly in bash instead of spawning nested yohaku chat workers.");
-            }
+            let next = self.session_depths.lock().unwrap().get(p).copied().unwrap_or(0) + 1;
+            if next > max_depth { bail!("Subagent recursion limit reached (max depth {max_depth}); execute directly in bash."); }
             let mut graph = self.child_sessions.lock().unwrap();
             let entry = graph.entry(p.clone()).or_default();
-            if !entry.contains(session) && entry.len() >= max_children {
-                bail!("Active subagent limit ({max_children}) reached for parent '{p}'; wait for running workers or execute directly in bash.");
-            }
+            if !entry.contains(session) && entry.len() >= max_children { bail!("Active subagent limit ({max_children}) reached for parent '{p}'."); }
             entry.insert(session.to_owned());
             next
-        } else {
-            0
-        };
+        } else { 0 };
         self.session_depths.lock().unwrap().insert(session.to_owned(), depth);
         self.active_cancels.lock().unwrap().insert(session.to_owned(), flag);
         Ok(TurnGuard { shared: self, session: session.to_owned(), parent: clean_parent })
@@ -141,9 +136,7 @@ impl Shared {
             let (mut seen, mut q, mut out) = (HashSet::from([root.to_owned()]), VecDeque::from([root.to_owned()]), Vec::new());
             if include_root { out.push(root.to_owned()); }
             while let Some(curr) = q.pop_front() {
-                for child in graph.get(&curr).into_iter().flatten() {
-                    if seen.insert(child.clone()) { out.push(child.clone()); q.push_back(child.clone()); }
-                }
+                for child in graph.get(&curr).into_iter().flatten() { if seen.insert(child.clone()) { out.push(child.clone()); q.push_back(child.clone()); } }
             }
             out
         };
@@ -152,26 +145,18 @@ impl Shared {
     }
 
     pub fn cancel(&self, session: &str) -> Vec<String> { self.cancel_tree(session, true) }
-
-    pub fn cancel_all(&self) -> Vec<String> {
-        let mut stopped: Vec<String> = self.active_cancels.lock().unwrap().iter().map(|(id, f)| { f.store(true, Ordering::Relaxed); id.clone() }).collect();
-        stopped.sort();
-        stopped
-    }
+    pub fn cancel_all(&self) -> Vec<String> { let mut s: Vec<_> = self.active_cancels.lock().unwrap().iter().map(|(id, f)| { f.store(true, Ordering::Relaxed); id.clone() }).collect(); s.sort(); s }
 }
 
 struct TurnGuard<'a> { shared: &'a Shared, session: String, parent: Option<String> }
-
 impl Drop for TurnGuard<'_> {
     fn drop(&mut self) {
+        self.shared.steer_queues.lock().unwrap().remove(&self.session);
         self.shared.active_cancels.lock().unwrap().remove(&self.session);
         self.shared.session_depths.lock().unwrap().remove(&self.session);
         if let Some(ref p) = self.parent {
             let mut g = self.shared.child_sessions.lock().unwrap();
-            if let Some(set) = g.get_mut(p) {
-                set.remove(&self.session);
-                if set.is_empty() { g.remove(p); }
-            }
+            if let Some(set) = g.get_mut(p) { set.remove(&self.session); if set.is_empty() { g.remove(p); } }
         }
     }
 }
@@ -202,6 +187,10 @@ pub fn serve(state_dir: PathBuf, port: u16, provider: ProviderConfig, options: A
     {
         let (st, sh) = (state_dir.clone(), shared.clone());
         thread::Builder::new().name("yohaku-schedule".into()).spawn(move || schedule::run_ticker(st, sh))?;
+    }
+    {
+        let (st, sh) = (state_dir.clone(), shared.clone());
+        thread::Builder::new().name("yohaku-memory".into()).spawn(move || memory::run_idle_ticker(st, sh))?;
     }
 
     for stream in listener.incoming().flatten() {
@@ -300,10 +289,24 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
         Request::Secrets => Ok(json!({ "secrets": secrets::list_names(&shared.state_dir).into_iter().map(|n| secrets::env_var_name(&n)).collect::<Vec<_>>() })),
         Request::Sessions => Ok(json!({ "sessions": session::list_sessions(&shared.state_dir)?, "active": shared.active_sessions() })),
         Request::Skills => Ok(json!({ "skills": session::list_skills(&shared.state_dir), "dir": shared.state_dir.join("skills") })),
+        Request::Memory { session } => {
+            let sid = session.unwrap_or_else(|| "default".into());
+            let (files, omitted) = memory::list_memory_files(&shared.state_dir, 30);
+            Ok(json!({ "session": session::sanitize_session_id(&sid), "overview": memory::format_memory_overview(&shared.state_dir, &sid), "files": files, "omitted": omitted }))
+        }
+        Request::Consolidate { session } => {
+            let _guard = shared.consolidate_lock.lock().unwrap();
+            let summary = memory::consolidate(&shared.state_dir, &shared.provider, &shared.options, session.as_deref(), &shared.active_sessions(), "manual", Some(shared))?;
+            Ok(json!({ "summary": summary }))
+        }
         Request::Meter { session } => {
             let paths = SessionPaths::from_root(&shared.state_dir, &session);
             let meter = paths.load_meter();
             Ok(json!({ "session": paths.session_id, "meter": meter, "summary": meter.summary_line() }))
+        }
+        Request::Steer { session, text, images } => {
+            let steered = shared.try_steer(&session, text, images);
+            Ok(json!({ "session": session::sanitize_session_id(&session), "steered": steered }))
         }
         Request::Stop { session, all } => {
             let cancelled = if all { shared.cancel_all() } else { shared.cancel(&session::sanitize_session_id(&session)) };
@@ -311,7 +314,7 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
         }
         Request::Reset { session } => {
             let paths = SessionPaths::from_root(&shared.state_dir, &session);
-            let lock = shared.session_locks.lock().unwrap().entry(paths.session_id.clone()).or_default().clone();
+            let lock = shared.session_lock(&paths.session_id);
             let _g = lock.lock().unwrap();
             paths.ensure_dirs()?;
             paths.reset()?;
@@ -319,7 +322,7 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
         }
         Request::Say { session, text, images, parent_session, model: model_ov, max_rounds, fresh } => {
             let paths = SessionPaths::from_root(&shared.state_dir, &session);
-            let lock = shared.session_locks.lock().unwrap().entry(paths.session_id.clone()).or_default().clone();
+            let lock = shared.session_lock(&paths.session_id);
             let _g = lock.lock().unwrap();
             let cancel = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
             let clean_parent = parent_session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(session::sanitize_session_id);
@@ -337,11 +340,36 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
             let mut opts = shared.options.clone();
             if let Some(cap) = max_rounds { opts.max_rounds = cap.clamp(1, 200); }
             let effective_text = if clean_parent.is_some() {
-                format!("[Subagent worker: complete your task directly in bash; do NOT spawn nested `yohaku chat` subagents.]\n{text}")
+                format!("[Subagent worker: complete your task directly in bash; do NOT spawn nested `yohaku chat` subagents, and do NOT modify `$YOHAKU_GLOBAL_MEMORY`, `$YOHAKU_MEMORY_DIR`, or `$YOHAKU_SKILLS`—return findings to your parent.]\n{text}")
             } else {
                 text
             };
-            Ok(serde_json::to_value(agent::run_turn(&ModelClient::new(provider)?, &paths, &opts, &effective_text, images, &cancel, |_| {})?)?)
+            let allow_steer = clean_parent.is_none() && !effective_text.starts_with("[Scheduled task:");
+            let client = ModelClient::new(provider)?;
+            if allow_steer { opts.steer_queue = Some(shared.attach_steer_queue(&paths.session_id)); }
+            let mut result = agent::run_turn(&client, &paths, &opts, &effective_text, images, &cancel, |_| {});
+            if !allow_steer { return Ok(serde_json::to_value(result?)?); }
+            let mut merged: Option<agent::TurnOutput> = None;
+            loop {
+                let leftovers = shared.detach_steer_queue(&paths.session_id);
+                let stop = cancel.load(Ordering::Relaxed);
+                match result {
+                    Ok(o) => {
+                        let cancelled = o.cancelled;
+                        match &mut merged {
+                            Some(prev) => { prev.files.extend(o.files); prev.reply = o.reply; prev.meter = o.meter; prev.cancelled = cancelled; }
+                            None => merged = Some(o),
+                        }
+                        if leftovers.is_empty() || cancelled || stop { return Ok(serde_json::to_value(merged.unwrap())?); }
+                    }
+                    Err(err) if leftovers.is_empty() || stop => return Err(err),
+                    Err(_) => {}
+                }
+                let text = leftovers.iter().map(|m| m.text.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
+                let imgs: Vec<String> = leftovers.into_iter().flat_map(|m| m.images).collect();
+                opts.steer_queue = Some(shared.attach_steer_queue(&paths.session_id));
+                result = agent::run_turn(&client, &paths, &opts, &text, imgs, &cancel, |_| {});
+            }
         }
     }
 }
@@ -463,6 +491,193 @@ mod tests {
         while !shared.active_sessions().is_empty() && std::time::Instant::now() < deadline { thread::sleep(Duration::from_millis(50)); }
         assert!(shared.active_sessions().is_empty());
         let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_consolidates_session_and_updates_memory() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!("yh-cons-{}", uuid::Uuid::new_v4().simple()));
+        let s1 = SessionPaths::from_root(&dir, "work");
+        s1.ensure_dirs().unwrap();
+        s1.save_history(&[
+            json!({"role": "user", "content": "Always use snake_case in Python"}),
+            json!({"role": "assistant", "content": "Noted."}),
+        ]).unwrap();
+        s1.save_meter(&session::Meter { turns: 2, ..session::Meter::default() }).unwrap();
+
+        let step = Arc::new(AtomicUsize::new(0));
+        let st2 = step.clone();
+        let write_cmd = if cfg!(windows) {
+            r#"Add-Content -Path $env:YOHAKU_GLOBAL_MEMORY -Value "- Use snake_case in Python"; Set-Content -Path (Join-Path $env:YOHAKU_MEMORY_DIR "style.md") -Value "snake_case""#
+        } else {
+            r#"echo "- Use snake_case in Python" >> "$YOHAKU_GLOBAL_MEMORY" && echo "snake_case" > "$YOHAKU_MEMORY_DIR/style.md""#
+        }.to_owned();
+
+        let url = spawn_mock_llm(move |_| {
+            if st2.fetch_add(1, Ordering::SeqCst) == 0 {
+                json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": write_cmd, "timeout_s": 10}).to_string()}}]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}})
+            } else {
+                json!({"choices": [{"message": {"role": "assistant", "content": "Saved Python style preference."}}], "usage": {"prompt_tokens": 60, "completion_tokens": 10}})
+            }
+        });
+
+        let shared = Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into() }, AgentOptions::default(), "tok".into());
+        let report = dispatch(Request::Consolidate { session: Some("work".into()) }, &shared).unwrap();
+        assert_eq!(report["summary"], "Saved Python style preference.");
+
+        let mem = dispatch(Request::Memory { session: Some("work".into()) }, &shared).unwrap();
+        assert!(mem["overview"].as_str().unwrap().contains("snake_case"));
+        assert!(mem["files"].as_array().unwrap().iter().any(|v| v.as_str() == Some("style.md")));
+
+        // Internal _memory_consolidator session stays hidden from user session list
+        let sessions = dispatch(Request::Sessions, &shared).unwrap();
+        assert!(!sessions["sessions"].as_array().unwrap().iter().any(|v| v.as_str() == Some(memory::CONSOLIDATOR_SESSION)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mid_turn_steer_is_injected_before_next_model_round() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!("yh-steer-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let step = Arc::new(AtomicUsize::new(0));
+        let st2 = step.clone();
+        let in_tool = Arc::new(AtomicBool::new(false));
+        let in_tool2 = in_tool.clone();
+        let release_tool = Arc::new(AtomicBool::new(false));
+        let rel2 = release_tool.clone();
+        let sleep_cmd = if cfg!(windows) { "Start-Sleep -Milliseconds 150" } else { "sleep 0.15" }.to_owned();
+
+        let url = spawn_mock_llm(move |req| {
+            if st2.fetch_add(1, Ordering::SeqCst) == 0 {
+                in_tool2.store(true, Ordering::SeqCst);
+                while !rel2.load(Ordering::SeqCst) { thread::sleep(Duration::from_millis(10)); }
+                json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": sleep_cmd, "timeout_s": 10}).to_string()}}]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}})
+            } else {
+                let saw_steer = serde_json::to_string(&req).unwrap().contains("focus on pricing");
+                json!({"choices": [{"message": {"role": "assistant", "content": if saw_steer { "STEERED_OK" } else { "MISSED_STEER" }}}], "usage": {"prompt_tokens": 70, "completion_tokens": 10}})
+            }
+        });
+
+        let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into() }, AgentOptions::default(), "tok".into()));
+        let sh1 = shared.clone();
+        let worker = thread::spawn(move || {
+            dispatch(Request::Say { session: "live".into(), text: "audit site".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false }, &sh1).unwrap()
+        });
+
+        for _ in 0..100 { if in_tool.load(Ordering::SeqCst) { break; } thread::sleep(Duration::from_millis(10)); }
+        assert!(in_tool.load(Ordering::SeqCst));
+        let steer_res = dispatch(Request::Steer { session: "live".into(), text: "focus on pricing".into(), images: vec![] }, &shared).unwrap();
+        assert_eq!(steer_res["steered"], true);
+        release_tool.store(true, Ordering::SeqCst);
+
+        let reply = worker.join().unwrap();
+        assert_eq!(reply["reply"], "STEERED_OK");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consolidator_stages_and_atomically_prunes_high_context_session() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!("yh-prune-{}", uuid::Uuid::new_v4().simple()));
+        let s1 = SessionPaths::from_root(&dir, "big");
+        s1.ensure_dirs().unwrap();
+        s1.save_history(&[
+            json!({"role": "user", "content": "old task"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c_old", "name": "bash", "arguments": {"command": "dump"}}]}),
+            json!({"role": "tool", "tool_call_id": "c_old", "content": "D".repeat(20_000)}),
+            json!({"role": "assistant", "content": "old done"}),
+            json!({"role": "user", "content": "recent question"}),
+            json!({"role": "assistant", "content": "recent answer"}),
+        ]).unwrap();
+        s1.save_meter(&session::Meter { turns: 5, last_context_tokens: 220_000, ..session::Meter::default() }).unwrap();
+
+        let step = Arc::new(AtomicUsize::new(0));
+        let st2 = step.clone();
+        let saw_staged = Arc::new(AtomicBool::new(false));
+        let saw2 = saw_staged.clone();
+        // Write pruned copy including an orphaned tool result to verify orphan cleanup
+        let pruned_json = r#"[{"role":"tool","tool_call_id":"orphan","content":"drop me"},{"role":"user","content":"recent question"},{"role":"assistant","content":"recent answer"}]"#;
+        let prune_cmd = if cfg!(windows) {
+            format!("Set-Content -Path (Join-Path $env:YOHAKU_WORKSPACE 'prune-big.json') -Value '{pruned_json}'")
+        } else {
+            format!("printf '%s' '{pruned_json}' > \"$YOHAKU_WORKSPACE/prune-big.json\"")
+        };
+
+        let url = spawn_mock_llm(move |req| {
+            if st2.fetch_add(1, Ordering::SeqCst) == 0 {
+                if serde_json::to_string(&req).unwrap().contains("prune-big.json") { saw2.store(true, Ordering::SeqCst); }
+                json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": prune_cmd, "timeout_s": 10}).to_string()}}]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}})
+            } else {
+                json!({"choices": [{"message": {"role": "assistant", "content": "Pruned stale output."}}], "usage": {"prompt_tokens": 60, "completion_tokens": 10}})
+            }
+        });
+
+        let shared = Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "gpt-6.1-terra".into() }, AgentOptions::default(), "tok".into());
+        let report = dispatch(Request::Consolidate { session: Some("big".into()) }, &shared).unwrap();
+        assert_eq!(report["summary"], "Pruned stale output.");
+        assert!(saw_staged.load(Ordering::SeqCst));
+
+        let updated = s1.load_history().unwrap();
+        assert_eq!(updated.len(), 2, "orphaned tool result should be removed: {updated:?}");
+        assert_eq!(updated[0]["content"], "recent question");
+        let archives = fs::read_dir(&s1.session_dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().starts_with("history.archive.")).count();
+        assert_eq!(archives, 1);
+        let meter = s1.load_meter();
+        assert_eq!(meter.context_edits, 1);
+        assert!(meter.last_context_tokens < 20_000, "expected scaled tokens, got {}", meter.last_context_tokens);
+        let worker_staged = SessionPaths::from_root(&dir, memory::CONSOLIDATOR_SESSION).workspace.join("prune-big.json");
+        assert!(!worker_staged.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consolidator_aborts_prune_swap_on_concurrent_history_change() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!("yh-cas-{}", uuid::Uuid::new_v4().simple()));
+        let s1 = SessionPaths::from_root(&dir, "race");
+        s1.ensure_dirs().unwrap();
+        s1.save_history(&[
+            json!({"role": "user", "content": "old"}),
+            json!({"role": "assistant", "content": "Z".repeat(5_000)}),
+        ]).unwrap();
+        s1.save_meter(&session::Meter { turns: 4, last_context_tokens: 220_000, ..session::Meter::default() }).unwrap();
+
+        let step = Arc::new(AtomicUsize::new(0));
+        let st2 = step.clone();
+        let live_hist = s1.history.clone();
+        let prune_cmd = if cfg!(windows) {
+            r#"Set-Content -Path (Join-Path $env:YOHAKU_WORKSPACE 'prune-race.json') -Value '[{"role":"user","content":"pruned"}]'"#
+        } else {
+            r#"printf '[{"role":"user","content":"pruned"}]' > "$YOHAKU_WORKSPACE/prune-race.json""#
+        }.to_owned();
+
+        let url = spawn_mock_llm(move |_| {
+            let n = st2.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Simulate a live user turn modifying history.json while consolidation is running
+                let _ = fs::write(&live_hist, r#"[{"role":"user","content":"concurrent live message"}]"#);
+                json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": prune_cmd, "timeout_s": 10}).to_string()}}]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}})
+            } else {
+                json!({"choices": [{"message": {"role": "assistant", "content": "Done."}}], "usage": {"prompt_tokens": 60, "completion_tokens": 10}})
+            }
+        });
+
+        let shared = Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "gpt-6.1-terra".into() }, AgentOptions::default(), "tok".into());
+        dispatch(Request::Consolidate { session: Some("race".into()) }, &shared).unwrap();
+
+        let after = s1.load_history().unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0]["content"], "concurrent live message");
+        assert_eq!(s1.load_meter().context_edits, 0);
+        let archives = fs::read_dir(&s1.session_dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().starts_with("history.archive.")).count();
+        assert_eq!(archives, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

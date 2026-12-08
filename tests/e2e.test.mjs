@@ -265,9 +265,9 @@ kill "$(cat chrome.pid)" 2>/dev/null || true
     assert.equal(docCalls.length, 1);
     assert.match(docCalls[0].body.multipart, /SUBMITTED:Ada Lovelace:12345678/);
 
-    // Native Telegram reactions: arrival reaction + agent-triggered `yohaku react 👨‍💻`!
+    // Native Telegram reaction triggered by the agent via `yohaku react 👨‍💻`!
     const reactCalls = tgCalls.filter((c) => c.method === "setMessageReaction");
-    assert.ok(reactCalls.length >= 2, `expected arrival + agent reactions, got ${reactCalls.length}`);
+    assert.ok(reactCalls.length >= 1, `expected agent reaction, got ${reactCalls.length}`);
     assert.ok(
       reactCalls.some((c) => c.body.message_id === 101 && c.body.reaction?.[0]?.emoji === "👨‍💻"),
       `expected agent reaction 👨‍💻 on msg 101, got ${JSON.stringify(reactCalls)}`

@@ -12,35 +12,18 @@ fn default_true() -> bool { true }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
-    pub id: String,
-    pub session: String,
-    pub prompt: String,
-    pub next_run_unix_s: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub every_s: Option<u64>,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
+    pub id: String, pub session: String, pub prompt: String, pub next_run_unix_s: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub every_s: Option<u64>,
+    #[serde(default = "default_true")] pub enabled: bool,
 }
 
-pub fn load(state_dir: &Path) -> Vec<Job> {
-    fs::read_to_string(state_dir.join("schedules.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
-}
-
-pub fn save(state_dir: &Path, jobs: &[Job]) -> Result<()> {
-    fs::create_dir_all(state_dir)?;
-    write_atomic(&state_dir.join("schedules.json"), &serde_json::to_vec_pretty(jobs)?, false)
-}
+pub fn load(state_dir: &Path) -> Vec<Job> { fs::read_to_string(state_dir.join("schedules.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
+pub fn save(state_dir: &Path, jobs: &[Job]) -> Result<()> { fs::create_dir_all(state_dir)?; write_atomic(&state_dir.join("schedules.json"), &serde_json::to_vec_pretty(jobs)?, false) }
 
 pub fn parse_duration_s(raw: &str) -> Result<u64> {
     let s = raw.trim().to_ascii_lowercase();
-    let (num, mult) = match s.chars().last() {
-        Some('s') => (&s[..s.len() - 1], 1u64),
-        Some('m') => (&s[..s.len() - 1], 60),
-        Some('h') => (&s[..s.len() - 1], 3600),
-        Some('d') => (&s[..s.len() - 1], 86400),
-        _ => bail!("duration must end with s, m, h, or d (e.g. 30m, 2h, 1d)"),
-    };
-    let n: u64 = num.trim().parse().context("invalid duration number")?;
+    let mult = match s.chars().last() { Some('s') => 1u64, Some('m') => 60, Some('h') => 3600, Some('d') => 86400, _ => bail!("duration must end with s, m, h, or d") };
+    let n: u64 = s[..s.len() - 1].trim().parse().context("invalid duration number")?;
     ensure!(n > 0, "duration must be > 0");
     n.checked_mul(mult).context("duration overflow")
 }
@@ -49,8 +32,7 @@ pub fn add(state_dir: &Path, id: Option<&str>, session: &str, prompt: &str, in_s
     ensure!(!prompt.trim().is_empty(), "schedule prompt cannot be empty");
     let delay = in_s.or(every_s).context("specify --in <dur> or --every <dur>")?;
     let mut jobs = load(state_dir);
-    let job_id = id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
-        .unwrap_or_else(|| format!("job-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    let job_id = id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("job-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
     jobs.retain(|j| j.id != job_id);
     let job = Job { id: job_id, session: session.to_owned(), prompt: prompt.trim().to_owned(), next_run_unix_s: now_ms() / 1000 + delay, every_s, enabled: true };
     jobs.push(job.clone());
@@ -66,8 +48,7 @@ pub fn remove(state_dir: &Path, id: &str) -> Result<bool> {
 }
 
 pub fn claim_due(state_dir: &Path, now: u64) -> Result<Vec<Job>> {
-    let mut jobs = load(state_dir);
-    let mut due = Vec::new();
+    let (mut jobs, mut due) = (load(state_dir), Vec::new());
     for job in &mut jobs {
         if !job.enabled || job.next_run_unix_s > now { continue; }
         due.push(job.clone());
@@ -75,9 +56,7 @@ pub fn claim_due(state_dir: &Path, now: u64) -> Result<Vec<Job>> {
             let mut next = job.next_run_unix_s.saturating_add(every);
             while next <= now { next = next.saturating_add(every); }
             job.next_run_unix_s = next;
-        } else {
-            job.enabled = false;
-        }
+        } else { job.enabled = false; }
     }
     if !due.is_empty() { save(state_dir, &jobs)?; }
     Ok(due)
@@ -88,12 +67,7 @@ pub fn format_summary(jobs: &[Job]) -> String {
     if active.is_empty() { return "No active schedules.".into(); }
     let now = now_ms() / 1000;
     active.into_iter().map(|j| {
-        let when = match j.next_run_unix_s.saturating_sub(now) {
-            0 => "due now".into(),
-            r @ 1..=59 => format!("in {r}s"),
-            r @ 60..=3599 => format!("in {}m", r / 60),
-            r => format!("in {:.1}h", r as f64 / 3600.0),
-        };
+        let when = match j.next_run_unix_s.saturating_sub(now) { 0 => "due now".into(), r @ 1..=59 => format!("in {r}s"), r @ 60..=3599 => format!("in {}m", r / 60), r => format!("in {:.1}h", r as f64 / 3600.0) };
         let cadence = j.every_s.map(|e| format!(" (every {e}s)")).unwrap_or_default();
         let snippet = if j.prompt.len() > 80 { format!("{}…", &j.prompt[..floor_char_boundary(&j.prompt, 80)]) } else { j.prompt.clone() };
         format!("- `{}` [{}] {when}{cadence}: {snippet}", j.id, j.session)
@@ -108,11 +82,7 @@ pub fn run_ticker(state_dir: PathBuf, shared: Arc<Shared>) {
         for job in due {
             let sh = shared.clone();
             thread::spawn(move || {
-                let req = Request::Say {
-                    session: job.session.clone(),
-                    text: format!("[Scheduled task: {}]\n{}", job.id, job.prompt),
-                    images: Vec::new(), parent_session: None, model: None, max_rounds: None, fresh: false,
-                };
+                let req = Request::Say { session: job.session.clone(), text: format!("[Scheduled task: {}]\n{}", job.id, job.prompt), images: Vec::new(), parent_session: None, model: None, max_rounds: None, fresh: false };
                 match daemon::dispatch(req, &sh) {
                     Ok(res) => if let Some((base, tok, cid)) = sh.resolve_telegram_chat(&job.session) {
                         let files: Vec<String> = res["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
@@ -120,9 +90,7 @@ pub fn run_ticker(state_dir: PathBuf, shared: Arc<Shared>) {
                     },
                     Err(err) => {
                         eprintln!("scheduled job '{}' failed: {err:#}", job.id);
-                        if let Some((base, tok, cid)) = sh.resolve_telegram_chat(&job.session) {
-                            let _ = telegram::send_proactive_text(&base, &tok, cid, &format!("Scheduled task `{}` error: {err:#}", job.id));
-                        }
+                        if let Some((base, tok, cid)) = sh.resolve_telegram_chat(&job.session) { let _ = telegram::send_proactive_text(&base, &tok, cid, &format!("Scheduled task `{}` error: {err:#}", job.id)); }
                     }
                 }
             });

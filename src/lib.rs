@@ -1,9 +1,9 @@
 pub mod agent;
 pub mod bash;
 pub mod chrome_cdp;
-pub mod connect;
 pub mod daemon;
 pub mod handoff;
+pub mod memory;
 pub mod model;
 pub mod prompt;
 pub mod schedule;

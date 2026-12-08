@@ -11,45 +11,28 @@ use std::{
 
 #[derive(Debug, Clone)]
 pub struct SessionPaths {
-    pub root: PathBuf,
-    pub session_id: String,
-    pub session_dir: PathBuf,
-    pub sessions_dir: PathBuf,
-    pub skills_dir: PathBuf,
-    pub workspace: PathBuf,
-    pub history: PathBuf,
-    pub memory: PathBuf,
-    pub global_memory: PathBuf,
-    pub inbox: PathBuf,
-    pub outbox: PathBuf,
-    pub sent: PathBuf,
-    pub meter: PathBuf,
+    pub root: PathBuf, pub session_id: String, pub session_dir: PathBuf, pub sessions_dir: PathBuf,
+    pub skills_dir: PathBuf, pub workspace: PathBuf, pub history: PathBuf, pub memory: PathBuf,
+    pub global_memory: PathBuf, pub memory_dir: PathBuf, pub inbox: PathBuf, pub outbox: PathBuf,
+    pub sent: PathBuf, pub meter: PathBuf,
 }
 
 impl SessionPaths {
     pub fn from_root(state_dir: &Path, session_id: &str) -> Self {
-        let safe_id = sanitize_session_id(session_id);
-        let sessions_dir = state_dir.join("sessions");
+        let (safe_id, sessions_dir) = (sanitize_session_id(session_id), state_dir.join("sessions"));
         let session_dir = sessions_dir.join(&safe_id);
         Self {
-            root: state_dir.to_path_buf(),
-            session_id: safe_id,
-            sessions_dir,
-            skills_dir: state_dir.join("skills"),
-            workspace: session_dir.join("workspace"),
-            history: session_dir.join("history.json"),
-            memory: session_dir.join("memory.md"),
-            global_memory: state_dir.join("memory.md"),
-            inbox: session_dir.join("inbox"),
-            outbox: session_dir.join("outbox"),
-            sent: session_dir.join("sent"),
-            meter: session_dir.join("meter.json"),
-            session_dir,
+            root: state_dir.to_path_buf(), session_id: safe_id, sessions_dir,
+            skills_dir: state_dir.join("skills"), workspace: session_dir.join("workspace"),
+            history: session_dir.join("history.json"), memory: session_dir.join("memory.md"),
+            global_memory: state_dir.join("memory.md"), memory_dir: state_dir.join("memory"),
+            inbox: session_dir.join("inbox"), outbox: session_dir.join("outbox"),
+            sent: session_dir.join("sent"), meter: session_dir.join("meter.json"), session_dir,
         }
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {
-        for dir in [&self.root, &self.sessions_dir, &self.skills_dir, &self.session_dir, &self.workspace, &self.inbox, &self.outbox, &self.sent] {
+        for dir in [&self.root, &self.sessions_dir, &self.skills_dir, &self.memory_dir, &self.session_dir, &self.workspace, &self.inbox, &self.outbox, &self.sent] {
             fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
         for (p, init) in [(&self.history, &b"[]\n"[..]), (&self.memory, &b""[..]), (&self.global_memory, &b""[..])] {
@@ -65,17 +48,9 @@ impl SessionPaths {
         serde_json::from_str(&raw).with_context(|| format!("parse {} as JSON array", self.history.display()))
     }
 
-    pub fn save_history(&self, messages: &[Value]) -> Result<()> {
-        write_atomic(&self.history, &serde_json::to_vec_pretty(messages)?, false)
-    }
-
-    pub fn load_meter(&self) -> Meter {
-        fs::read_to_string(&self.meter).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
-    }
-
-    pub fn save_meter(&self, meter: &Meter) -> Result<()> {
-        write_atomic(&self.meter, &serde_json::to_vec_pretty(meter)?, false)
-    }
+    pub fn save_history(&self, messages: &[Value]) -> Result<()> { write_atomic(&self.history, &serde_json::to_vec_pretty(messages)?, false) }
+    pub fn load_meter(&self) -> Meter { fs::read_to_string(&self.meter).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
+    pub fn save_meter(&self, meter: &Meter) -> Result<()> { write_atomic(&self.meter, &serde_json::to_vec_pretty(meter)?, false) }
 
     pub fn drain_outbox(&self) -> Result<Vec<PathBuf>> {
         if !self.outbox.is_dir() { return Ok(Vec::new()); }
@@ -89,24 +64,14 @@ impl SessionPaths {
         }).collect()
     }
 
-    pub fn reset(&self) -> Result<()> {
-        write_atomic(&self.history, b"[]\n", false)?;
-        write_atomic(&self.memory, b"", false)?;
-        self.save_meter(&Meter::default())
-    }
+    pub fn reset(&self) -> Result<()> { write_atomic(&self.history, b"[]\n", false)?; write_atomic(&self.memory, b"", false)?; self.save_meter(&Meter::default()) }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Meter {
-    pub turns: u64,
-    pub model_calls: u64,
-    pub tool_calls: u64,
-    pub input_tokens: u64,
-    pub cached_tokens: u64,
-    pub output_tokens: u64,
-    pub last_context_tokens: u64,
-    pub elapsed_ms: u64,
-    pub estimated_cost_usd: f64,
+    pub turns: u64, pub model_calls: u64, pub tool_calls: u64, pub input_tokens: u64, pub cached_tokens: u64,
+    pub output_tokens: u64, pub last_context_tokens: u64, pub elapsed_ms: u64, pub estimated_cost_usd: f64,
+    #[serde(default)] pub context_edits: u64, #[serde(default)] pub compactions: u64,
 }
 
 impl Meter {
@@ -118,27 +83,35 @@ impl Meter {
         self.last_context_tokens = input;
         self.elapsed_ms += duration_ms;
         let uncached = input.saturating_sub(cached) as f64;
-        self.estimated_cost_usd += (uncached * 2.50 + cached as f64 * 0.25 + output as f64 * 10.0) / 1_000_000.0;
+        let mult = if input > 272_000 { 2.0 } else { 1.0 };
+        self.estimated_cost_usd += (uncached * 2.50 * mult + cached as f64 * 0.25 * mult + output as f64 * 10.0) / 1_000_000.0;
     }
 
-    pub fn summary_line(&self) -> String {
-        format!(
-            "turns={} calls={} tools={} ctx_tok={} total_in={} cached={} out={} wall={:.1}s est_cost=${:.4}",
-            self.turns, self.model_calls, self.tool_calls, self.last_context_tokens,
+    pub fn summary_line(&self) -> String { self.summary_line_with_window(0, 0) }
+
+    pub fn summary_line_with_window(&self, window: u64, msg_count: usize) -> String {
+        let long_tag = if self.last_context_tokens > 272_000 { " long-ctx-2x" } else { "" };
+        let ctx = if window > 0 {
+            format!("ctx={}k/{}k({}%{long_tag})", self.last_context_tokens / 1000, window / 1000, ((self.last_context_tokens as f64 / window as f64) * 100.0).round() as u64)
+        } else {
+            format!("ctx_tok={}{long_tag}", self.last_context_tokens)
+        };
+        let msgs = if msg_count > 0 { format!(" msgs={msg_count}") } else { String::new() };
+        let mut s = format!(
+            "turns={} calls={} tools={} {ctx}{msgs} total_in={} cached={} out={} wall={:.1}s est_cost=${:.4}",
+            self.turns, self.model_calls, self.tool_calls,
             self.input_tokens, self.cached_tokens, self.output_tokens,
             self.elapsed_ms as f64 / 1000.0, self.estimated_cost_usd,
-        )
+        );
+        if self.context_edits > 0 { s.push_str(&format!(" edits={}", self.context_edits)); }
+        if self.compactions > 0 { s.push_str(&format!(" compacts={}", self.compactions)); }
+        s
     }
 }
 
 pub fn list_skills(state_dir: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(state_dir.join("skills")) else { return Vec::new() };
-    let mut names: Vec<String> = entries
-        .filter_map(Result::ok)
-        .filter(|e| e.path().is_file())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| !n.starts_with('.'))
-        .collect();
+    let mut names: Vec<String> = entries.filter_map(Result::ok).filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with('.')).collect();
     names.sort();
     names
 }
@@ -146,30 +119,19 @@ pub fn list_skills(state_dir: &Path) -> Vec<String> {
 pub fn list_sessions(state_dir: &Path) -> Result<Vec<String>> {
     let dir = state_dir.join("sessions");
     if !dir.is_dir() { return Ok(Vec::new()); }
-    let mut items: Vec<(SystemTime, String)> = fs::read_dir(&dir)?
-        .filter_map(Result::ok)
-        .filter(|e| e.path().is_dir())
-        .map(|e| {
-            let m = e.path().join("history.json").metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
-            (m, e.file_name().to_string_lossy().into_owned())
-        })
-        .collect();
+    let mut items: Vec<(SystemTime, String)> = fs::read_dir(&dir)?.filter_map(Result::ok)
+        .filter(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('_'))
+        .map(|e| (e.path().join("history.json").metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), e.file_name().to_string_lossy().into_owned())).collect();
     items.sort_by(|a, b| b.0.cmp(&a.0));
     Ok(items.into_iter().map(|(_, n)| n).collect())
 }
 
 pub fn sanitize_session_id(raw: &str) -> String {
-    let clean: String = raw
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
-        .take(64)
-        .collect();
+    let clean: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).take(64).collect();
     if clean.is_empty() { "default".into() } else { clean }
 }
 
-pub fn env_str(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
-}
+pub fn env_str(key: &str) -> Option<String> { std::env::var(key).ok().filter(|v| !v.trim().is_empty()) }
 
 fn default_dir(override_env: &str, win_env: &str, xdg_env: &str, unix_rel: &str) -> PathBuf {
     if let Some(v) = env_str(override_env) { return PathBuf::from(v); }
@@ -178,76 +140,41 @@ fn default_dir(override_env: &str, win_env: &str, xdg_env: &str, unix_rel: &str)
     #[cfg(not(target_os = "windows"))]
     let _ = win_env;
     if let Some(v) = env_str(xdg_env) { return PathBuf::from(v).join("yohaku"); }
-    let home = env_str("HOME").or_else(|| env_str("USERPROFILE")).unwrap_or_else(|| "/tmp".into());
-    PathBuf::from(home).join(unix_rel)
+    PathBuf::from(env_str("HOME").or_else(|| env_str("USERPROFILE")).unwrap_or_else(|| "/tmp".into())).join(unix_rel)
 }
 
-pub fn default_state_dir() -> PathBuf {
-    default_dir("YOHAKU_STATE_DIR", "LOCALAPPDATA", "XDG_DATA_HOME", ".local/share/yohaku")
-}
-
-pub fn default_config_dir() -> PathBuf {
-    default_dir("YOHAKU_CONFIG_DIR", "APPDATA", "XDG_CONFIG_HOME", ".config/yohaku")
-}
+pub fn default_state_dir() -> PathBuf { default_dir("YOHAKU_STATE_DIR", "LOCALAPPDATA", "XDG_DATA_HOME", ".local/share/yohaku") }
+pub fn default_config_dir() -> PathBuf { default_dir("YOHAKU_CONFIG_DIR", "APPDATA", "XDG_CONFIG_HOME", ".config/yohaku") }
 
 pub fn load_config_env() {
-    let explicit = ["YOHAKU_MODEL_PROTOCOL", "YOHAKU_MODEL_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY"]
-        .iter()
-        .any(|k| env_str(k).is_some());
+    let explicit = ["YOHAKU_MODEL_PROTOCOL", "YOHAKU_MODEL_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"].iter().any(|k| env_str(k).is_some());
     let Ok(raw) = fs::read_to_string(default_config_dir().join("config.env")) else { return };
     for line in raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let Some((k, v)) = line.split_once('=') else { continue };
         let (key, val) = (k.trim(), v.trim().trim_matches('"').trim_matches('\''));
-        let is_model = key.starts_with("YOHAKU_MODEL_") || key.starts_with("OPENAI_") || key.starts_with("ANTHROPIC_");
-        if (!explicit || !is_model) && !key.is_empty() && !val.is_empty() && std::env::var_os(key).is_none() {
-            std::env::set_var(key, val);
-        }
+        let is_model = ["YOHAKU_MODEL_", "OPENAI_", "ANTHROPIC_", "GEMINI_"].iter().any(|p| key.starts_with(p));
+        if (!explicit || !is_model) && !key.is_empty() && !val.is_empty() && std::env::var_os(key).is_none() { std::env::set_var(key, val); }
     }
 }
 
-pub fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
+pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
 
 pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
     fs::write(&tmp, bytes).with_context(|| format!("write temp {}", tmp.display()))?;
     #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    }
+    if private { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?; }
     #[cfg(not(unix))]
     let _ = private;
     fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))
 }
 
-pub fn floor_char_boundary(s: &str, mut i: usize) -> usize {
-    i = i.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) { i -= 1; }
-    i
-}
+pub fn floor_char_boundary(s: &str, mut i: usize) -> usize { i = i.min(s.len()); while i > 0 && !s.is_char_boundary(i) { i -= 1; } i }
+pub fn ceil_char_boundary(s: &str, mut i: usize) -> usize { i = i.min(s.len()); while i < s.len() && !s.is_char_boundary(i) { i += 1; } i }
 
-pub fn ceil_char_boundary(s: &str, mut i: usize) -> usize {
-    i = i.min(s.len());
-    while i < s.len() && !s.is_char_boundary(i) { i += 1; }
-    i
-}
-
-pub fn http_client() -> &'static Client {
-    static C: OnceLock<Client> = OnceLock::new();
-    C.get_or_init(|| Client::builder().timeout(Duration::from_secs(45)).user_agent(format!("yohaku/{}", env!("CARGO_PKG_VERSION"))).build().expect("http"))
-}
-
-pub fn http_fast() -> &'static Client {
-    static C: OnceLock<Client> = OnceLock::new();
-    C.get_or_init(|| Client::builder().timeout(Duration::from_secs(4)).build().expect("http_fast"))
-}
-
-pub fn http_model() -> &'static Client {
-    static C: OnceLock<Client> = OnceLock::new();
-    C.get_or_init(|| Client::builder().timeout(Duration::from_secs(300)).build().expect("http_model"))
-}
+pub fn http_client() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| Client::builder().timeout(Duration::from_secs(45)).user_agent(format!("yohaku/{}", env!("CARGO_PKG_VERSION"))).build().expect("http")) }
+pub fn http_fast() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| Client::builder().timeout(Duration::from_secs(4)).build().expect("http_fast")) }
+pub fn http_model() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| Client::builder().timeout(Duration::from_secs(300)).build().expect("http_model")) }
 
 #[cfg(test)]
 mod tests {
@@ -266,5 +193,19 @@ mod tests {
         assert_eq!(delivered.len(), 1);
         assert!(delivered[0].exists() && paths.drain_outbox().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meter_applies_long_context_2x_pricing_and_formats_msgs() {
+        let mut m = Meter::default();
+        m.record_model_call(100_000, 0, 0, 100);
+        assert!((m.estimated_cost_usd - 0.25).abs() < 1e-6);
+        let s1 = m.summary_line_with_window(272_000, 12);
+        assert!(s1.contains("ctx=100k/272k(37%)") && s1.contains("msgs=12") && !s1.contains("long-ctx-2x"));
+
+        m.record_model_call(300_000, 0, 0, 100);
+        assert!((m.estimated_cost_usd - 1.75).abs() < 1e-6);
+        let s2 = m.summary_line_with_window(272_000, 452);
+        assert!(s2.contains("long-ctx-2x") && s2.contains("msgs=452"));
     }
 }
