@@ -2,7 +2,7 @@ use crate::{
     agent::{self, AgentOptions},
     chrome_cdp, handoff, memory,
     model::{ModelClient, ProviderConfig},
-    schedule, secrets,
+    schedule,
     session::{self, env_str, write_atomic, SessionPaths},
     telegram,
 };
@@ -33,16 +33,9 @@ pub enum Request {
         #[serde(default)] parent_session: Option<String>, #[serde(default)] model: Option<String>,
         #[serde(default)] max_rounds: Option<usize>, #[serde(default)] fresh: bool,
     },
-    Steer { session: String, text: String, #[serde(default)] images: Vec<String> },
     Stop { #[serde(default)] session: String, #[serde(default)] all: bool },
     Reset { session: String },
-    Meter { session: String },
-    Sessions,
-    Skills,
-    Memory { #[serde(default)] session: Option<String> },
     Consolidate { #[serde(default)] session: Option<String> },
-    Secrets,
-    Cdp,
     React { session: String, emoji: String },
     Notify { session: String, text: String },
     Handoff { mode: String, #[serde(default)] name: Option<String>, #[serde(default)] cdp: Option<String>, #[serde(default)] ttl: Option<u64> },
@@ -282,31 +275,10 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
             None => Ok(json!({ "ready": false })),
         },
         Request::Ping => Ok(json!({ "ok": true, "model": shared.provider.model })),
-        Request::Cdp => Ok(match chrome_cdp::discover(Some(&shared.state_dir), shared.options.chrome_cdp.as_deref(), shared.options.chrome_data_dir.as_deref()) {
-            Some(ep) => json!({ "connected": true, "ws_url": ep.ws_url, "http_url": ep.http_url }),
-            None => json!({ "connected": false }),
-        }),
-        Request::Secrets => Ok(json!({ "secrets": secrets::list_names(&shared.state_dir).into_iter().map(|n| secrets::env_var_name(&n)).collect::<Vec<_>>() })),
-        Request::Sessions => Ok(json!({ "sessions": session::list_sessions(&shared.state_dir)?, "active": shared.active_sessions() })),
-        Request::Skills => Ok(json!({ "skills": session::list_skills(&shared.state_dir), "dir": shared.state_dir.join("skills") })),
-        Request::Memory { session } => {
-            let sid = session.unwrap_or_else(|| "default".into());
-            let (files, omitted) = memory::list_memory_files(&shared.state_dir, 30);
-            Ok(json!({ "session": session::sanitize_session_id(&sid), "overview": memory::format_memory_overview(&shared.state_dir, &sid), "files": files, "omitted": omitted }))
-        }
         Request::Consolidate { session } => {
             let _guard = shared.consolidate_lock.lock().unwrap();
             let summary = memory::consolidate(&shared.state_dir, &shared.provider, &shared.options, session.as_deref(), &shared.active_sessions(), "manual", Some(shared))?;
             Ok(json!({ "summary": summary }))
-        }
-        Request::Meter { session } => {
-            let paths = SessionPaths::from_root(&shared.state_dir, &session);
-            let meter = paths.load_meter();
-            Ok(json!({ "session": paths.session_id, "meter": meter, "summary": meter.summary_line() }))
-        }
-        Request::Steer { session, text, images } => {
-            let steered = shared.try_steer(&session, text, images);
-            Ok(json!({ "session": session::sanitize_session_id(&session), "steered": steered }))
         }
         Request::Stop { session, all } => {
             let cancelled = if all { shared.cancel_all() } else { shared.cancel(&session::sanitize_session_id(&session)) };
@@ -527,13 +499,10 @@ mod tests {
         let report = dispatch(Request::Consolidate { session: Some("work".into()) }, &shared).unwrap();
         assert_eq!(report["summary"], "Saved Python style preference.");
 
-        let mem = dispatch(Request::Memory { session: Some("work".into()) }, &shared).unwrap();
-        assert!(mem["overview"].as_str().unwrap().contains("snake_case"));
-        assert!(mem["files"].as_array().unwrap().iter().any(|v| v.as_str() == Some("style.md")));
-
+        assert!(memory::format_memory_overview(&dir, "work").contains("snake_case"));
+        assert!(memory::list_memory_files(&dir, 30).0.iter().any(|f| f == "style.md"));
         // Internal _memory_consolidator session stays hidden from user session list
-        let sessions = dispatch(Request::Sessions, &shared).unwrap();
-        assert!(!sessions["sessions"].as_array().unwrap().iter().any(|v| v.as_str() == Some(memory::CONSOLIDATOR_SESSION)));
+        assert!(!session::list_sessions(&dir).unwrap().iter().any(|s| s == memory::CONSOLIDATOR_SESSION));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -571,8 +540,7 @@ mod tests {
 
         for _ in 0..100 { if in_tool.load(Ordering::SeqCst) { break; } thread::sleep(Duration::from_millis(10)); }
         assert!(in_tool.load(Ordering::SeqCst));
-        let steer_res = dispatch(Request::Steer { session: "live".into(), text: "focus on pricing".into(), images: vec![] }, &shared).unwrap();
-        assert_eq!(steer_res["steered"], true);
+        assert!(shared.try_steer("live", "focus on pricing".into(), vec![]));
         release_tool.store(true, Ordering::SeqCst);
 
         let reply = worker.join().unwrap();

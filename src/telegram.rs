@@ -1,7 +1,8 @@
 use crate::{
+    chrome_cdp,
     daemon::{self, Request, Shared},
-    handoff, model, schedule,
-    session::{env_str, floor_char_boundary, http_client, http_fast, now_ms, sanitize_session_id, SessionPaths},
+    handoff, memory, model, schedule, secrets,
+    session::{self, env_str, floor_char_boundary, http_client, http_fast, now_ms, sanitize_session_id, SessionPaths},
 };
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::multipart;
@@ -150,28 +151,28 @@ impl TelegramBot {
         let bullet = |list: Vec<String>| list.iter().map(|s| format!("- `{s}`")).collect::<Vec<_>>().join("\n");
         let reply = match cmd {
             "start" | "help" => format!("Connected to Yohaku (session: `{active}`).\n\nCommands:\n- /new [name] · /use <name> · /sessions\n- /memory · /consolidate · /skills\n- /schedules · /secrets · /handoff <secret NAME | browser>\n- /reset · /stop [session|all] · /meter · /cdp"),
-            "sessions" => daemon::dispatch(Request::Sessions, &self.shared).map(|v| {
-                let (cur, running) = (sanitize_session_id(&active), str_array(&v["active"]).into_iter().collect::<HashSet<_>>());
-                let list: Vec<String> = str_array(&v["sessions"]).into_iter().map(|s| {
+            "sessions" => session::list_sessions(&self.shared.state_dir).map(|sessions| {
+                let (cur, running) = (sanitize_session_id(&active), self.shared.active_sessions().into_iter().collect::<HashSet<_>>());
+                let list: Vec<String> = sessions.into_iter().map(|s| {
                     let tags: Vec<&str> = [(s == cur, "active"), (running.contains(&s), "running")].into_iter().filter(|(b, _)| *b).map(|(_, l)| l).collect();
                     if tags.is_empty() { format!("- `{s}`") } else { format!("- `{s}` ({})", tags.join(", ")) }
                 }).collect();
                 if list.is_empty() { "No sessions yet.".into() } else { list.join("\n") }
             }).unwrap_or_else(|e| format!("Error: {e:#}")),
-            "skills" => daemon::dispatch(Request::Skills, &self.shared).map(|v| {
-                let l = str_array(&v["skills"]);
+            "skills" => {
+                let l = session::list_skills(&self.shared.state_dir);
                 if l.is_empty() { "No skills learned yet.".into() } else { format!("**Learned skills**\n{}", bullet(l)) }
-            }).unwrap_or_else(|e| format!("Error: {e:#}")),
-            "memory" => daemon::dispatch(Request::Memory { session: Some(active) }, &self.shared).map(|v| v["overview"].as_str().unwrap_or("No memory yet.").to_owned()).unwrap_or_else(|e| format!("Error: {e:#}")),
+            }
+            "memory" => memory::format_memory_overview(&self.shared.state_dir, &active),
             "consolidate" => {
                 let target = if arg.eq_ignore_ascii_case("all") { None } else if !arg.is_empty() { Some(arg.to_owned()) } else { Some(active) };
                 daemon::dispatch(Request::Consolidate { session: target }, &self.shared).map(|v| v["summary"].as_str().unwrap_or("Done.").to_owned()).unwrap_or_else(|e| format!("Consolidate error: {e:#}"))
             }
             "schedules" => schedule::format_summary(&schedule::load(&self.state_dir)),
-            "secrets" => daemon::dispatch(Request::Secrets, &self.shared).map(|v| {
-                let l = str_array(&v["secrets"]);
+            "secrets" => {
+                let l: Vec<String> = secrets::list_names(&self.shared.state_dir).into_iter().map(|n| secrets::env_var_name(&n)).collect();
                 if l.is_empty() { "No blind secrets stored. Use `/handoff secret <name>`.".into() } else { format!("**Blind secrets** (auto-redacted)\n{}", bullet(l)) }
-            }).unwrap_or_else(|e| format!("Error: {e:#}")),
+            }
             "handoff" => {
                 let mut parts = arg.split_whitespace();
                 let (mode, target) = (parts.next().unwrap_or(""), parts.next());
@@ -193,8 +194,11 @@ impl TelegramBot {
                 let cancelled = daemon::dispatch(Request::Stop { session, all }, &self.shared).ok().map(|v| str_array(&v["cancelled"])).unwrap_or_default();
                 if cancelled.is_empty() { "Nothing is running.".into() } else { format!("Stopping: {}", cancelled.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ")) }
             }
-            "meter" => daemon::dispatch(Request::Meter { session: active.clone() }, &self.shared).map(|v| format!("**{active}**\n`{}`", v["summary"].as_str().unwrap_or(""))).unwrap_or_else(|e| format!("Error: {e:#}")),
-            "cdp" => daemon::dispatch(Request::Cdp, &self.shared).map(|v| if v["connected"].as_bool() == Some(true) { format!("Chrome CDP connected:\n`{}`", v["ws_url"].as_str().unwrap_or("")) } else { "No signed-in Chrome CDP detected. Run `yohaku browser`.".into() }).unwrap_or_else(|e| format!("Error: {e:#}")),
+            "meter" => format!("**{active}**\n`{}`", SessionPaths::from_root(&self.shared.state_dir, &active).load_meter().summary_line()),
+            "cdp" => match chrome_cdp::discover(Some(&self.shared.state_dir), self.shared.options.chrome_cdp.as_deref(), self.shared.options.chrome_data_dir.as_deref()) {
+                Some(ep) => format!("Chrome CDP connected:\n`{}`", ep.ws_url),
+                None => "No signed-in Chrome CDP detected. Run `yohaku browser`.".into(),
+            },
             _ => return,
         };
         let _ = self.send_text(chat_id, &reply, None);
@@ -249,7 +253,7 @@ fn send_text_api(api_base: &str, token: &str, chat_id: i64, text: &str, reply_to
 
 fn send_files_api(api_base: &str, token: &str, chat_id: i64, paths: &[String], reply_to: Option<i64>) -> Result<()> {
     let base = api_base.trim_end_matches('/');
-    let (photos, others): (Vec<&str>, Vec<&str>) = paths.iter().map(String::as_str).partition(|p| is_photo(p));
+    let (photos, others): (Vec<&str>, Vec<&str>) = paths.iter().map(String::as_str).partition(|p| is_sendable_photo(p));
     for (idx, batch) in photos.chunks(10).enumerate() {
         if batch.len() >= 2 {
             let mut form = multipart::Form::new().text("chat_id", chat_id.to_string());
@@ -272,7 +276,7 @@ fn send_files_api(api_base: &str, token: &str, chat_id: i64, paths: &[String], r
 
 fn send_single_file_api(base: &str, token: &str, chat_id: i64, path: &str, reply_to: Option<i64>) -> Result<()> {
     let name = clean_filename(path);
-    let (method, field) = if is_photo(&name) { ("sendPhoto", "photo") } else if name.to_ascii_lowercase().ends_with(".mp4") { ("sendVideo", "video") } else { ("sendDocument", "document") };
+    let (method, field) = if is_sendable_photo(path) { ("sendPhoto", "photo") } else if name.to_ascii_lowercase().ends_with(".mp4") { ("sendVideo", "video") } else { ("sendDocument", "document") };
     let mut form = multipart::Form::new().text("chat_id", chat_id.to_string()).part(field, multipart::Part::bytes(fs::read(path)?).file_name(name));
     if let Some(mid) = reply_to { form = form.text("reply_parameters", json!({"message_id": mid, "allow_sending_without_reply": true}).to_string()); }
     let resp = http_client().post(format!("{base}/bot{token}/{method}")).multipart(form).send()?;
@@ -320,6 +324,50 @@ pub fn build_user_prompt(msg: &Value, saved_path: Option<&str>) -> String {
 }
 
 fn is_photo(path: &str) -> bool { let l = path.to_ascii_lowercase(); l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".png") || l.ends_with(".webp") }
+
+fn is_sendable_photo(path: &str) -> bool {
+    is_photo(path) && !(path.to_ascii_lowercase().ends_with(".png") && fs::read(path).is_ok_and(|b| png_has_transparency(&b)))
+}
+
+/// Streaming O(width) PNG alpha check: opaque RGBA screenshots stay photo albums while transparent PNGs send via `sendDocument`.
+pub fn png_has_transparency(bytes: &[u8]) -> bool {
+    use std::io::Read;
+    if bytes.len() < 33 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" { return false; }
+    let (mut pos, mut w, mut h, mut depth, mut ctype, mut interlace, mut idat) = (8usize, 0u32, 0u32, 0u8, 0u8, 0u8, Vec::new());
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let Some(end) = (pos + 8).checked_add(len).filter(|&e| e + 4 <= bytes.len()) else { break };
+        let data = &bytes[pos + 8..end];
+        match &bytes[pos + 4..pos + 8] {
+            b"IHDR" if len >= 13 => { w = u32::from_be_bytes(data[0..4].try_into().unwrap()); h = u32::from_be_bytes(data[4..8].try_into().unwrap()); depth = data[8]; ctype = data[9]; interlace = data[12]; }
+            b"tRNS" if (ctype == 3 && data.iter().any(|&a| a < 250)) || (matches!(ctype, 0 | 2) && !data.is_empty()) => return true,
+            b"IDAT" if matches!(ctype, 4 | 6) => idat.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = end + 4;
+    }
+    if !matches!(ctype, 4 | 6) || w == 0 || h == 0 || w > 16_384 || h > 16_384 { return false; }
+    if interlace != 0 { return true; }
+    let (ch, bd) = match (ctype, depth) { (4, 8) => (2, 1), (4, 16) => (2, 2), (6, 8) => (4, 1), (6, 16) => (4, 2), _ => return false };
+    let (bpp, row_bytes) = (ch * bd, (w as usize).saturating_mul(ch * bd));
+    let (mut dec, mut prev, mut curr, mut flt) = (flate2::read::ZlibDecoder::new(idat.as_slice()), vec![0u8; row_bytes], vec![0u8; row_bytes], [0u8; 1]);
+    for _ in 0..h {
+        if dec.read_exact(&mut flt).is_err() || dec.read_exact(&mut curr).is_err() { return false; }
+        for i in 0..row_bytes {
+            let (a, b, c) = (if i >= bpp { curr[i - bpp] } else { 0 }, prev[i], if i >= bpp { prev[i - bpp] } else { 0 });
+            let add = match flt[0] {
+                0 => 0, 1 => a, 2 => b, 3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                4 => { let (ai, bi, ci) = (i32::from(a), i32::from(b), i32::from(c)); let p = ai + bi - ci; let (pa, pb, pc) = ((p - ai).abs(), (p - bi).abs(), (p - ci).abs()); if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c } }
+                _ => return false,
+            };
+            curr[i] = curr[i].wrapping_add(add);
+        }
+        if curr.chunks_exact(bpp).any(|px| px[bpp - bd] < 250) { return true; }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    false
+}
 
 fn clean_filename(path: &str) -> String {
     let name = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("file");
@@ -411,6 +459,55 @@ mod tests {
     fn build_user_prompt_includes_quote_and_attachment() {
         let p = build_user_prompt(&json!({"text": "123456", "reply_to_message": {"text": "Enter verification code"}}), Some("/tmp/resume.pdf"));
         assert!(p.contains("[Replying to:") && p.contains("123456") && p.contains("/tmp/resume.pdf"));
+    }
+
+    fn make_test_png(color_type: u8, rgba_or_rgb_pixels: &[u8], trns: Option<&[u8]>) -> Vec<u8> {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        if let Some(t) = trns { chunk(&mut png, b"tRNS", t); }
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&[0u8]).unwrap();
+        enc.write_all(rgba_or_rgb_pixels).unwrap();
+        let compressed = enc.finish().unwrap();
+        chunk(&mut png, b"IDAT", &compressed);
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn detects_transparent_pngs_without_misclassifying_opaque_rgba() {
+        let opaque_rgb = make_test_png(2, &[255, 0, 0, 0, 255, 0], None);
+        assert!(!png_has_transparency(&opaque_rgb));
+
+        let opaque_rgba = make_test_png(6, &[255, 0, 0, 255, 0, 255, 0, 255], None);
+        assert!(!png_has_transparency(&opaque_rgba));
+
+        let transparent_rgba = make_test_png(6, &[255, 0, 0, 255, 0, 255, 0, 0], None);
+        assert!(png_has_transparency(&transparent_rgba));
+
+        let trns_palette = make_test_png(3, &[0, 1], Some(&[0, 255]));
+        assert!(png_has_transparency(&trns_palette));
+
+        let dir = std::env::temp_dir().join(format!("yh-png-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let (p_op, p_tr) = (dir.join("opaque.png"), dir.join("cutout.png"));
+        fs::write(&p_op, &opaque_rgba).unwrap();
+        fs::write(&p_tr, &transparent_rgba).unwrap();
+        assert!(is_sendable_photo(&p_op.display().to_string()));
+        assert!(!is_sendable_photo(&p_tr.display().to_string()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

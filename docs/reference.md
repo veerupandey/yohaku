@@ -27,7 +27,7 @@ yohaku secret set workday_pass      # Hidden prompt -> OS keychain / vault
 yohaku secret list                  # Lists YOHAKU_SECRET_* names only (never values)
 yohaku secret delete workday_pass   # Remove stored secret
 yohaku handoff secret workday_pass  # 1-time mobile link (Tailscale -> cloudflared -> localhost)
-yohaku handoff browser              # 1-time live browser view for passkeys / SSO / 2FA
+yohaku handoff browser [filter]     # 1-time live browser view (click/drag/scroll/tab switcher) for CAPTCHA / SSO / 2FA
 ```
 
 ## Always-On Background Service
@@ -93,4 +93,4 @@ Each session lives in `~/.local/share/yohaku/sessions/<session>/` (`%LOCALAPPDAT
 | `../sessions/` | `YOHAKU_SESSIONS` | All past sessions (searchable via shell) |
 | `../chrome-profile/` | `YOHAKU_CHROME_PROFILE` | Persistent signed-in Chrome profile |
 | `inbox/` | `YOHAKU_INBOX` | Incoming Telegram/CLI attachments |
-| `outbox/` | `YOHAKU_OUTBOX` | Files placed here are delivered automatically with your reply |
+| `outbox/` | `YOHAKU_OUTBOX` | Files placed here are delivered automatically with your reply (transparent PNGs send as lossless documents on Telegram to preserve alpha) |
