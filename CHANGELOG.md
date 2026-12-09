@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.1
+
+Full-screen interactive browser handoffs for CAPTCHAs/SSO, alpha-preserving Telegram PNG delivery, and lean daemon cleanup (~3.27k prod LOC).
+
+- **Full-screen, interactive live browser handoffs (`src/handoff.rs`)**:
+  - Tab filtering (`yohaku handoff browser [filter]`), `/json/activate` + `Page.bringToFront`, and a live `<select>` tab switcher in the toolbar (`GET /tabs`, `POST /tab`).
+  - Pixel-exact visual-viewport framing (`Page.captureScreenshot` with `clip` at `scale: 1`, streamed as raw `image/jpeg`), edge-to-edge full-screen auto-sizing via `Emulation.setDeviceMetricsOverride` (mobile-aware and cleanly cleared on **Done — Hand Back**), and a `⛶` fullscreen toggle.
+  - Full input forwarding for CAPTCHAs and modals: `mouseMoved` + `mousePressed`/`mouseReleased` (`buttons` bitmask) for clicks, press-and-hold, and slider drags; `mouseWheel` scrolling for trackpad/wheel and mobile touch swipes; a mobile `Drag` toggle; direct desktop keyboard + paste forwarding; serialized `/input` queue to prevent fast-click reordering over tunnels; and automatic CDP reconnect on navigation/disconnect.
+- **Alpha-preserving Telegram PNG delivery (`src/telegram.rs`)**:
+  - Pure-Rust streaming `O(width)` PNG transparency check (`flate2` `rust_backend`, zero C deps, static musl compatible): transparent RGBA/tRNS PNGs in `$YOHAKU_OUTBOX` (such as Nano Banana 3 cutouts and decomposed layers) send losslessly via `sendDocument` while opaque PNGs remain native Telegram photo albums.
+- **Lean daemon cleanup (`src/daemon.rs`, `src/telegram.rs`)**:
+  - Removed 7 unused TCP IPC `Request` variants (`Sessions`, `Skills`, `Memory`, `Secrets`, `Cdp`, `Meter`, `Steer`); Telegram slash commands now call local helpers directly in-process.
+
 ## 0.4.0
 
 Leaner (~3.2k prod LOC), faster, Freehand-parity autonomous memory & context self-management, first-class parallel execution across tools/browsers/subagents/Telegram, Google Gemini support, and cross-platform static releases.
