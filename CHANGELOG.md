@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.2
+
+Native OpenAI-compatible SSE streaming, configurable reasoning effort, and direct workspace override for containerized/benchmark runs.
+
+- **Native OpenAI-compatible SSE streaming (`src/model.rs`, `src/session.rs`)**:
+  - Added `http_model_stream()` (`connect_timeout(30s)`, `tcp_keepalive(30s)`, `timeout(900s)`) and `post_compat_stream()` with `stream: true` and `stream_options.include_usage` to prevent 300s non-streaming connection stalls on long turns.
+  - Added `assemble_compat_sse()` to reassemble streamed `content`, indexed `tool_calls` arguments, `extra_content` (such as Google `thought_signature`), `finish_reason`, and `usage`, with automatic plain-JSON fallback (`YOHAKU_NO_STREAM=1` opt-out) and 3-attempt transient retries (`408|429|500|502|503|504|520|522|524`).
+- **Reasoning effort support (`src/model.rs`)**:
+  - `call_compat()` now forwards `reasoning_effort` when `YOHAKU_REASONING_EFFORT` is set (and not `"default"`).
+- **Native workspace override (`src/session.rs`)**:
+  - `SessionPaths::from_root` now honors `YOHAKU_WORKSPACE` so headless and containerized runs execute directly in the target directory (e.g. `/app` or `/testbed`) without workspace symlinks.
+
 ## 0.4.1
 
 Full-screen interactive browser handoffs for CAPTCHAs/SSO, alpha-preserving Telegram PNG delivery, and lean daemon cleanup (~3.27k prod LOC).

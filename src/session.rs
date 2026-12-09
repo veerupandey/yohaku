@@ -19,11 +19,15 @@ pub struct SessionPaths {
 
 impl SessionPaths {
     pub fn from_root(state_dir: &Path, session_id: &str) -> Self {
+        Self::from_root_with_workspace(state_dir, session_id, env_str("YOHAKU_WORKSPACE").map(PathBuf::from))
+    }
+
+    pub fn from_root_with_workspace(state_dir: &Path, session_id: &str, workspace_override: Option<PathBuf>) -> Self {
         let (safe_id, sessions_dir) = (sanitize_session_id(session_id), state_dir.join("sessions"));
         let session_dir = sessions_dir.join(&safe_id);
         Self {
             root: state_dir.to_path_buf(), session_id: safe_id, sessions_dir,
-            skills_dir: state_dir.join("skills"), workspace: session_dir.join("workspace"),
+            skills_dir: state_dir.join("skills"), workspace: workspace_override.unwrap_or_else(|| session_dir.join("workspace")),
             history: session_dir.join("history.json"), memory: session_dir.join("memory.md"),
             global_memory: state_dir.join("memory.md"), memory_dir: state_dir.join("memory"),
             inbox: session_dir.join("inbox"), outbox: session_dir.join("outbox"),
@@ -174,7 +178,8 @@ pub fn ceil_char_boundary(s: &str, mut i: usize) -> usize { i = i.min(s.len()); 
 
 pub fn http_client() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| Client::builder().timeout(Duration::from_secs(45)).user_agent(format!("yohaku/{}", env!("CARGO_PKG_VERSION"))).build().expect("http")) }
 pub fn http_fast() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| Client::builder().timeout(Duration::from_secs(4)).build().expect("http_fast")) }
-pub fn http_model() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| Client::builder().timeout(Duration::from_secs(300)).build().expect("http_model")) }
+pub fn http_model() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| Client::builder().timeout(Duration::from_secs(300)).user_agent(format!("yohaku/{}", env!("CARGO_PKG_VERSION"))).build().expect("http_model")) }
+pub fn http_model_stream() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| Client::builder().connect_timeout(Duration::from_secs(30)).tcp_keepalive(Duration::from_secs(30)).timeout(Duration::from_secs(900)).user_agent(format!("yohaku/{}", env!("CARGO_PKG_VERSION"))).build().expect("http_model_stream")) }
 
 #[cfg(test)]
 mod tests {
@@ -207,5 +212,15 @@ mod tests {
         assert!((m.estimated_cost_usd - 1.75).abs() < 1e-6);
         let s2 = m.summary_line_with_window(272_000, 452);
         assert!(s2.contains("long-ctx-2x") && s2.contains("msgs=452"));
+    }
+
+    #[test]
+    fn workspace_override_replaces_default_session_workspace() {
+        let dir = std::env::temp_dir().join(format!("yh-ws-{}", uuid::Uuid::new_v4().simple()));
+        let custom = dir.join("app");
+        let paths = SessionPaths::from_root_with_workspace(&dir, "bench", Some(custom.clone()));
+        assert_eq!(paths.workspace, custom);
+        assert_eq!(paths.history, dir.join("sessions/bench/history.json"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,10 +1,10 @@
-use crate::session::{env_str, http_model};
+use crate::session::{env_str, http_model, http_model_stream};
 use anyhow::{bail, ensure, Context, Result};
 use base64::Engine;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fmt, fs, path::Path, thread, time::{Duration, Instant}};
+use std::{collections::BTreeMap, fmt, fs, io::{BufRead, BufReader}, path::Path, thread, time::{Duration, Instant}};
 
 const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -121,10 +121,65 @@ impl ModelClient {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("model HTTP request failed")))
     }
 
+    fn post_compat_stream(&self, body: &Value) -> Result<Value> {
+        let mut last_err = None;
+        for attempt in 1..=3u32 {
+            let mut req = http_model_stream()
+                .post(&self.config.url)
+                .header("Accept", "text/event-stream, application/json")
+                .json(body);
+            if !self.config.api_key.is_empty() { req = req.bearer_auth(&self.config.api_key); }
+            match req.send() {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let is_sse = resp.headers().get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+                    if status.is_success() {
+                        let parsed = if is_sse {
+                            assemble_compat_sse(BufReader::new(resp))
+                        } else {
+                            let text = resp.text().unwrap_or_default();
+                            serde_json::from_str(&text).with_context(|| format!("invalid model JSON: {}", &text[..text.len().min(300)]))
+                        };
+                        match parsed {
+                            Ok(val) => return Ok(val),
+                            Err(err) if attempt < 3 => { last_err = Some(err); }
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        let text = resp.text().unwrap_or_default();
+                        let err: anyhow::Error = ModelApiError { status: status.as_u16(), body: text }.into();
+                        if !matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 520 | 522 | 524) || attempt == 3 { return Err(err); }
+                        last_err = Some(err);
+                    }
+                }
+                Err(err) => { if attempt == 3 { return Err(err).context("model HTTP stream request failed"); } last_err = Some(err.into()); }
+            }
+            thread::sleep(Duration::from_secs(u64::from(attempt)));
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("model HTTP stream request failed")))
+    }
+
     fn call_compat(&self, system: &str, history: &[Value]) -> Result<ModelReply> {
         let mut messages = vec![json!({"role": "system", "content": system})];
         messages.extend(history.iter().map(to_compat_msg));
-        let p = self.post_json(&json!({"model": self.config.model, "messages": messages, "tools": [{"type": "function", "function": {"name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}}]}), false)?;
+        let use_stream = env_str("YOHAKU_NO_STREAM").as_deref() != Some("1");
+        let mut body = json!({
+            "model": self.config.model,
+            "messages": messages,
+            "tools": [{"type": "function", "function": {"name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}}],
+        });
+        if let Some(effort) = env_str("YOHAKU_REASONING_EFFORT").filter(|e| e != "default") {
+            body["reasoning_effort"] = json!(effort);
+        }
+        let p = if use_stream {
+            body["stream"] = json!(true);
+            body["stream_options"] = json!({"include_usage": true});
+            self.post_compat_stream(&body)?
+        } else {
+            self.post_json(&body, false)?
+        };
         let msg = &p["choices"].get(0).context("missing choices[0]")?["message"];
         let (mut calls, mut reasoning) = (Vec::new(), Vec::new());
         for c in msg["tool_calls"].as_array().into_iter().flatten() {
@@ -173,6 +228,54 @@ impl ModelClient {
         let (input, cached) = (p["usage"]["input_tokens"].as_u64().unwrap_or(0), p["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0));
         Ok(ModelReply { text: text.join("\n"), tool_calls: calls, reasoning, usage: Usage { input_tokens: input + cached, cached_tokens: cached, output_tokens: p["usage"]["output_tokens"].as_u64().unwrap_or(0), duration_ms: 0 } })
     }
+}
+
+fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
+    let mut line = String::new();
+    let mut content = String::new();
+    let mut role = String::from("assistant");
+    let mut finish_reason: Option<String> = None;
+    let mut usage: Option<Value> = None;
+    let mut saw_done = false;
+    // index -> (id, name, arguments, extra_content)
+    let mut tool_calls: BTreeMap<usize, (String, String, String, Option<Value>)> = BTreeMap::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).context("read SSE chunk")?;
+        if n == 0 { break; }
+        let trimmed = line.trim();
+        let Some(payload) = trimmed.strip_prefix("data:").map(str::trim) else { continue };
+        if payload == "[DONE]" { saw_done = true; break; }
+        let Ok(chunk) = serde_json::from_str::<Value>(payload) else { continue };
+        if !chunk["usage"].is_null() { usage = Some(chunk["usage"].clone()); }
+        let Some(c0) = chunk["choices"].as_array().and_then(|a| a.first()) else { continue };
+        if let Some(fr) = c0["finish_reason"].as_str() { finish_reason = Some(fr.to_owned()); }
+        let delta = &c0["delta"];
+        if let Some(r) = delta["role"].as_str() { role = r.to_owned(); }
+        if let Some(t) = delta["content"].as_str() { content.push_str(t); }
+        for tc in delta["tool_calls"].as_array().into_iter().flatten() {
+            let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+            let entry = tool_calls.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new(), None));
+            if let Some(id) = tc["id"].as_str().filter(|s| !s.is_empty()) { entry.0 = id.to_owned(); }
+            if let Some(name) = tc["function"]["name"].as_str() { entry.1.push_str(name); }
+            if let Some(args) = tc["function"]["arguments"].as_str() { entry.2.push_str(args); }
+            if !tc["extra_content"].is_null() { entry.3 = Some(tc["extra_content"].clone()); }
+        }
+    }
+
+    ensure!(saw_done || finish_reason.is_some() || !content.is_empty() || !tool_calls.is_empty(), "empty or truncated SSE stream");
+    let mut msg = json!({"role": role, "content": content});
+    if !tool_calls.is_empty() {
+        msg["tool_calls"] = json!(tool_calls.into_values().map(|(id, name, args, extra)| {
+            let mut obj = json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}});
+            if let Some(ec) = extra { obj["extra_content"] = ec; }
+            obj
+        }).collect::<Vec<_>>());
+    }
+    let mut out = json!({"choices": [{"index": 0, "message": msg, "finish_reason": finish_reason.unwrap_or_else(|| "stop".into())}]});
+    if let Some(u) = usage { out["usage"] = u; }
+    Ok(out)
 }
 
 fn bash_schema() -> Value { json!({"type": "object", "properties": {"command": {"type": "string"}, "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600}}, "required": ["command"], "additionalProperties": false}) }
@@ -325,5 +428,24 @@ mod tests {
         assert!(gem.url.contains("generativelanguage.googleapis.com"));
         let wire = to_compat_msg(&json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "ls"}}], "reasoning": [{"call_id": "c1", "thought_signature": "sig_gem_1"}]}));
         assert_eq!(wire["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "sig_gem_1");
+    }
+
+    #[test]
+    fn assembles_compat_sse_stream() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Running \"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cmd\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"echo hi\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":18,\"prompt_tokens_details\":{\"cached_tokens\":64}}}\n\n",
+            "data: [DONE]\n"
+        );
+        let assembled = assemble_compat_sse(std::io::Cursor::new(sse)).unwrap();
+        let msg = &assembled["choices"][0]["message"];
+        assert_eq!(msg["content"], "Running cmd");
+        assert_eq!(msg["tool_calls"][0]["id"], "call_1");
+        assert_eq!(msg["tool_calls"][0]["function"]["name"], "bash");
+        assert_eq!(msg["tool_calls"][0]["function"]["arguments"], "{\"command\":\"echo hi\"}");
+        assert_eq!(assembled["usage"]["prompt_tokens"], 120);
+        assert_eq!(assembled["usage"]["prompt_tokens_details"]["cached_tokens"], 64);
     }
 }
