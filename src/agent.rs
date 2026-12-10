@@ -87,6 +87,7 @@ pub fn run_turn(
     let ctx_window = memory::context_window_for_model(model.model_name());
     let mut edited_pending = false;
     let mut overflow_trims = 0u8;
+    let mut trunc_retries = 0u8;
     let mut in_turn_reasoning: HashMap<String, Vec<Value>> = HashMap::new();
 
     for round in 0..options.max_rounds {
@@ -161,6 +162,20 @@ pub fn run_turn(
         meter.record_model_call(reply.usage.input_tokens, reply.usage.cached_tokens, reply.usage.output_tokens, reply.usage.duration_ms);
 
         if reply.tool_calls.is_empty() {
+            if reply.truncated && trunc_retries < 3 {
+                trunc_retries += 1;
+                if !reply.text.trim().is_empty() {
+                    let partial = json!({"role": "assistant", "content": secrets::redact(&reply.text, &secret_map)});
+                    history.push(partial.clone());
+                    last_good_history.push(partial);
+                }
+                let signal = json!({"role": "user", "content": "[truncated: max_tokens]"});
+                history.push(signal.clone());
+                last_good_history.push(signal);
+                paths.save_history(&history)?;
+                paths.save_meter(&meter)?;
+                continue;
+            }
             let final_text = if reply.text.trim().is_empty() { "Done.".into() } else { secrets::redact(&reply.text, &secret_map) };
             history.push(json!({"role": "assistant", "content": final_text}));
             paths.save_history(&history)?;
@@ -172,6 +187,7 @@ pub fn run_turn(
             let files = paths.drain_outbox()?.into_iter().map(|p| p.display().to_string()).collect();
             return Ok(TurnOutput { session: paths.session_id.clone(), reply: final_text, files, meter, cancelled: false });
         }
+        trunc_retries = 0;
 
         if !reply.reasoning.is_empty() {
             in_turn_reasoning.insert(reply.tool_calls[0].id.clone(), reply.reasoning);
@@ -597,6 +613,40 @@ mod tests {
             .find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_owned();
         assert!(tool_msg.contains("[meter]") && tool_msg.contains("msgs="), "missing meter/msgs: {tool_msg}");
         assert!(!tool_msg.contains("ctx=200k/272k"), "expected scaled-down context estimate, got: {tool_msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn continues_on_truncated_reply_and_replays_compat_reasoning_content() {
+        use crate::model::{Protocol, ProviderConfig};
+
+        let dir = std::env::temp_dir().join(format!("yh-nudge-{}", uuid::Uuid::new_v4().simple()));
+        let paths = SessionPaths::from_root(&dir, "nudge");
+        paths.ensure_dirs().unwrap();
+
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap2 = captured.clone();
+        let url = spawn_seq_mock(move |step, req| {
+            cap2.lock().unwrap().push(req);
+            match step {
+                0 => (200, json!({"choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "length"}], "usage": {"prompt_tokens": 50, "completion_tokens": 100}})),
+                1 => (200, json!({"choices": [{"message": {"role": "assistant", "content": "", "reasoning_content": "deep_cot_step", "tool_calls": [{"id": "c_nudge", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo ok\"}"}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 80, "completion_tokens": 25}})),
+                _ => (200, json!({"choices": [{"message": {"role": "assistant", "content": "RECOVERED_AFTER_NUDGE"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 110, "completion_tokens": 10}})),
+            }
+        });
+
+        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "deepseek/deepseek-v4.1-flash".into() }).unwrap();
+        let out = run_turn(&model, &paths, &AgentOptions::default(), "solve task", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        assert_eq!(out.reply, "RECOVERED_AFTER_NUDGE");
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        let req3 = serde_json::to_string(&reqs[2]).unwrap();
+        assert!(req3.contains("deep_cot_step"), "expected in-turn reasoning_content replay in step 2: {req3}");
+
+        let on_disk = fs::read_to_string(&paths.history).unwrap();
+        assert!(!on_disk.contains("deep_cot_step"), "reasoning_content must not pollute history.json");
+        assert!(on_disk.contains("[truncated: max_tokens]"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

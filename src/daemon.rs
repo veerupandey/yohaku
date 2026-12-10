@@ -310,7 +310,7 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
             let mut provider = shared.provider.clone();
             if let Some(m) = model_ov.as_deref().map(str::trim).filter(|s| !s.is_empty()) { provider.model = m.to_owned(); }
             let mut opts = shared.options.clone();
-            if let Some(cap) = max_rounds { opts.max_rounds = cap.clamp(1, 200); }
+            if let Some(cap) = max_rounds { opts.max_rounds = cap.clamp(1, 1000); }
             let effective_text = if clean_parent.is_some() {
                 format!("[Subagent worker: complete your task directly in bash; do NOT spawn nested `yohaku chat` subagents, and do NOT modify `$YOHAKU_GLOBAL_MEMORY`, `$YOHAKU_MEMORY_DIR`, or `$YOHAKU_SKILLS`—return findings to your parent.]\n{text}")
             } else {

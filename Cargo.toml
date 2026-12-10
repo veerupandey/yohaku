@@ -1,6 +1,6 @@
 [package]
 name = "yohaku"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 license = "MIT"
 description = "A lean autonomous host agent for macOS, Linux, and Windows"

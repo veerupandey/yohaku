@@ -192,7 +192,7 @@ fn run_chat(state_dir: &Path, session_name: &str, prompt: Option<String>, images
         Some((p.model.clone(), ModelClient::new(p)?))
     } else { None };
     let mut local_opts = options.clone();
-    if let Some(cap) = max_rounds { local_opts.max_rounds = cap.clamp(1, 200); }
+    if let Some(cap) = max_rounds { local_opts.max_rounds = cap.clamp(1, 1000); }
     let paths = SessionPaths::from_root(state_dir, session_name);
     paths.ensure_dirs()?;
     let parent_session = session::env_str("YOHAKU_SESSION").map(|s| session::sanitize_session_id(&s)).filter(|p| p != &paths.session_id);

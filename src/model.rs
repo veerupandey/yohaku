@@ -80,7 +80,7 @@ pub struct ToolCall { pub id: String, pub name: String, pub arguments: Value }
 #[derive(Debug, Clone, Default)]
 pub struct Usage { pub input_tokens: u64, pub cached_tokens: u64, pub output_tokens: u64, pub duration_ms: u64 }
 #[derive(Debug, Clone)]
-pub struct ModelReply { pub text: String, pub tool_calls: Vec<ToolCall>, pub reasoning: Vec<Value>, pub usage: Usage }
+pub struct ModelReply { pub text: String, pub tool_calls: Vec<ToolCall>, pub reasoning: Vec<Value>, pub usage: Usage, pub truncated: bool }
 pub struct ModelClient { config: ProviderConfig, http: &'static Client }
 
 impl ModelClient {
@@ -181,7 +181,11 @@ impl ModelClient {
             self.post_json(&body, false)?
         };
         let msg = &p["choices"].get(0).context("missing choices[0]")?["message"];
+        let truncated = p["choices"].get(0).and_then(|c| c["finish_reason"].as_str()) == Some("length");
         let (mut calls, mut reasoning) = (Vec::new(), Vec::new());
+        if let Some(rc) = msg["reasoning_content"].as_str().or_else(|| msg["reasoning"].as_str()).filter(|s| !s.is_empty()) {
+            reasoning.push(json!({"reasoning_content": rc}));
+        }
         for c in msg["tool_calls"].as_array().into_iter().flatten() {
             let id = str_or_uuid(&c["id"]);
             if let Some(sig) = c["extra_content"]["google"]["thought_signature"].as_str() { reasoning.push(json!({"call_id": id, "thought_signature": sig})); }
@@ -190,6 +194,7 @@ impl ModelClient {
         Ok(ModelReply {
             text: msg["content"].as_str().unwrap_or("").into(), tool_calls: calls, reasoning,
             usage: Usage { input_tokens: p["usage"]["prompt_tokens"].as_u64().unwrap_or(0), cached_tokens: p["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0), output_tokens: p["usage"]["completion_tokens"].as_u64().unwrap_or(0), duration_ms: 0 },
+            truncated,
         })
     }
 
@@ -209,6 +214,7 @@ impl ModelClient {
         Ok(ModelReply {
             text: text.join("\n"), tool_calls: calls, reasoning,
             usage: Usage { input_tokens: p["usage"]["input_tokens"].as_u64().unwrap_or(0), cached_tokens: p["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0), output_tokens: p["usage"]["output_tokens"].as_u64().unwrap_or(0), duration_ms: 0 },
+            truncated: p["status"].as_str() == Some("incomplete"),
         })
     }
 
@@ -226,13 +232,14 @@ impl ModelClient {
             }
         }
         let (input, cached) = (p["usage"]["input_tokens"].as_u64().unwrap_or(0), p["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0));
-        Ok(ModelReply { text: text.join("\n"), tool_calls: calls, reasoning, usage: Usage { input_tokens: input + cached, cached_tokens: cached, output_tokens: p["usage"]["output_tokens"].as_u64().unwrap_or(0), duration_ms: 0 } })
+        Ok(ModelReply { text: text.join("\n"), tool_calls: calls, reasoning, usage: Usage { input_tokens: input + cached, cached_tokens: cached, output_tokens: p["usage"]["output_tokens"].as_u64().unwrap_or(0), duration_ms: 0 }, truncated: p["stop_reason"].as_str() == Some("max_tokens") })
     }
 }
 
 fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
     let mut line = String::new();
     let mut content = String::new();
+    let mut reasoning_content = String::new();
     let mut role = String::from("assistant");
     let mut finish_reason: Option<String> = None;
     let mut usage: Option<Value> = None;
@@ -254,6 +261,7 @@ fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
         let delta = &c0["delta"];
         if let Some(r) = delta["role"].as_str() { role = r.to_owned(); }
         if let Some(t) = delta["content"].as_str() { content.push_str(t); }
+        if let Some(rc) = delta["reasoning_content"].as_str().or_else(|| delta["reasoning"].as_str()) { reasoning_content.push_str(rc); }
         for tc in delta["tool_calls"].as_array().into_iter().flatten() {
             let idx = tc["index"].as_u64().unwrap_or(0) as usize;
             let entry = tool_calls.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new(), None));
@@ -264,8 +272,9 @@ fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
         }
     }
 
-    ensure!(saw_done || finish_reason.is_some() || !content.is_empty() || !tool_calls.is_empty(), "empty or truncated SSE stream");
+    ensure!(saw_done || finish_reason.is_some() || !content.is_empty() || !tool_calls.is_empty() || !reasoning_content.is_empty(), "empty or truncated SSE stream");
     let mut msg = json!({"role": role, "content": content});
+    if !reasoning_content.is_empty() { msg["reasoning_content"] = json!(reasoning_content); }
     if !tool_calls.is_empty() {
         msg["tool_calls"] = json!(tool_calls.into_values().map(|(id, name, args, extra)| {
             let mut obj = json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}});
@@ -348,6 +357,9 @@ fn to_compat_msg(msg: &Value) -> Value {
         },
         Some("assistant") => {
             let mut out = json!({"role": "assistant", "content": msg["content"].as_str().filter(|s| !s.is_empty())});
+            if let Some(rc) = msg["reasoning"].as_array().and_then(|a| a.iter().find_map(|r| r["reasoning_content"].as_str())) {
+                out["reasoning_content"] = json!(rc);
+            }
             if let Some(calls) = msg["tool_calls"].as_array().filter(|a| !a.is_empty()) {
                 let sigs = msg["reasoning"].as_array();
                 out["tool_calls"] = json!(calls.iter().map(|c| {
@@ -426,14 +438,16 @@ mod tests {
         let gem = ProviderConfig::from_lookup(|k| (k == "GEMINI_API_KEY").then(|| "AIza-t".into())).unwrap();
         assert_eq!((gem.protocol, gem.model.as_str()), (Protocol::OpenAiCompat, "gemini-4-hydrogen"));
         assert!(gem.url.contains("generativelanguage.googleapis.com"));
-        let wire = to_compat_msg(&json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "ls"}}], "reasoning": [{"call_id": "c1", "thought_signature": "sig_gem_1"}]}));
+        let wire = to_compat_msg(&json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "ls"}}], "reasoning": [{"reasoning_content": "step 1"}, {"call_id": "c1", "thought_signature": "sig_gem_1"}]}));
+        assert_eq!(wire["reasoning_content"], "step 1");
         assert_eq!(wire["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "sig_gem_1");
     }
 
     #[test]
     fn assembles_compat_sse_stream() {
         let sse = concat!(
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Running \"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"think \"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"more\",\"content\":\"Running \"}}]}\n\n",
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cmd\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n",
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"echo hi\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":18,\"prompt_tokens_details\":{\"cached_tokens\":64}}}\n\n",
@@ -441,6 +455,7 @@ mod tests {
         );
         let assembled = assemble_compat_sse(std::io::Cursor::new(sse)).unwrap();
         let msg = &assembled["choices"][0]["message"];
+        assert_eq!(msg["reasoning_content"], "think more");
         assert_eq!(msg["content"], "Running cmd");
         assert_eq!(msg["tool_calls"][0]["id"], "call_1");
         assert_eq!(msg["tool_calls"][0]["function"]["name"], "bash");

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.3
+
+In-turn `reasoning_content` replay for OpenAI-compatible thinking models, minimal truncation continuation, and a 1000-round cap.
+
+- **In-turn `reasoning_content` replay (`src/model.rs`)**:
+  - `assemble_compat_sse()` captures `delta.reasoning_content` (or `delta.reasoning`) and `to_compat_msg()` replays it in memory across tool rounds within the turn without polluting `history.json`.
+- **Minimal truncation continuation (`src/model.rs`, `src/agent.rs`)**:
+  - `ModelReply.truncated` tracks `finish_reason == "length"` (`openai_compat`), `status == "incomplete"` (OpenAI Responses), and `stop_reason == "max_tokens"` (Anthropic). When truncated with no tool calls, `run_turn()` appends `[truncated: max_tokens]` (up to 3 times) instead of prematurely exiting.
+- **1000-round cap (`src/main.rs`, `src/daemon.rs`)**:
+  - Raised the `--max-rounds` ceiling from `200` to `1000`.
+
 ## 0.4.2
 
 Native OpenAI-compatible SSE streaming, configurable reasoning effort, and direct workspace override for containerized/benchmark runs.
