@@ -121,7 +121,7 @@ impl ModelClient {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("model HTTP request failed")))
     }
 
-    fn post_compat_stream(&self, body: &Value) -> Result<Value> {
+    fn post_stream(&self, body: &Value, assemble: fn(BufReader<reqwest::blocking::Response>) -> Result<Value>) -> Result<Value> {
         let mut last_err = None;
         for attempt in 1..=3u32 {
             let mut req = http_model_stream()
@@ -137,7 +137,7 @@ impl ModelClient {
                         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
                     if status.is_success() {
                         let parsed = if is_sse {
-                            assemble_compat_sse(BufReader::new(resp))
+                            assemble(BufReader::new(resp))
                         } else {
                             let text = resp.text().unwrap_or_default();
                             serde_json::from_str(&text).with_context(|| format!("invalid model JSON: {}", &text[..text.len().min(300)]))
@@ -176,7 +176,7 @@ impl ModelClient {
         let p = if use_stream {
             body["stream"] = json!(true);
             body["stream_options"] = json!({"include_usage": true});
-            self.post_compat_stream(&body)?
+            self.post_stream(&body, assemble_compat_sse)?
         } else {
             self.post_json(&body, false)?
         };
@@ -201,7 +201,14 @@ impl ModelClient {
     fn call_responses(&self, session_id: &str, system: &str, history: &[Value]) -> Result<ModelReply> {
         let mut input = Vec::new();
         for msg in history { to_responses_items(msg, &mut input); }
-        let p = self.post_json(&json!({"model": self.config.model, "instructions": system, "prompt_cache_key": format!("yohaku-{session_id}"), "input": input, "tools": [{"type": "function", "name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}]}), false)?;
+        let mut body = json!({"model": self.config.model, "instructions": system, "prompt_cache_key": format!("yohaku-{session_id}"), "input": input, "tools": [{"type": "function", "name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}]});
+        if let Some(effort) = env_str("YOHAKU_REASONING_EFFORT").filter(|e| e != "default") { body["reasoning"] = json!({"effort": effort}); }
+        let p = if env_str("YOHAKU_NO_STREAM").as_deref() != Some("1") {
+            body["stream"] = json!(true);
+            self.post_stream(&body, assemble_responses_sse)?
+        } else {
+            self.post_json(&body, false)?
+        };
         let (mut text, mut calls, mut reasoning) = (Vec::new(), Vec::new(), Vec::new());
         for item in p["output"].as_array().into_iter().flatten() {
             match item["type"].as_str() {
@@ -243,7 +250,6 @@ fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
     let mut role = String::from("assistant");
     let mut finish_reason: Option<String> = None;
     let mut usage: Option<Value> = None;
-    let mut saw_done = false;
     // index -> (id, name, arguments, extra_content)
     let mut tool_calls: BTreeMap<usize, (String, String, String, Option<Value>)> = BTreeMap::new();
 
@@ -253,8 +259,9 @@ fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
         if n == 0 { break; }
         let trimmed = line.trim();
         let Some(payload) = trimmed.strip_prefix("data:").map(str::trim) else { continue };
-        if payload == "[DONE]" { saw_done = true; break; }
+        if payload == "[DONE]" { break; }
         let Ok(chunk) = serde_json::from_str::<Value>(payload) else { continue };
+        if !chunk["error"].is_null() { bail!("compat stream error: {}", chunk["error"]); }
         if !chunk["usage"].is_null() { usage = Some(chunk["usage"].clone()); }
         let Some(c0) = chunk["choices"].as_array().and_then(|a| a.first()) else { continue };
         if let Some(fr) = c0["finish_reason"].as_str() { finish_reason = Some(fr.to_owned()); }
@@ -272,7 +279,7 @@ fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
         }
     }
 
-    ensure!(saw_done || finish_reason.is_some() || !content.is_empty() || !tool_calls.is_empty() || !reasoning_content.is_empty(), "empty or truncated SSE stream");
+    ensure!(!content.trim().is_empty() || !tool_calls.is_empty() || finish_reason.as_deref() == Some("length"), "empty or truncated SSE stream");
     let mut msg = json!({"role": role, "content": content});
     if !reasoning_content.is_empty() { msg["reasoning_content"] = json!(reasoning_content); }
     if !tool_calls.is_empty() {
@@ -285,6 +292,23 @@ fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
     let mut out = json!({"choices": [{"index": 0, "message": msg, "finish_reason": finish_reason.unwrap_or_else(|| "stop".into())}]});
     if let Some(u) = usage { out["usage"] = u; }
     Ok(out)
+}
+
+fn assemble_responses_sse<R: BufRead>(mut reader: R) -> Result<Value> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).context("read SSE chunk")? == 0 { break; }
+        let Some(payload) = line.trim().strip_prefix("data:").map(str::trim) else { continue };
+        let Ok(ev) = serde_json::from_str::<Value>(payload) else { continue };
+        match ev["type"].as_str() {
+            Some("response.completed" | "response.incomplete") if !ev["response"].is_null() => return Ok(ev["response"].clone()),
+            Some("response.failed") => bail!("responses stream failed: {}", ev["response"]["error"]),
+            Some("error") => bail!("responses stream error: {}", ev.get("error").filter(|v| !v.is_null()).unwrap_or(&ev)),
+            _ => {}
+        }
+    }
+    bail!("incomplete responses SSE stream")
 }
 
 fn bash_schema() -> Value { json!({"type": "object", "properties": {"command": {"type": "string"}, "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600}}, "required": ["command"], "additionalProperties": false}) }
@@ -462,5 +486,35 @@ mod tests {
         assert_eq!(msg["tool_calls"][0]["function"]["arguments"], "{\"command\":\"echo hi\"}");
         assert_eq!(assembled["usage"]["prompt_tokens"], 120);
         assert_eq!(assembled["usage"]["prompt_tokens_details"]["cached_tokens"], 64);
+
+        assert!(assemble_compat_sse(std::io::Cursor::new("data: [DONE]\n")).is_err());
+        assert!(assemble_compat_sse(std::io::Cursor::new("data: {\"error\":{\"message\":\"upstream drop\"}}\n\ndata: [DONE]\n")).is_err());
+        let len_only = assemble_compat_sse(std::io::Cursor::new("data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n")).unwrap();
+        assert_eq!(len_only["choices"][0]["finish_reason"], "length");
+    }
+
+    #[test]
+    fn assembles_responses_sse_stream() {
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}],\"usage\":{\"input_tokens\":80,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":32}}}}\n\n"
+        );
+        let completed = assemble_responses_sse(std::io::Cursor::new(sse)).unwrap();
+        assert_eq!(completed["output"][0]["content"][0]["text"], "hi");
+        assert_eq!(completed["usage"]["input_tokens"], 80);
+        assert_eq!(completed["usage"]["input_tokens_details"]["cached_tokens"], 32);
+
+        let incomplete = "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"output\":[]}}\n\n";
+        assert_eq!(assemble_responses_sse(std::io::Cursor::new(incomplete)).unwrap()["status"], "incomplete");
+
+        let failed = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\n\n";
+        assert!(assemble_responses_sse(std::io::Cursor::new(failed)).is_err());
+
+        let truncated = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
+        assert!(assemble_responses_sse(std::io::Cursor::new(truncated)).is_err());
     }
 }

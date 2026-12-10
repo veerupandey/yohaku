@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.4
+
+OpenAI Responses SSE streaming, configurable reasoning effort on Responses calls, and empty-SSE retry handling.
+
+- **OpenAI Responses SSE streaming & reasoning effort (`src/model.rs`)**:
+  - Generalized `post_stream()` across both `call_compat()` and `call_responses()`, added `assemble_responses_sse()` (`response.completed`, `response.incomplete`, `response.failed`, `error`), enabled `"stream": true` by default (opt-out via `YOHAKU_NO_STREAM=1`), and forwarded `"reasoning": {"effort": ...}` when `YOHAKU_REASONING_EFFORT` is set (and not `"default"`).
+- **Empty-SSE & in-stream error retry fix (`src/model.rs`)**:
+  - Tightened `assemble_compat_sse()` to surface mid-stream `chunk["error"]` payloads and reject empty `[DONE]` streams (requiring non-empty `content`, `tool_calls`, or `finish_reason == "length"`) so `post_stream()` retries instead of aborting mid-task as `"Done."`.
+
 ## 0.4.3
 
 In-turn `reasoning_content` replay for OpenAI-compatible thinking models, minimal truncation continuation, and a 1000-round cap.

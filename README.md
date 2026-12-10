@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/veerupandey/yohaku/releases/latest"><img src="https://img.shields.io/badge/release-v0.4.3-f59e0b?style=for-the-badge" alt="Release v0.4.3"></a>
+  <a href="https://github.com/veerupandey/yohaku/releases/latest"><img src="https://img.shields.io/badge/release-v0.4.4-f59e0b?style=for-the-badge" alt="Release v0.4.4"></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-10b981?style=for-the-badge" alt="macOS · Linux · Windows">
   <img src="https://img.shields.io/badge/runtime-Single%20Rust%20Binary-0ea5e9?style=for-the-badge" alt="Single Rust Binary">
   <a href="https://t.me/BotFather"><img src="https://img.shields.io/badge/interface-Telegram%20%2B%20CLI-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram + CLI"></a>
