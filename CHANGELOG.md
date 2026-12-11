@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.5
+
+Provider profiles, Codex OAuth, live `/model` switching, opt-in ATIF trajectory export, high-context 400 recovery, and configurable `YOHAKU_MAX_OUTPUT_TOKENS`.
+
+- **Provider profiles, Codex OAuth, and live `/model` switching**:
+  - Multi-profile provider configs, Codex OAuth authentication, and per-profile / live `/model` reasoning effort overrides (`@<effort>`).
+- **Opt-in ATIF `trajectory.json` export (`src/agent.rs`)**:
+  - `YOHAKU_ATIF_PATH` (and `AgentOptions.atif_path`) atomically writes Harbor-validated `ATIF-v1.6` trajectories with secret redaction after every round (zero overhead when unset).
+- **High-context generic HTTP 400 overflow recovery (`src/agent.rs`)**:
+  - Falls back to `archive_and_trim_history()` when routers return generic `400`/`422` rejections at high context (`>= 128k.min(ctx_window / 2)`).
+- **Optional `YOHAKU_MAX_OUTPUT_TOKENS` (`src/model.rs`)**:
+  - Configurable output token limit across `openai_compat`, `openai_responses` (non-Codex), and `anthropic` (defaulting to `8192` on Anthropic when unset).
+
 ## 0.4.4
 
 OpenAI Responses SSE streaming, configurable reasoning effort on Responses calls, and empty-SSE retry handling.

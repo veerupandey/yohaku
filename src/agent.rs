@@ -28,11 +28,12 @@ pub struct AgentOptions {
     pub chrome_data_dir: Option<PathBuf>,
     pub max_rounds: usize,
     pub steer_queue: Option<SteerQueue>,
+    pub atif_path: Option<PathBuf>,
 }
 
 impl Default for AgentOptions {
     fn default() -> Self {
-        Self { chrome_cdp: None, chrome_data_dir: None, max_rounds: 100, steer_queue: None }
+        Self { chrome_cdp: None, chrome_data_dir: None, max_rounds: 100, steer_queue: None, atif_path: None }
     }
 }
 
@@ -85,6 +86,15 @@ pub fn run_turn(
     let sys = prompt::system_prompt(paths, chrome.as_ref(), &global_mem, &session_mem, &memory_files, memory_omitted, &skills, &secret_names);
 
     let ctx_window = memory::context_window_for_model(model.model_name());
+    let atif_user = history.last().and_then(|m| m["content"].as_str()).unwrap_or("");
+    let mut atif = AtifWriter::new(
+        options.atif_path.clone().or_else(|| session::env_str("YOHAKU_ATIF_PATH").map(PathBuf::from)),
+        &paths.session_id,
+        model.model_name(),
+        &sys,
+        atif_user,
+        &meter,
+    );
     let mut edited_pending = false;
     let mut overflow_trims = 0u8;
     let mut trunc_retries = 0u8;
@@ -100,7 +110,9 @@ pub fn run_turn(
             let drained: Vec<SteerMessage> = q.lock().map(|mut g| g.drain(..).collect()).unwrap_or_default();
             if !drained.is_empty() {
                 for item in drained {
-                    let mut m = json!({"role": "user", "content": secrets::redact(&item.text, &secret_map)});
+                    let text = secrets::redact(&item.text, &secret_map);
+                    if let Some(w) = &mut atif { w.push_user(&text, &meter); }
+                    let mut m = json!({"role": "user", "content": text});
                     if !item.images.is_empty() { m["images"] = json!(item.images); }
                     history.push(m.clone());
                     // Keep last_good_history valid without absorbing unaccepted edits
@@ -144,7 +156,8 @@ pub fn run_turn(
                             paths.save_history(&history)?;
                             continue;
                         }
-                        if overflow_trims < 2 && api_err.is_context_overflow() && memory::archive_and_trim_history(paths, &mut history, &mut meter, &secret_map).unwrap_or(false) {
+                        let high_ctx_400 = api_err.is_transcript_rejection() && meter.last_context_tokens >= 128_000.min(ctx_window / 2);
+                        if overflow_trims < 2 && (api_err.is_context_overflow() || high_ctx_400) && memory::archive_and_trim_history(paths, &mut history, &mut meter, &secret_map).unwrap_or(false) {
                             overflow_trims += 1;
                             edited_pending = false;
                             in_turn_reasoning.clear();
@@ -162,10 +175,16 @@ pub fn run_turn(
         meter.record_model_call(reply.usage.input_tokens, reply.usage.cached_tokens, reply.usage.output_tokens, reply.usage.duration_ms);
 
         if reply.tool_calls.is_empty() {
+            let reason_txt = extract_reasoning_text(&reply.reasoning);
             if reply.truncated && trunc_retries < 3 {
                 trunc_retries += 1;
-                if !reply.text.trim().is_empty() {
-                    let partial = json!({"role": "assistant", "content": secrets::redact(&reply.text, &secret_map)});
+                let partial_text = if reply.text.trim().is_empty() { String::new() } else { secrets::redact(&reply.text, &secret_map) };
+                if let Some(w) = &mut atif {
+                    w.record_agent(&reply, reason_txt.as_deref(), &partial_text, None, &secret_map, &meter);
+                    w.push_user("[truncated: max_tokens]", &meter);
+                }
+                if !partial_text.is_empty() {
+                    let partial = json!({"role": "assistant", "content": partial_text});
                     history.push(partial.clone());
                     last_good_history.push(partial);
                 }
@@ -177,6 +196,7 @@ pub fn run_turn(
                 continue;
             }
             let final_text = if reply.text.trim().is_empty() { "Done.".into() } else { secrets::redact(&reply.text, &secret_map) };
+            if let Some(w) = &mut atif { w.record_agent(&reply, reason_txt.as_deref(), &final_text, None, &secret_map, &meter); }
             history.push(json!({"role": "assistant", "content": final_text}));
             paths.save_history(&history)?;
             if options.steer_queue.as_ref().is_some_and(|q| q.lock().ok().is_some_and(|g| !g.is_empty())) {
@@ -189,8 +209,9 @@ pub fn run_turn(
         }
         trunc_retries = 0;
 
+        let reason_txt = extract_reasoning_text(&reply.reasoning);
         if !reply.reasoning.is_empty() {
-            in_turn_reasoning.insert(reply.tool_calls[0].id.clone(), reply.reasoning);
+            in_turn_reasoning.insert(reply.tool_calls[0].id.clone(), reply.reasoning.clone());
         }
         let mut in_flight_assistant = json!({"role": "assistant", "content": reply.text, "tool_calls": reply.tool_calls});
         memory::redact_history_value(std::slice::from_mut(&mut in_flight_assistant), &secret_map);
@@ -216,6 +237,10 @@ pub fn run_turn(
         });
 
         meter.tool_calls += reply.tool_calls.len() as u64;
+        if let Some(w) = &mut atif {
+            let msg_text = secrets::redact(&reply.text, &secret_map);
+            w.record_agent(&reply, reason_txt.as_deref(), &msg_text, Some(&results), &secret_map, &meter);
+        }
 
         let (edit_note, extra_after) = adopt_history_edit(paths, &mut history, saved_hash, saved_bytes.len(), before_len, in_flight_assistant, &results, &secret_map, &mut edited_pending, &mut meter);
         paths.save_meter(&meter)?;
@@ -324,6 +349,78 @@ fn adopt_history_edit(
             (Some(format!("[harness] history.json edit was invalid ({err}); kept previous history.")), Vec::new())
         }
     }
+}
+
+struct AtifWriter { path: PathBuf, session_id: String, model_name: String, steps: Vec<Value> }
+
+impl AtifWriter {
+    fn new(path: Option<PathBuf>, session_id: &str, model_name: &str, system: &str, user: &str, meter: &Meter) -> Option<Self> {
+        let path = path?;
+        let w = Self {
+            path,
+            session_id: session_id.to_owned(),
+            model_name: model_name.to_owned(),
+            steps: vec![
+                json!({"step_id": 1, "source": "system", "message": system}),
+                json!({"step_id": 2, "source": "user", "message": user}),
+            ],
+        };
+        w.flush(meter);
+        Some(w)
+    }
+
+    fn push_user(&mut self, msg: &str, meter: &Meter) {
+        let id = self.steps.len() + 1;
+        self.steps.push(json!({"step_id": id, "source": "user", "message": msg}));
+        self.flush(meter);
+    }
+
+    fn record_agent(
+        &mut self, reply: &model::ModelReply, reasoning: Option<&str>, msg: &str,
+        results: Option<&[(String, String)]>, secret_map: &std::collections::BTreeMap<String, String>, meter: &Meter,
+    ) {
+        let id = self.steps.len() + 1;
+        let mut step = json!({
+            "step_id": id, "source": "agent", "model_name": self.model_name, "message": msg,
+            "metrics": {"prompt_tokens": reply.usage.input_tokens, "completion_tokens": reply.usage.output_tokens, "cached_tokens": reply.usage.cached_tokens},
+        });
+        if let Some(r) = reasoning.filter(|s| !s.is_empty()) { step["reasoning_content"] = json!(secrets::redact(r, secret_map)); }
+        if let Some(res) = results.filter(|_| !reply.tool_calls.is_empty()) {
+            step["tool_calls"] = json!(reply.tool_calls.iter().map(|tc| {
+                let mut args = if tc.arguments.is_object() { tc.arguments.clone() } else { json!({}) };
+                memory::redact_history_value(std::slice::from_mut(&mut args), secret_map);
+                json!({"tool_call_id": tc.id, "function_name": tc.name, "arguments": args})
+            }).collect::<Vec<_>>());
+            step["observation"] = json!({"results": res.iter().map(|(cid, out)| json!({"source_call_id": cid, "content": secrets::redact(out, secret_map)})).collect::<Vec<_>>()});
+        }
+        self.steps.push(step);
+        self.flush(meter);
+    }
+
+    fn flush(&self, meter: &Meter) {
+        let doc = json!({
+            "schema_version": "ATIF-v1.6",
+            "session_id": self.session_id,
+            "agent": {"name": "yohaku", "version": env!("CARGO_PKG_VERSION"), "model_name": self.model_name},
+            "steps": self.steps,
+            "final_metrics": {
+                "total_prompt_tokens": meter.input_tokens, "total_completion_tokens": meter.output_tokens,
+                "total_cached_tokens": meter.cached_tokens, "total_cost_usd": meter.estimated_cost_usd,
+                "total_steps": self.steps.len(),
+            },
+        });
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) { let _ = fs::create_dir_all(parent); }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&doc) { let _ = session::write_atomic(&self.path, &bytes, false); }
+    }
+}
+
+fn extract_reasoning_text(items: &[Value]) -> Option<String> {
+    let mut parts = Vec::new();
+    for item in items {
+        if let Some(s) = item["reasoning_content"].as_str().or_else(|| item["thinking"].as_str()).filter(|s| !s.is_empty()) { parts.push(s.to_owned()); }
+        for s in item["summary"].as_array().into_iter().flatten().filter_map(|p| p["text"].as_str()).filter(|s| !s.is_empty()) { parts.push(s.to_owned()); }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 #[cfg(test)]
@@ -648,6 +745,66 @@ mod tests {
         let on_disk = fs::read_to_string(&paths.history).unwrap();
         assert!(!on_disk.contains("deep_cot_step"), "reasoning_content must not pollute history.json");
         assert!(on_disk.contains("[truncated: max_tokens]"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn high_context_generic_400_triggers_archive_and_trim() {
+        use crate::model::{Protocol, ProviderConfig};
+
+        let dir = std::env::temp_dir().join(format!("yh-ovf400-{}", uuid::Uuid::new_v4().simple()));
+        let paths = SessionPaths::from_root(&dir, "ovf400");
+        paths.ensure_dirs().unwrap();
+        paths.save_history(&[
+            json!({"role": "user", "content": "q1"}),
+            json!({"role": "assistant", "content": "a1"}),
+            json!({"role": "user", "content": "q2"}),
+            json!({"role": "assistant", "content": "a2"}),
+        ]).unwrap();
+        paths.save_meter(&Meter { last_context_tokens: 200_000, ..Meter::default() }).unwrap();
+
+        let url = spawn_seq_mock(|step, _| match step {
+            0 => (400, json!({"error": {"message": "The provider rejected this request (code: 400).", "type": "invalid_request_error"}})),
+            _ => (200, json!({"choices": [{"message": {"role": "assistant", "content": "TRIMMED_OK"}}], "usage": {"prompt_tokens": 50_000, "completion_tokens": 5}})),
+        });
+        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "thinkingmachines/inkling-2-mini".into(), effort: None }).unwrap();
+        let out = run_turn(&model, &paths, &AgentOptions::default(), "next", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        assert_eq!(out.reply, "TRIMMED_OK");
+        assert_eq!(out.meter.compactions, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_valid_atif_trajectory_with_redaction() {
+        use crate::model::{Protocol, ProviderConfig};
+
+        std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
+        let dir = std::env::temp_dir().join(format!("yh-atif-{}", uuid::Uuid::new_v4().simple()));
+        let paths = SessionPaths::from_root(&dir, "atif");
+        paths.ensure_dirs().unwrap();
+        secrets::set(&dir, "my_tok", "super_secret_val_999").unwrap();
+        let atif_file = dir.join("trajectory.json");
+
+        let cmd = "echo ATIF_OUT_super_secret_val_999".to_owned();
+        let url = spawn_seq_mock(move |step, _| match step {
+            0 => (200, json!({"choices": [{"message": {"role": "assistant", "content": "Running check", "reasoning_content": "plan step", "tool_calls": [{"id": "c_atif", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}}]}}], "usage": {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 20}, "completion_tokens": 15}})),
+            _ => (200, json!({"choices": [{"message": {"role": "assistant", "content": "ALL_DONE"}}], "usage": {"prompt_tokens": 150, "prompt_tokens_details": {"cached_tokens": 80}, "completion_tokens": 10}})),
+        });
+        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock-model".into(), effort: None }).unwrap();
+        let opts = AgentOptions { atif_path: Some(atif_file.clone()), ..AgentOptions::default() };
+        let out = run_turn(&model, &paths, &opts, "run check super_secret_val_999", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        assert_eq!(out.reply, "ALL_DONE");
+
+        let traj: Value = serde_json::from_str(&fs::read_to_string(&atif_file).unwrap()).unwrap();
+        assert_eq!(traj["schema_version"], "ATIF-v1.6");
+        let steps = traj["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 4);
+        for (i, st) in steps.iter().enumerate() { assert_eq!(st["step_id"], i + 1); }
+        assert_eq!(steps[2]["tool_calls"][0]["tool_call_id"], "c_atif");
+        assert_eq!(steps[2]["observation"]["results"][0]["source_call_id"], "c_atif");
+        assert_eq!(steps[2]["reasoning_content"], "plan step");
+        assert_eq!(traj["final_metrics"]["total_steps"], 4);
+        assert!(!serde_json::to_string(&traj).unwrap().contains("super_secret_val_999"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

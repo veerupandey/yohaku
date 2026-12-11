@@ -215,6 +215,7 @@ impl ModelClient {
             "tools": [{"type": "function", "function": {"name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}}],
         });
         if let Some(effort) = &self.config.effort { body["reasoning_effort"] = json!(effort); }
+        if let Some(max_tok) = max_output_tokens() { body["max_tokens"] = json!(max_tok); }
         let p = if use_stream {
             body["stream"] = json!(true);
             body["stream_options"] = json!({"include_usage": true});
@@ -247,6 +248,7 @@ impl ModelClient {
         if let Some(effort) = &self.config.effort { body["reasoning"] = json!({"effort": effort}); }
         let is_codex = is_codex_url(&self.config.url);
         if is_codex { body["store"] = json!(false); }
+        if !is_codex { if let Some(max_tok) = max_output_tokens() { body["max_output_tokens"] = json!(max_tok); } }
         let p = if is_codex || env_str("YOHAKU_NO_STREAM").as_deref() != Some("1") {
             body["stream"] = json!(true);
             self.post_stream(&body, assemble_responses_sse)?
@@ -272,7 +274,7 @@ impl ModelClient {
     fn call_anthropic(&self, system: &str, history: &[Value]) -> Result<ModelReply> {
         let mut messages = to_anthropic_msgs(history);
         if let Some(b) = messages.last_mut().and_then(|m| m["content"].as_array_mut()).and_then(|a| a.last_mut()) { b["cache_control"] = json!({"type": "ephemeral"}); }
-        let p = self.post_json(&json!({"model": self.config.model, "max_tokens": 8192, "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}], "messages": messages, "tools": [{"name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "input_schema": bash_schema()}]}), true)?;
+        let p = self.post_json(&json!({"model": self.config.model, "max_tokens": max_output_tokens().unwrap_or(8192), "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}], "messages": messages, "tools": [{"name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "input_schema": bash_schema()}]}), true)?;
         let (mut text, mut calls, mut reasoning) = (Vec::new(), Vec::new(), Vec::new());
         for block in p["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {
@@ -355,6 +357,8 @@ fn assemble_responses_sse<R: BufRead>(mut reader: R) -> Result<Value> {
     bail!("incomplete responses SSE stream")
 }
 
+fn parse_max_output_tokens(raw: Option<&str>) -> Option<u64> { raw.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0) }
+fn max_output_tokens() -> Option<u64> { parse_max_output_tokens(env_str("YOHAKU_MAX_OUTPUT_TOKENS").as_deref()) }
 fn bash_schema() -> Value { json!({"type": "object", "properties": {"command": {"type": "string"}, "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600}}, "required": ["command"], "additionalProperties": false}) }
 fn str_or_uuid(v: &Value) -> String { v.as_str().map(str::to_owned).unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple())) }
 fn parse_json_str(s: Option<&str>) -> Value { s.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_else(|| json!({})) }
@@ -521,6 +525,10 @@ mod tests {
         assert_eq!(cdx.resolve_override_in("cmd:recursive/flint-v1.1:free@low", &dir, |_| None).unwrap().effort.as_deref(), Some("low"));
         assert_eq!(cdx.resolve_override_in("@high", &dir, |_| None).unwrap().effort.as_deref(), Some("high"));
         assert_eq!(cdx.resolve_override_in("gpt-6.1-sol@default", &dir, |_| None).unwrap().effort, None);
+        assert_eq!(parse_max_output_tokens(Some(" 4096 ")), Some(4096));
+        assert_eq!(parse_max_output_tokens(Some("0")), None);
+        assert_eq!(parse_max_output_tokens(Some("abc")), None);
+        assert_eq!(parse_max_output_tokens(None), None);
         let _ = fs::remove_dir_all(&dir);
     }
 
