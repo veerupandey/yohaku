@@ -188,7 +188,7 @@ fn run_chat(state_dir: &Path, session_name: &str, prompt: Option<String>, images
     let daemon_info = daemon::call(state_dir, &json!({"action": "ping"})).ok();
     let local_model = if daemon_info.is_none() {
         let mut p = ProviderConfig::from_env()?;
-        if let Some(m) = model_ov.as_deref().map(str::trim).filter(|s| !s.is_empty()) { p.model = m.to_owned(); }
+        if let Some(m) = model_ov.as_deref().map(str::trim).filter(|s| !s.is_empty()) { p = p.resolve_override(m)?; }
         Some((p.model.clone(), ModelClient::new(p)?))
     } else { None };
     let mut local_opts = options.clone();

@@ -7,6 +7,14 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fmt, fs, io::{BufRead, BufReader}, path::Path, thread, time::{Duration, Instant}};
 
 const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const CODEX_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+fn is_codex_url(url: &str) -> bool { url.contains("chatgpt.com/backend-api/codex") }
+
+fn codex_auth() -> Result<(String, String)> {
+    let p = env_str("CODEX_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(env_str("HOME").or_else(|| env_str("USERPROFILE")).unwrap_or_default()).join(".codex")).join("auth.json");
+    let v: Value = serde_json::from_str(&fs::read_to_string(&p).with_context(|| format!("read {} (run `codex login`)", p.display()))?)?;
+    Ok((v["tokens"]["access_token"].as_str().filter(|s| !s.is_empty()).context("missing Codex access_token (run `codex login`)")?.into(), v["tokens"]["account_id"].as_str().filter(|s| !s.is_empty()).context("missing Codex account_id (run `codex login`)")?.into()))
+}
 
 #[derive(Debug, Clone)]
 pub struct ModelApiError { pub status: u16, pub body: String }
@@ -37,7 +45,7 @@ impl ProviderConfig {
             || (raw_proto.is_none() && explicit_url.is_none() && openai_base.is_none() && openai_key.is_none() && anthropic_key.is_none() && gemini_key.is_some());
 
         let protocol = match raw_proto.as_deref() {
-            Some("openai_responses") => Protocol::OpenAiResponses,
+            Some("openai_responses" | "codex") => Protocol::OpenAiResponses,
             Some("openai_compat" | "gemini") => Protocol::OpenAiCompat,
             Some("anthropic_compat" | "anthropic") => Protocol::Anthropic,
             Some(o) => bail!("Unsupported YOHAKU_MODEL_PROTOCOL: {o}"),
@@ -48,6 +56,7 @@ impl ProviderConfig {
         };
 
         let (url, api_key, model) = match protocol {
+            Protocol::OpenAiResponses if raw_proto.as_deref() == Some("codex") => (explicit_url.unwrap_or_else(|| CODEX_URL.into()), String::new(), model_ov.or_else(|| env("OPENAI_MODEL")).unwrap_or_else(|| "gpt-6.1-terra".into())),
             Protocol::OpenAiResponses => {
                 let url = explicit_url.unwrap_or_else(|| format!("{}/responses", openai_base.as_deref().unwrap_or("https://api.openai.com/v1").trim_end_matches('/')));
                 let key = key_ov.or(openai_key).unwrap_or_default();
@@ -73,6 +82,30 @@ impl ProviderConfig {
         };
         Ok(Self { protocol, url, api_key, model })
     }
+
+    pub fn resolve_override(&self, spec: &str) -> Result<Self> { self.resolve_override_in(spec, &crate::session::default_config_dir().join("providers"), env_str) }
+
+    pub fn resolve_override_in(&self, spec: &str, dir: &Path, fallback: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let spec = spec.trim();
+        ensure!(!spec.is_empty(), "model cannot be empty");
+        let (prof, model_ov) = spec.split_once(':').map_or((spec, None), |(p, m)| (p.trim(), Some(m.trim()).filter(|s| !s.is_empty())));
+        let path = dir.join(format!("{prof}.env"));
+        if !prof.is_empty() && prof.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) && path.is_file() {
+            let map: BTreeMap<String, String> = fs::read_to_string(&path)?.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().into(), v.trim().trim_matches('"').trim_matches('\'').into()))).collect();
+            let mut cfg = Self::from_lookup(|k| map.get(k).cloned().filter(|v| !v.is_empty()).or_else(|| k.ends_with("_API_KEY").then(|| fallback(k)).flatten()))?;
+            if let Some(m) = model_ov { cfg.model = m.into(); }
+            return Ok(cfg);
+        }
+        Ok(Self { model: spec.into(), ..self.clone() })
+    }
+}
+
+pub fn list_provider_profiles() -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(crate::session::default_config_dir().join("providers")).into_iter().flatten().filter_map(Result::ok)
+        .filter(|e| e.path().is_file()).filter_map(|e| e.file_name().to_str()?.strip_suffix(".env").map(str::to_owned)).collect();
+    names.sort();
+    names
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,11 +161,14 @@ impl ModelClient {
                 .post(&self.config.url)
                 .header("Accept", "text/event-stream, application/json")
                 .json(body);
-            if !self.config.api_key.is_empty() { req = req.bearer_auth(&self.config.api_key); }
+            if is_codex_url(&self.config.url) {
+                let (tok, acc) = codex_auth()?;
+                req = req.bearer_auth(&tok).header("ChatGPT-Account-ID", &acc);
+            } else if !self.config.api_key.is_empty() { req = req.bearer_auth(&self.config.api_key); }
             match req.send() {
                 Ok(resp) => {
                     let status = resp.status();
-                    let is_sse = resp.headers().get(reqwest::header::CONTENT_TYPE)
+                    let is_sse = is_codex_url(&self.config.url) || resp.headers().get(reqwest::header::CONTENT_TYPE)
                         .and_then(|v| v.to_str().ok())
                         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
                     if status.is_success() {
@@ -203,7 +239,9 @@ impl ModelClient {
         for msg in history { to_responses_items(msg, &mut input); }
         let mut body = json!({"model": self.config.model, "instructions": system, "prompt_cache_key": format!("yohaku-{session_id}"), "input": input, "tools": [{"type": "function", "name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}]});
         if let Some(effort) = env_str("YOHAKU_REASONING_EFFORT").filter(|e| e != "default") { body["reasoning"] = json!({"effort": effort}); }
-        let p = if env_str("YOHAKU_NO_STREAM").as_deref() != Some("1") {
+        let is_codex = is_codex_url(&self.config.url);
+        if is_codex { body["store"] = json!(false); }
+        let p = if is_codex || env_str("YOHAKU_NO_STREAM").as_deref() != Some("1") {
             body["stream"] = json!(true);
             self.post_stream(&body, assemble_responses_sse)?
         } else {
@@ -462,9 +500,20 @@ mod tests {
         let gem = ProviderConfig::from_lookup(|k| (k == "GEMINI_API_KEY").then(|| "AIza-t".into())).unwrap();
         assert_eq!((gem.protocol, gem.model.as_str()), (Protocol::OpenAiCompat, "gemini-4-hydrogen"));
         assert!(gem.url.contains("generativelanguage.googleapis.com"));
+        let cdx = ProviderConfig::from_lookup(|k| (k == "YOHAKU_MODEL_PROTOCOL").then(|| "codex".into())).unwrap();
+        assert_eq!((&cdx.protocol, cdx.url.as_str(), cdx.model.as_str()), (&Protocol::OpenAiResponses, CODEX_URL, "gpt-6.1-terra"));
         let wire = to_compat_msg(&json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "ls"}}], "reasoning": [{"reasoning_content": "step 1"}, {"call_id": "c1", "thought_signature": "sig_gem_1"}]}));
         assert_eq!(wire["reasoning_content"], "step 1");
         assert_eq!(wire["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "sig_gem_1");
+
+        let dir = std::env::temp_dir().join(format!("yh-prov-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("gemini.env"), "YOHAKU_MODEL_PROTOCOL=gemini\nGEMINI_API_KEY=AIza-p\nGEMINI_MODEL=gemini-4-hydrogen\n").unwrap();
+        fs::write(dir.join("cmd.env"), "OPENAI_BASE_URL=https://api.commandcode.ai/v1\nOPENAI_API_KEY=cc-1\nOPENAI_MODEL=deepseek/deepseek-v4.1-flash\n").unwrap();
+        assert_eq!(cdx.resolve_override_in("gemini:gemini-4-carbon", &dir, |_| None).unwrap().model, "gemini-4-carbon");
+        assert_eq!(cdx.resolve_override_in("cmd:recursive/flint-v1.1:free", &dir, |_| None).unwrap().url, "https://api.commandcode.ai/v1/chat/completions");
+        assert_eq!(cdx.resolve_override_in("gpt-6.1-sol", &dir, |_| None).unwrap().model, "gpt-6.1-sol");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

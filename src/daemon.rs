@@ -308,7 +308,7 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
             let _turn_guard = shared.register_turn(&paths.session_id, clean_parent.as_deref(), cancel.clone())?;
             if fresh { paths.ensure_dirs()?; paths.reset()?; }
             let mut provider = shared.provider.clone();
-            if let Some(m) = model_ov.as_deref().map(str::trim).filter(|s| !s.is_empty()) { provider.model = m.to_owned(); }
+            if let Some(m) = model_ov.as_deref().map(str::trim).filter(|s| !s.is_empty()) { provider = provider.resolve_override(m)?; }
             let mut opts = shared.options.clone();
             if let Some(cap) = max_rounds { opts.max_rounds = cap.clamp(1, 1000); }
             let effective_text = if clean_parent.is_some() {

@@ -25,6 +25,7 @@ pub struct TelegramBot {
     shared: Arc<Shared>,
     owner_id: Mutex<Option<String>>,
     active_session: Mutex<String>,
+    model_override: Mutex<Option<String>>,
     session_queues: Mutex<HashMap<String, mpsc::Sender<Value>>>,
 }
 
@@ -33,7 +34,7 @@ impl TelegramBot {
         let api_base = env_str("TELEGRAM_API_BASE").unwrap_or_else(|| "https://api.telegram.org".into()).trim_end_matches('/').to_owned();
         let initial = env_str("YOHAKU_TELEGRAM_SESSION").unwrap_or_else(|| "telegram".into());
         shared.set_telegram_auth(api_base.clone(), token.clone());
-        Ok(Self { token, api_base, state_dir, shared, owner_id: Mutex::new(owner_id), active_session: Mutex::new(initial), session_queues: Mutex::new(HashMap::new()) })
+        Ok(Self { token, api_base, state_dir, shared, owner_id: Mutex::new(owner_id), active_session: Mutex::new(initial), model_override: Mutex::new(None), session_queues: Mutex::new(HashMap::new()) })
     }
 
     fn send_text(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> {
@@ -64,7 +65,7 @@ impl TelegramBot {
                 thread::spawn(move || { let _ = SessionPaths::from_root(&bot.shared.state_dir, &name).ensure_dirs(); let _ = bot.send_text(chat_id, &format!("{verb} session: `{name}`"), None); });
                 return;
             }
-            if matches!(cmd, "start" | "help" | "sessions" | "skills" | "memory" | "consolidate" | "schedules" | "secrets" | "handoff" | "reset" | "stop" | "meter" | "cdp") {
+            if matches!(cmd, "start" | "help" | "model" | "sessions" | "skills" | "memory" | "consolidate" | "schedules" | "secrets" | "handoff" | "reset" | "stop" | "meter" | "cdp") {
                 let (text_owned, bot) = (raw.to_owned(), self.clone());
                 thread::spawn(move || bot.handle_command(chat_id, &text_owned));
                 return;
@@ -135,7 +136,8 @@ impl TelegramBot {
         let result = (|| -> Result<()> {
             let (prompt, images) = self.prepare_prompt(session, msg_id, msg, attachment)?;
             if prompt.is_empty() { return Ok(()); }
-            let res = daemon::dispatch(Request::Say { session: session.to_owned(), text: prompt, images, parent_session: None, model: None, max_rounds: None, fresh: false }, &self.shared)?;
+            let model = self.model_override.lock().unwrap().clone();
+            let res = daemon::dispatch(Request::Say { session: session.to_owned(), text: prompt, images, parent_session: None, model, max_rounds: None, fresh: false }, &self.shared)?;
             if let Some(reply) = res["reply"].as_str().filter(|s| !s.trim().is_empty()) { let _ = self.send_text(chat_id, reply, msg_id); }
             let files = str_array(&res["files"]);
             if !files.is_empty() { send_files_api(&self.api_base, &self.token, chat_id, &files, msg_id)?; }
@@ -150,7 +152,26 @@ impl TelegramBot {
         let active = self.active_session.lock().unwrap().clone();
         let bullet = |list: Vec<String>| list.iter().map(|s| format!("- `{s}`")).collect::<Vec<_>>().join("\n");
         let reply = match cmd {
-            "start" | "help" => format!("Connected to Yohaku (session: `{active}`).\n\nCommands:\n- /new [name] · /use <name> · /sessions\n- /memory · /consolidate · /skills\n- /schedules · /secrets · /handoff <secret NAME | browser>\n- /reset · /stop [session|all] · /meter · /cdp"),
+            "start" | "help" => format!("Connected to Yohaku (session: `{active}`).\n\nCommands:\n- /model [provider[:model]|model|default] · /new [name] · /use <name> · /sessions\n- /memory · /consolidate · /skills\n- /schedules · /secrets · /handoff <secret NAME | browser>\n- /reset · /stop [session|all] · /meter · /cdp"),
+            "model" => {
+                let (mut ov, profiles) = (self.model_override.lock().unwrap(), model::list_provider_profiles());
+                match arg {
+                    "" => {
+                        let cur = ov.as_deref().and_then(|s| self.shared.provider.resolve_override(s).ok()).unwrap_or_else(|| self.shared.provider.clone());
+                        let list = if profiles.is_empty() { String::new() } else { format!("\nProviders: {}", profiles.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ")) };
+                        format!("Model: `{}` (`{:?}`){list}\nUse `/model <provider[:model]>` or `/model default`.", cur.model, cur.protocol)
+                    }
+                    a if a.eq_ignore_ascii_case("default") => { *ov = None; format!("Reset model to `{}`.", self.shared.provider.model) }
+                    a => {
+                        let is_prof = profiles.iter().any(|p| p == a.split(':').next().unwrap_or(""));
+                        let spec = ov.as_deref().map(|s| s.split(':').next().unwrap_or("")).filter(|p| !is_prof && profiles.iter().any(|x| x == p)).map_or_else(|| a.to_owned(), |p| format!("{p}:{a}"));
+                        match self.shared.provider.resolve_override(&spec) {
+                            Ok(c) => { *ov = Some(spec); format!("Switched to `{}` (`{:?}`).", c.model, c.protocol) }
+                            Err(e) => format!("Model error: {e:#}"),
+                        }
+                    }
+                }
+            }
             "sessions" => session::list_sessions(&self.shared.state_dir).map(|sessions| {
                 let (cur, running) = (sanitize_session_id(&active), self.shared.active_sessions().into_iter().collect::<HashSet<_>>());
                 let list: Vec<String> = sessions.into_iter().map(|s| {
@@ -563,7 +584,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("yh-tg-par-{}", uuid::Uuid::new_v4().simple()));
         let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: format!("http://127.0.0.1:{llm_port}/v1/chat/completions"), api_key: String::new(), model: "mock".into() }, AgentOptions::default(), "tok".into()));
-        let bot = Arc::new(TelegramBot { token: "T".into(), api_base: format!("http://127.0.0.1:{tg_port}"), state_dir: dir.clone(), shared, owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s1".into()), session_queues: Mutex::new(HashMap::new()) });
+        let bot = Arc::new(TelegramBot { token: "T".into(), api_base: format!("http://127.0.0.1:{tg_port}"), state_dir: dir.clone(), shared, owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s1".into()), model_override: Mutex::new(None), session_queues: Mutex::new(HashMap::new()) });
         let mk = |id: i64, text: &str| json!({"message_id": id, "from": {"id": 42, "is_bot": false}, "chat": {"id": 42, "type": "private"}, "text": text});
         bot.dispatch_incoming(mk(1, "task one"));
         bot.dispatch_incoming(mk(2, "/new s2"));
