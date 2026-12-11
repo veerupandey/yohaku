@@ -152,21 +152,26 @@ impl TelegramBot {
         let active = self.active_session.lock().unwrap().clone();
         let bullet = |list: Vec<String>| list.iter().map(|s| format!("- `{s}`")).collect::<Vec<_>>().join("\n");
         let reply = match cmd {
-            "start" | "help" => format!("Connected to Yohaku (session: `{active}`).\n\nCommands:\n- /model [provider[:model]|model|default] · /new [name] · /use <name> · /sessions\n- /memory · /consolidate · /skills\n- /schedules · /secrets · /handoff <secret NAME | browser>\n- /reset · /stop [session|all] · /meter · /cdp"),
+            "start" | "help" => format!("Connected to Yohaku (session: `{active}`).\n\nCommands:\n- /model [provider[:model] [effort]|@effort|default] · /new [name] · /use <name> · /sessions\n- /memory · /consolidate · /skills\n- /schedules · /secrets · /handoff <secret NAME | browser>\n- /reset · /stop [session|all] · /meter · /cdp"),
             "model" => {
                 let (mut ov, profiles) = (self.model_override.lock().unwrap(), model::list_provider_profiles());
                 match arg {
                     "" => {
                         let cur = ov.as_deref().and_then(|s| self.shared.provider.resolve_override(s).ok()).unwrap_or_else(|| self.shared.provider.clone());
                         let list = if profiles.is_empty() { String::new() } else { format!("\nProviders: {}", profiles.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ")) };
-                        format!("Model: `{}` (`{:?}`){list}\nUse `/model <provider[:model]>` or `/model default`.", cur.model, cur.protocol)
+                        format!("Model: `{}` (`{:?}`, effort: `{}`){list}\nUse `/model <provider[:model]> [effort]`, `/model @<effort>`, or `/model default`.", cur.model, cur.protocol, cur.effort.as_deref().unwrap_or("default"))
                     }
                     a if a.eq_ignore_ascii_case("default") => { *ov = None; format!("Reset model to `{}`.", self.shared.provider.model) }
                     a => {
-                        let is_prof = profiles.iter().any(|p| p == a.split(':').next().unwrap_or(""));
-                        let spec = ov.as_deref().map(|s| s.split(':').next().unwrap_or("")).filter(|p| !is_prof && profiles.iter().any(|x| x == p)).map_or_else(|| a.to_owned(), |p| format!("{p}:{a}"));
+                        let norm = match a.split_once(char::is_whitespace) { Some((l, r)) if !l.contains('@') => format!("{l}@{}", r.trim()), _ => a.to_owned() };
+                        let spec = if norm.starts_with('@') {
+                            format!("{}{norm}", ov.as_deref().map_or("", |s| s.split('@').next().unwrap_or("")))
+                        } else {
+                            let is_prof = profiles.iter().any(|p| p == norm.split([':', '@']).next().unwrap_or(""));
+                            ov.as_deref().map(|s| s.split([':', '@']).next().unwrap_or("")).filter(|p| !is_prof && profiles.iter().any(|x| x == p)).map_or_else(|| norm.clone(), |p| format!("{p}:{norm}"))
+                        };
                         match self.shared.provider.resolve_override(&spec) {
-                            Ok(c) => { *ov = Some(spec); format!("Switched to `{}` (`{:?}`).", c.model, c.protocol) }
+                            Ok(c) => { *ov = Some(spec); format!("Switched to `{}` (`{:?}`, effort: `{}`).", c.model, c.protocol, c.effort.as_deref().unwrap_or("default")) }
                             Err(e) => format!("Model error: {e:#}"),
                         }
                     }
@@ -583,7 +588,7 @@ mod tests {
         });
 
         let dir = std::env::temp_dir().join(format!("yh-tg-par-{}", uuid::Uuid::new_v4().simple()));
-        let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: format!("http://127.0.0.1:{llm_port}/v1/chat/completions"), api_key: String::new(), model: "mock".into() }, AgentOptions::default(), "tok".into()));
+        let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: format!("http://127.0.0.1:{llm_port}/v1/chat/completions"), api_key: String::new(), model: "mock".into(), effort: None }, AgentOptions::default(), "tok".into()));
         let bot = Arc::new(TelegramBot { token: "T".into(), api_base: format!("http://127.0.0.1:{tg_port}"), state_dir: dir.clone(), shared, owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s1".into()), model_override: Mutex::new(None), session_queues: Mutex::new(HashMap::new()) });
         let mk = |id: i64, text: &str| json!({"message_id": id, "from": {"id": 42, "is_bot": false}, "chat": {"id": 42, "type": "private"}, "text": text});
         bot.dispatch_incoming(mk(1, "task one"));

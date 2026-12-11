@@ -372,7 +372,7 @@ mod tests {
                 let _ = s.write_all(resp);
             }
         });
-        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url: format!("http://127.0.0.1:{port}/v1/chat/completions"), api_key: String::new(), model: "mock".into() }).unwrap();
+        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url: format!("http://127.0.0.1:{port}/v1/chat/completions"), api_key: String::new(), model: "mock".into(), effort: None }).unwrap();
         let out = run_turn(&model, &paths, &AgentOptions::default(), "hello", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
         assert_eq!(out.reply, "RECOVERED");
         assert_eq!(paths.load_history().unwrap().len(), 2);
@@ -445,7 +445,7 @@ mod tests {
             }
         });
 
-        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into() }).unwrap();
+        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into(), effort: None }).unwrap();
         let out = run_turn(&model, &paths, &AgentOptions::default(), "prune and inspect", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
         assert_eq!(out.reply, "SAW_IMAGE_AND_PRUNED");
         assert_eq!(out.meter.context_edits, 1);
@@ -488,7 +488,7 @@ mod tests {
             }
         });
 
-        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into() }).unwrap();
+        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into(), effort: None }).unwrap();
         let out = run_turn(&model, &paths, &AgentOptions::default(), "test rollback", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
         assert_eq!(out.reply, "RECOVERED_AFTER_ROLLBACK");
         let retry_req = seen.lock().unwrap()[2].clone();
@@ -517,7 +517,7 @@ mod tests {
             _ => (200, json!({"choices": [{"message": {"role": "assistant", "content": "TRIMMED_AND_SUCCEEDED"}}], "usage": {"prompt_tokens": 120, "completion_tokens": 10}})),
         });
 
-        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into() }).unwrap();
+        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into(), effort: None }).unwrap();
         let out = run_turn(&model, &paths, &AgentOptions::default(), "continue", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
         assert_eq!(out.reply, "TRIMMED_AND_SUCCEEDED");
         assert_eq!(out.meter.compactions, 1);
@@ -560,6 +560,7 @@ mod tests {
             url: url.replace("/v1/chat/completions", "/v1/responses"),
             api_key: String::new(),
             model: "gpt-5.4".into(),
+            effort: None,
         }).unwrap();
         let out = run_turn(&model, &paths, &AgentOptions::default(), "think and run", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
         assert_eq!(out.reply, "REASONING_KEPT");
@@ -604,7 +605,7 @@ mod tests {
             }
         });
 
-        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "gpt-6.1-terra".into() }).unwrap();
+        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "gpt-6.1-terra".into(), effort: None }).unwrap();
         let out = run_turn(&model, &paths, &AgentOptions::default(), "prune old output", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
         assert_eq!(out.reply, "SCALED_OK");
         assert_eq!(out.meter.context_edits, 1);
@@ -635,7 +636,7 @@ mod tests {
             }
         });
 
-        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "deepseek/deepseek-v4.1-flash".into() }).unwrap();
+        let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "deepseek/deepseek-v4.1-flash".into(), effort: None }).unwrap();
         let out = run_turn(&model, &paths, &AgentOptions::default(), "solve task", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
         assert_eq!(out.reply, "RECOVERED_AFTER_NUDGE");
 

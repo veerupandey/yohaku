@@ -32,7 +32,7 @@ impl ModelApiError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Protocol { OpenAiResponses, OpenAiCompat, Anthropic }
 #[derive(Debug, Clone)]
-pub struct ProviderConfig { pub protocol: Protocol, pub url: String, pub api_key: String, pub model: String }
+pub struct ProviderConfig { pub protocol: Protocol, pub url: String, pub api_key: String, pub model: String, pub effort: Option<String> }
 
 impl ProviderConfig {
     pub fn from_env() -> Result<Self> { Self::from_lookup(env_str) }
@@ -80,24 +80,32 @@ impl ProviderConfig {
                 (url, key, model_ov.or_else(|| env("ANTHROPIC_MODEL")).unwrap_or_else(|| "claude-sonnet-4-6".into()))
             }
         };
-        Ok(Self { protocol, url, api_key, model })
+        let effort = env("YOHAKU_REASONING_EFFORT").filter(|e| !e.eq_ignore_ascii_case("default"));
+        Ok(Self { protocol, url, api_key, model, effort })
     }
 
     pub fn resolve_override(&self, spec: &str) -> Result<Self> { self.resolve_override_in(spec, &crate::session::default_config_dir().join("providers"), env_str) }
 
     pub fn resolve_override_in(&self, spec: &str, dir: &Path, fallback: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let spec = spec.trim();
-        ensure!(!spec.is_empty(), "model cannot be empty");
-        let (prof, model_ov) = spec.split_once(':').map_or((spec, None), |(p, m)| (p.trim(), Some(m.trim()).filter(|s| !s.is_empty())));
-        let path = dir.join(format!("{prof}.env"));
-        if !prof.is_empty() && prof.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) && path.is_file() {
-            let map: BTreeMap<String, String> = fs::read_to_string(&path)?.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().into(), v.trim().trim_matches('"').trim_matches('\'').into()))).collect();
-            let mut cfg = Self::from_lookup(|k| map.get(k).cloned().filter(|v| !v.is_empty()).or_else(|| k.ends_with("_API_KEY").then(|| fallback(k)).flatten()))?;
-            if let Some(m) = model_ov { cfg.model = m.into(); }
-            return Ok(cfg);
-        }
-        Ok(Self { model: spec.into(), ..self.clone() })
+        let (target, effort_ov) = spec.trim().split_once('@').map_or((spec.trim(), None), |(t, e)| (t.trim(), Some(e.trim()).filter(|s| !s.is_empty())));
+        ensure!(!target.is_empty() || effort_ov.is_some(), "model cannot be empty");
+        let mut cfg = if target.is_empty() {
+            self.clone()
+        } else {
+            let (prof, model_ov) = target.split_once(':').map_or((target, None), |(p, m)| (p.trim(), Some(m.trim()).filter(|s| !s.is_empty())));
+            let path = dir.join(format!("{prof}.env"));
+            if !prof.is_empty() && prof.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) && path.is_file() {
+                let map: BTreeMap<String, String> = fs::read_to_string(&path)?.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().into(), v.trim().trim_matches('"').trim_matches('\'').into()))).collect();
+                let mut c = Self::from_lookup(|k| map.get(k).cloned().filter(|v| !v.is_empty()).or_else(|| k.ends_with("_API_KEY").then(|| fallback(k)).flatten()))?;
+                if let Some(m) = model_ov { c.model = m.into(); }
+                c
+            } else {
+                Self { model: target.into(), ..self.clone() }
+            }
+        };
+        if let Some(e) = effort_ov { cfg.effort = (!e.eq_ignore_ascii_case("default")).then(|| e.to_owned()); }
+        Ok(cfg)
     }
 }
 
@@ -206,9 +214,7 @@ impl ModelClient {
             "messages": messages,
             "tools": [{"type": "function", "function": {"name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}}],
         });
-        if let Some(effort) = env_str("YOHAKU_REASONING_EFFORT").filter(|e| e != "default") {
-            body["reasoning_effort"] = json!(effort);
-        }
+        if let Some(effort) = &self.config.effort { body["reasoning_effort"] = json!(effort); }
         let p = if use_stream {
             body["stream"] = json!(true);
             body["stream_options"] = json!({"include_usage": true});
@@ -238,7 +244,7 @@ impl ModelClient {
         let mut input = Vec::new();
         for msg in history { to_responses_items(msg, &mut input); }
         let mut body = json!({"model": self.config.model, "instructions": system, "prompt_cache_key": format!("yohaku-{session_id}"), "input": input, "tools": [{"type": "function", "name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}]});
-        if let Some(effort) = env_str("YOHAKU_REASONING_EFFORT").filter(|e| e != "default") { body["reasoning"] = json!({"effort": effort}); }
+        if let Some(effort) = &self.config.effort { body["reasoning"] = json!({"effort": effort}); }
         let is_codex = is_codex_url(&self.config.url);
         if is_codex { body["store"] = json!(false); }
         let p = if is_codex || env_str("YOHAKU_NO_STREAM").as_deref() != Some("1") {
@@ -508,11 +514,13 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("yh-prov-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("gemini.env"), "YOHAKU_MODEL_PROTOCOL=gemini\nGEMINI_API_KEY=AIza-p\nGEMINI_MODEL=gemini-4-hydrogen\n").unwrap();
+        fs::write(dir.join("gemini.env"), "YOHAKU_MODEL_PROTOCOL=gemini\nGEMINI_API_KEY=AIza-p\nGEMINI_MODEL=gemini-4-hydrogen\nYOHAKU_REASONING_EFFORT=medium\n").unwrap();
         fs::write(dir.join("cmd.env"), "OPENAI_BASE_URL=https://api.commandcode.ai/v1\nOPENAI_API_KEY=cc-1\nOPENAI_MODEL=deepseek/deepseek-v4.1-flash\n").unwrap();
-        assert_eq!(cdx.resolve_override_in("gemini:gemini-4-carbon", &dir, |_| None).unwrap().model, "gemini-4-carbon");
-        assert_eq!(cdx.resolve_override_in("cmd:recursive/flint-v1.1:free", &dir, |_| None).unwrap().url, "https://api.commandcode.ai/v1/chat/completions");
-        assert_eq!(cdx.resolve_override_in("gpt-6.1-sol", &dir, |_| None).unwrap().model, "gpt-6.1-sol");
+        let g = cdx.resolve_override_in("gemini:gemini-4-carbon", &dir, |_| None).unwrap();
+        assert_eq!((g.model.as_str(), g.effort.as_deref()), ("gemini-4-carbon", Some("medium")));
+        assert_eq!(cdx.resolve_override_in("cmd:recursive/flint-v1.1:free@low", &dir, |_| None).unwrap().effort.as_deref(), Some("low"));
+        assert_eq!(cdx.resolve_override_in("@high", &dir, |_| None).unwrap().effort.as_deref(), Some("high"));
+        assert_eq!(cdx.resolve_override_in("gpt-6.1-sol@default", &dir, |_| None).unwrap().effort, None);
         let _ = fs::remove_dir_all(&dir);
     }
 

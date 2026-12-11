@@ -384,7 +384,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: "http://127.0.0.1:1".into(), api_key: String::new(), model: "test-model".into() }, AgentOptions::default(), "secret-tok".into()));
+        let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: "http://127.0.0.1:1".into(), api_key: String::new(), model: "test-model".into(), effort: None }, AgentOptions::default(), "secret-tok".into()));
         let s2 = shared.clone();
         thread::spawn(move || for st in listener.incoming().take(2).flatten() { let _ = handle_connection(st, &s2); });
         assert!(call_addr(port, "wrong-token", &json!({"action": "ping"})).is_err());
@@ -404,7 +404,7 @@ mod tests {
             b2.wait();
             json!({"choices": [{"message": {"role": "assistant", "content": format!("model={} msgs={}", req["model"].as_str().unwrap_or("?"), req["messages"].as_array().map(|a| a.len()).unwrap_or(0))}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
         });
-        let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "default-model".into() }, AgentOptions::default(), "tok".into()));
+        let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "default-model".into(), effort: None }, AgentOptions::default(), "tok".into()));
         let (sh1, sh2) = (shared.clone(), shared.clone());
         let t1 = thread::spawn(move || dispatch(Request::Say { session: "s1".into(), text: "hi 1".into(), images: vec![], parent_session: None, model: Some("fast-model".into()), max_rounds: Some(5), fresh: true }, &sh1).unwrap());
         let t2 = thread::spawn(move || dispatch(Request::Say { session: "s2".into(), text: "hi 2".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false }, &sh2).unwrap());
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn cancelling_parent_recursively_cancels_child_and_grandchild() {
-        let shared = Shared::new(std::env::temp_dir(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: "http://127.0.0.1:1".into(), api_key: String::new(), model: "m".into() }, AgentOptions::default(), "tok".into());
+        let shared = Shared::new(std::env::temp_dir(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: "http://127.0.0.1:1".into(), api_key: String::new(), model: "m".into(), effort: None }, AgentOptions::default(), "tok".into());
         let (pf, cf, gf) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (_g1, _g2, _g3) = (
             shared.register_turn_with_limits("parent", None, pf.clone(), 2, 6).unwrap(),
@@ -429,7 +429,7 @@ mod tests {
 
     #[test]
     fn enforces_subagent_depth_and_concurrency_caps() {
-        let shared = Shared::new(std::env::temp_dir(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: "http://127.0.0.1:1".into(), api_key: String::new(), model: "m".into() }, AgentOptions::default(), "tok".into());
+        let shared = Shared::new(std::env::temp_dir(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: "http://127.0.0.1:1".into(), api_key: String::new(), model: "m".into(), effort: None }, AgentOptions::default(), "tok".into());
         let f = || Arc::new(AtomicBool::new(false));
         let _root = shared.register_turn_with_limits("root", None, f(), 1, 2).unwrap();
         let _c1 = shared.register_turn_with_limits("w1", Some("root"), f(), 1, 2).unwrap();
@@ -451,7 +451,7 @@ mod tests {
         let url = spawn_mock_llm(move |_| json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": sleep_cmd, "timeout_s": 30}).to_string()}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}));
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "m".into() }, AgentOptions::default(), "disc-tok".into()));
+        let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "m".into(), effort: None }, AgentOptions::default(), "disc-tok".into()));
         let s2 = shared.clone();
         let srv = thread::spawn(move || { if let Ok((st, _)) = listener.accept() { let _ = handle_connection(st, &s2); } });
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -495,7 +495,7 @@ mod tests {
             }
         });
 
-        let shared = Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into() }, AgentOptions::default(), "tok".into());
+        let shared = Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into(), effort: None }, AgentOptions::default(), "tok".into());
         let report = dispatch(Request::Consolidate { session: Some("work".into()) }, &shared).unwrap();
         assert_eq!(report["summary"], "Saved Python style preference.");
 
@@ -532,7 +532,7 @@ mod tests {
             }
         });
 
-        let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into() }, AgentOptions::default(), "tok".into()));
+        let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into(), effort: None }, AgentOptions::default(), "tok".into()));
         let sh1 = shared.clone();
         let worker = thread::spawn(move || {
             dispatch(Request::Say { session: "live".into(), text: "audit site".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false }, &sh1).unwrap()
@@ -586,7 +586,7 @@ mod tests {
             }
         });
 
-        let shared = Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "gpt-6.1-terra".into() }, AgentOptions::default(), "tok".into());
+        let shared = Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "gpt-6.1-terra".into(), effort: None }, AgentOptions::default(), "tok".into());
         let report = dispatch(Request::Consolidate { session: Some("big".into()) }, &shared).unwrap();
         assert_eq!(report["summary"], "Pruned stale output.");
         assert!(saw_staged.load(Ordering::SeqCst));
@@ -637,7 +637,7 @@ mod tests {
             }
         });
 
-        let shared = Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "gpt-6.1-terra".into() }, AgentOptions::default(), "tok".into());
+        let shared = Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "gpt-6.1-terra".into(), effort: None }, AgentOptions::default(), "tok".into());
         dispatch(Request::Consolidate { session: Some("race".into()) }, &shared).unwrap();
 
         let after = s1.load_history().unwrap();
