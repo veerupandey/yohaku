@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.6
+
+Modular codebase layout, zero hardcoded model names, and new-user onboarding polish.
+
+- **Modular codebase layout (`src/`)**:
+  - Split `agent`, `daemon`, `handoff`, `model`, and `telegram` into focused directory modules with every production file <= 352 lines (`agent/mod.rs`, `agent/history.rs`, `agent/atif.rs`, `daemon/`, `handoff/`, `model/`, `telegram/`).
+  - Extracted `call_with_recovery`, `drain_steer_queue`, and `TurnState` in `src/agent/mod.rs`; unified `ModelClient::post()`; deduplicated mock HTTP test servers into `src/test_util.rs`; and removed unused `ModelClient::complete`.
+- **Explicit model configuration & zero hardcoded model names**:
+  - `ProviderConfig::from_lookup` now requires an explicit model via env / `config.env` / `--model` / `/model`; added `ProviderConfig::from_env_with_override` for CLI `--model` overrides; removed model-family context-window heuristics in `src/memory.rs` (`200k` default unless `YOHAKU_CONTEXT_WINDOW` is set); and scrubbed vendor/model literals from test fixtures.
+- **Onboarding & documentation (`src/setup.rs`, `docs/reference.md`, `README.md`)**:
+  - Added **OpenAI Codex (`codex login`)**, optional `YOHAKU_REASONING_EFFORT` prompting, and explicit model name prompts to `yohaku setup`.
+  - Documented all 5 protocols, optional model env vars, CLI `--model`, and Telegram `/model` profiles in `docs/reference.md`, clarified automatic setup / `YOHAKU_NO_SETUP=1` in `README.md`, and updated repo examples/tests to `kageha.ca` and `bareandfair.ca`.
+
 ## 0.4.5
 
 Provider profiles, Codex OAuth, live `/model` switching, opt-in ATIF trajectory export, high-context 400 recovery, and configurable `YOHAKU_MAX_OUTPUT_TOKENS`.

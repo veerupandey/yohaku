@@ -187,9 +187,9 @@ fn run_chat(state_dir: &Path, session_name: &str, prompt: Option<String>, images
     }).collect::<Result<_>>()?;
     let daemon_info = daemon::call(state_dir, &json!({"action": "ping"})).ok();
     let local_model = if daemon_info.is_none() {
-        let mut p = ProviderConfig::from_env()?;
-        if let Some(m) = model_ov.as_deref().map(str::trim).filter(|s| !s.is_empty()) { p = p.resolve_override(m)?; }
-        Some((p.model.clone(), ModelClient::new(p)?))
+        let p = ProviderConfig::from_env_with_override(model_ov.as_deref())?;
+        let client = ModelClient::new(p.clone())?;
+        Some((p, client))
     } else { None };
     let mut local_opts = options.clone();
     if let Some(cap) = max_rounds { local_opts.max_rounds = cap.clamp(1, 1000); }
@@ -239,7 +239,7 @@ fn run_chat(state_dir: &Path, session_name: &str, prompt: Option<String>, images
         return Ok(());
     }
 
-    let label = model_ov.as_deref().or_else(|| daemon_info.as_ref().and_then(|d| d["model"].as_str())).or_else(|| local_model.as_ref().map(|(m, _)| m.as_str())).unwrap_or("unknown");
+    let label = model_ov.as_deref().or_else(|| daemon_info.as_ref().and_then(|d| d["model"].as_str())).or_else(|| local_model.as_ref().map(|(p, _)| p.model.as_str())).unwrap_or("unknown");
     eprintln!("Yohaku ({label}, {}, session '{}') — {}\nCommands: /reset, /memory, /consolidate, /meter, /sessions, /skills, /cdp, /quit", if daemon_info.is_some() { "daemon" } else { "local" }, paths.session_id, paths.workspace.display());
     let (stdin, mut stdout, prompt_tty) = (io::stdin(), io::stdout(), io::stdin().is_terminal() && io::stdout().is_terminal());
     let (mut pending_images, mut line) = (image_urls, String::new());
@@ -258,7 +258,8 @@ fn run_chat(state_dir: &Path, session_name: &str, prompt: Option<String>, images
                 let msg = if daemon_info.is_some() {
                     daemon::call(state_dir, &json!({"action": "consolidate", "session": paths.session_id})).map(|v| v["summary"].as_str().unwrap_or("Done.").to_owned())
                 } else {
-                    ProviderConfig::from_env().and_then(|cfg| memory::consolidate(state_dir, &cfg, &local_opts, Some(&paths.session_id), &[], "manual", None))
+                    local_model.as_ref().map(|(p, _)| p).context("missing local provider")
+                        .and_then(|cfg| memory::consolidate(state_dir, cfg, &local_opts, Some(&paths.session_id), &[], "manual", None))
                 }.unwrap_or_else(|e| format!("Consolidate error: {e:#}"));
                 eprintln!("{msg}");
                 continue;

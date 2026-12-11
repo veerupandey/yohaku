@@ -1,0 +1,113 @@
+use super::{api::is_sendable_photo, *};
+use crate::{agent::AgentOptions, model::{Protocol, ProviderConfig}, test_util::spawn_mock_http};
+
+#[test]
+fn markdown_to_html_formats_and_escapes() {
+    let html = markdown_to_telegram_html("Site: **Kageha** and *Bare & Fair* (<script>).\nSee [kageha.ca](https://kageha.ca) and `yohaku cdp`.\n```bash\necho 1 < 2\n```");
+    assert!(html.contains("<b>Kageha</b>") && html.contains("<i>Bare &amp; Fair</i>") && html.contains("&lt;script&gt;"));
+    assert!(html.contains("<a href=\"https://kageha.ca\">kageha.ca</a>") && html.contains("<code>yohaku cdp</code>") && html.contains("<pre><code class=\"language-bash\">echo 1 &lt; 2</code></pre>"));
+}
+
+#[test]
+fn build_user_prompt_includes_quote_and_attachment() {
+    let p = build_user_prompt(&json!({"text": "123456", "reply_to_message": {"text": "Enter verification code"}}), Some("/tmp/audit-report.pdf"));
+    assert!(p.contains("[Replying to:") && p.contains("123456") && p.contains("/tmp/audit-report.pdf"));
+}
+
+fn make_test_png(color_type: u8, rgba_or_rgb_pixels: &[u8], trns: Option<&[u8]>) -> Vec<u8> {
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0, 0, 0, 0]);
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&2u32.to_be_bytes());
+    ihdr.extend_from_slice(&1u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &ihdr);
+    if let Some(t) = trns { chunk(&mut png, b"tRNS", t); }
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&[0u8]).unwrap();
+    enc.write_all(rgba_or_rgb_pixels).unwrap();
+    let compressed = enc.finish().unwrap();
+    chunk(&mut png, b"IDAT", &compressed);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[test]
+fn detects_transparent_pngs_without_misclassifying_opaque_rgba() {
+    let opaque_rgb = make_test_png(2, &[255, 0, 0, 0, 255, 0], None);
+    assert!(!png_has_transparency(&opaque_rgb));
+
+    let opaque_rgba = make_test_png(6, &[255, 0, 0, 255, 0, 255, 0, 255], None);
+    assert!(!png_has_transparency(&opaque_rgba));
+
+    let transparent_rgba = make_test_png(6, &[255, 0, 0, 255, 0, 255, 0, 0], None);
+    assert!(png_has_transparency(&transparent_rgba));
+
+    let trns_palette = make_test_png(3, &[0, 1], Some(&[0, 255]));
+    assert!(png_has_transparency(&trns_palette));
+
+    let dir = std::env::temp_dir().join(format!("yh-png-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&dir).unwrap();
+    let (p_op, p_tr) = (dir.join("opaque.png"), dir.join("cutout.png"));
+    fs::write(&p_op, &opaque_rgba).unwrap();
+    fs::write(&p_tr, &transparent_rgba).unwrap();
+    assert!(is_sendable_photo(&p_op.display().to_string()));
+    assert!(!is_sendable_photo(&p_tr.display().to_string()));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn telegram_dispatches_distinct_sessions_concurrently_without_blocking_commands() {
+    use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, sync::Barrier};
+
+    let barrier = Arc::new(Barrier::new(2));
+    let b2 = barrier.clone();
+    let llm_url = spawn_mock_http(move |_, _| {
+        b2.wait();
+        (200, json!({"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}))
+    });
+
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sent2 = sent.clone();
+    let tg_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let tg_port = tg_l.local_addr().unwrap().port();
+    thread::spawn(move || for mut st in tg_l.incoming().flatten() {
+        let s = sent2.clone();
+        thread::spawn(move || {
+            let mut r = BufReader::new(st.try_clone().unwrap());
+            let (mut first, mut l, mut cl) = (String::new(), String::new(), 0usize);
+            let _ = r.read_line(&mut first);
+            while r.read_line(&mut l).unwrap_or(0) > 0 && !l.trim().is_empty() {
+                if let Some((k, v)) = l.trim().split_once(':') { if k.eq_ignore_ascii_case("content-length") { cl = v.trim().parse().unwrap_or(0); } }
+                l.clear();
+            }
+            let mut buf = vec![0u8; cl];
+            let _ = r.read_exact(&mut buf);
+            if first.contains("/sendMessage") {
+                if let Ok(v) = serde_json::from_slice::<Value>(&buf) { if let Some(t) = v["text"].as_str() { s.lock().unwrap().push(t.to_owned()); } }
+            }
+            let ok = br#"{"ok":true,"result":{"message_id":1}}"#;
+            let _ = st.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", ok.len()).as_bytes());
+            let _ = st.write_all(ok);
+        });
+    });
+
+    let dir = std::env::temp_dir().join(format!("yh-tg-par-{}", uuid::Uuid::new_v4().simple()));
+    let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: llm_url, api_key: String::new(), model: "mock".into(), effort: None }, AgentOptions::default(), "tok".into()));
+    let bot = Arc::new(TelegramBot { token: "T".into(), api_base: format!("http://127.0.0.1:{tg_port}"), state_dir: dir.clone(), shared, owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s1".into()), model_override: Mutex::new(None), session_queues: Mutex::new(HashMap::new()) });
+    let mk = |id: i64, text: &str| json!({"message_id": id, "from": {"id": 42, "is_bot": false}, "chat": {"id": 42, "type": "private"}, "text": text});
+    bot.dispatch_incoming(mk(1, "task one"));
+    bot.dispatch_incoming(mk(2, "/new s2"));
+    bot.dispatch_incoming(mk(3, "task two"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sent.lock().unwrap().iter().filter(|m| m.as_str() == "ok").count() < 2 && std::time::Instant::now() < deadline { thread::sleep(Duration::from_millis(25)); }
+    assert_eq!(sent.lock().unwrap().iter().filter(|m| m.as_str() == "ok").count(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}

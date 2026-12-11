@@ -17,29 +17,47 @@ pub fn run_setup(state_dir: &Path) -> Result<()> {
     let config_dir = session::default_config_dir();
     fs::create_dir_all(&config_dir)?;
     fs::create_dir_all(state_dir)?;
-    println!("=== Yohaku Setup ===\n  1) OpenAI (Responses API)\n  2) Anthropic (Claude)\n  3) Google Gemini (gemini-4-hydrogen)\n  4) OpenAI-compatible (vLLM, Ollama, OpenRouter)");
+    println!("=== Yohaku Setup ===\n  1) OpenAI (Responses API)\n  2) Anthropic (Claude)\n  3) Google Gemini\n  4) OpenAI-compatible (vLLM, Ollama, OpenRouter)\n  5) OpenAI Codex (uses `codex login`)");
     let mut env_lines = Vec::new();
-    match prompt_line("Provider [1/2/3/4] (default 1): ")?.as_str() {
-        "2" => {
-            env_lines.extend(["YOHAKU_MODEL_PROTOCOL=anthropic_compat".into(), format!("ANTHROPIC_API_KEY={}", read_hidden("Anthropic API key: ")?)]);
-            let m = prompt_line("Model (Enter for claude-sonnet-4-6): ")?;
-            if !m.is_empty() { env_lines.push(format!("ANTHROPIC_MODEL={m}")); }
-        }
-        "3" => {
-            env_lines.extend(["YOHAKU_MODEL_PROTOCOL=gemini".into(), format!("GEMINI_API_KEY={}", read_hidden("Gemini API key: ")?)]);
-            let m = prompt_line("Model (Enter for gemini-4-hydrogen): ")?;
-            if !m.is_empty() { env_lines.push(format!("GEMINI_MODEL={m}")); }
-        }
+    match prompt_line("Provider [1/2/3/4/5] (default 1): ")?.as_str() {
+        "2" => env_lines.extend([
+            "YOHAKU_MODEL_PROTOCOL=anthropic_compat".into(),
+            format!("ANTHROPIC_API_KEY={}", read_hidden("Anthropic API key: ")?),
+            format!("ANTHROPIC_MODEL={}", prompt_required("Model name: ")?),
+        ]),
+        "3" => env_lines.extend([
+            "YOHAKU_MODEL_PROTOCOL=gemini".into(),
+            format!("GEMINI_API_KEY={}", read_hidden("Gemini API key: ")?),
+            format!("GEMINI_MODEL={}", prompt_required("Model name: ")?),
+        ]),
         "4" => {
-            env_lines.extend(["YOHAKU_MODEL_PROTOCOL=openai_compat".into(), format!("OPENAI_BASE_URL={}", prompt_line("Base URL: ")?), format!("OPENAI_MODEL={}", prompt_line("Model name: ")?)]);
+            env_lines.extend([
+                "YOHAKU_MODEL_PROTOCOL=openai_compat".into(),
+                format!("OPENAI_BASE_URL={}", prompt_required("Base URL: ")?),
+                format!("OPENAI_MODEL={}", prompt_required("Model name: ")?),
+            ]);
             let k = read_hidden("API key (Enter to skip): ")?;
             if !k.is_empty() { env_lines.push(format!("OPENAI_API_KEY={k}")); }
         }
-        _ => {
-            env_lines.extend(["YOHAKU_MODEL_PROTOCOL=openai_responses".into(), format!("OPENAI_API_KEY={}", read_hidden("OpenAI API key: ")?)]);
-            let m = prompt_line("Model (Enter for gpt-5.4): ")?;
-            if !m.is_empty() { env_lines.push(format!("OPENAI_MODEL={m}")); }
+        "5" => {
+            env_lines.extend([
+                "YOHAKU_MODEL_PROTOCOL=codex".into(),
+                format!("OPENAI_MODEL={}", prompt_required("Model name: ")?),
+            ]);
+            let codex_auth = env_str("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env_str("HOME").or_else(|| env_str("USERPROFILE")).unwrap_or_default()).join(".codex")).join("auth.json");
+            if !codex_auth.is_file() {
+                println!("  Note: {} not found — run `codex login` before chatting.", codex_auth.display());
+            }
         }
+        _ => env_lines.extend([
+            "YOHAKU_MODEL_PROTOCOL=openai_responses".into(),
+            format!("OPENAI_API_KEY={}", read_hidden("OpenAI API key: ")?),
+            format!("OPENAI_MODEL={}", prompt_required("Model name: ")?),
+        ]),
+    }
+    let eff = prompt_line("Reasoning effort [low/medium/high/max] (Enter for default): ")?;
+    if !eff.is_empty() && !eff.eq_ignore_ascii_case("default") {
+        env_lines.push(format!("YOHAKU_REASONING_EFFORT={eff}"));
     }
     let tg = read_hidden("\nTelegram BotFather token (Enter to skip): ")?;
     if !tg.trim().is_empty() {
@@ -227,6 +245,19 @@ fn prompt_line(label: &str) -> Result<String> {
     let mut s = String::new();
     io::stdin().lock().read_line(&mut s)?;
     Ok(s.trim().to_owned())
+}
+
+fn prompt_required(label: &str) -> Result<String> {
+    loop {
+        print!("{label}");
+        io::stdout().flush()?;
+        let mut s = String::new();
+        if io::stdin().lock().read_line(&mut s)? == 0 {
+            bail!("{} is required", label.trim_end_matches([':', ' ']));
+        }
+        let trimmed = s.trim();
+        if !trimmed.is_empty() { return Ok(trimmed.to_owned()); }
+    }
 }
 
 fn status_line(ok: bool, label: &str, detail: &str) { println!("  {} {label:<18} {detail}", if ok { "[OK]" } else { "[--]" }); }

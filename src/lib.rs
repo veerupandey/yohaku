@@ -11,3 +11,5 @@ pub mod secrets;
 pub mod session;
 pub mod setup;
 pub mod telegram;
+#[cfg(test)]
+mod test_util;

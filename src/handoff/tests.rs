@@ -1,0 +1,102 @@
+use super::*;
+use base64::Engine;
+use tungstenite::Message;
+
+#[test]
+fn one_time_secret_drop_saves_and_burns_token() {
+    std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
+    let dir = std::env::temp_dir().join(format!("yh-hoff-{}", uuid::Uuid::new_v4().simple()));
+    let session = start(&dir, "secret", Some("store_api_key"), None, 30, true).unwrap();
+    let base = session.url.rsplit_once('/').unwrap().0;
+    assert_eq!(http_fast().get(format!("{base}/_health")).send().unwrap().text().unwrap(), "ok");
+    assert!(http_fast().get(&session.url).send().unwrap().text().unwrap().contains("YOHAKU_SECRET_STORE_API_KEY"));
+    assert_eq!(http_fast().post(&session.url).json(&json!({"value": "BurnAfterReading#1"})).send().unwrap().status(), 200);
+    assert_eq!(session.wait(), "saved");
+    assert_eq!(secrets::resolve_all(&dir).get("STORE_API_KEY").map(String::as_str), Some("BurnAfterReading#1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn browser_handoff_filters_and_switches_tabs_and_dispatches_drag_wheel_key() {
+    let ws_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let ws_port = ws_l.local_addr().unwrap().port();
+    let cdp_cmds: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cmds2 = cdp_cmds.clone();
+    thread::spawn(move || {
+        for stream in ws_l.incoming().flatten() {
+            let cmds = cmds2.clone();
+            thread::spawn(move || {
+                let Ok(mut ws) = tungstenite::accept(stream) else { return };
+                while let Ok(Message::Text(txt)) = ws.read() {
+                    let req: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
+                    let id = req["id"].as_u64().unwrap_or(0);
+                    let m = req["method"].as_str().unwrap_or("");
+                    cmds.lock().unwrap().push(req.clone());
+                    let res = match m {
+                        "Page.getLayoutMetrics" => json!({"cssVisualViewport": {"pageX": 0.0, "pageY": 40.0, "clientWidth": 1000.0, "clientHeight": 700.0}}),
+                        "Page.captureScreenshot" => json!({"data": base64::engine::general_purpose::STANDARD.encode([0xff, 0xd8, 0xff, 0xd9])}),
+                        _ => json!({}),
+                    };
+                    let _ = ws.send(Message::Text(json!({"id": id, "result": res}).to_string().into()));
+                }
+            });
+        }
+    });
+
+    let http_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let http_port = http_l.local_addr().unwrap().port();
+    let activated: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let act2 = activated.clone();
+    thread::spawn(move || {
+        let tabs = json!([
+            {"id": "tab_terms", "type": "page", "title": "Kageha Docs", "url": "https://kageha.ca/docs", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/t1")},
+            {"id": "tab_signup", "type": "page", "title": "Bare & Fair Signup", "url": "https://bareandfair.ca/signup", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/t2")}
+        ]);
+        for mut st in http_l.incoming().flatten() {
+            if let Ok((_, path, _)) = read_http_request(&mut st) {
+                if path == "/json/list" { write_http(&mut st, 200, "application/json", "", tabs.to_string().as_bytes()); }
+                else if let Some(id) = path.strip_prefix("/json/activate/") { act2.lock().unwrap().push(id.to_owned()); write_http(&mut st, 200, "text/plain", "", b"Target activated"); }
+                else { write_http(&mut st, 404, "text/plain", "", b"not found"); }
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("yh-bhoff-{}", uuid::Uuid::new_v4().simple()));
+    let session = start(&dir, "browser", Some("signup"), Some(&format!("http://127.0.0.1:{http_port}")), 30, true).unwrap();
+    assert_eq!(activated.lock().unwrap().as_slice(), &["tab_signup"]);
+
+    let tabs: Value = http_fast().get(format!("{}/tabs", session.url)).send().unwrap().json().unwrap();
+    assert_eq!(tabs["active"], "tab_signup");
+    assert_eq!(tabs["tabs"].as_array().unwrap().len(), 2);
+
+    let frame = http_fast().get(format!("{}/frame", session.url)).send().unwrap();
+    assert_eq!(frame.headers().get("content-type").unwrap(), "image/jpeg");
+    assert_eq!(frame.headers().get("x-viewport-w").unwrap(), "1000");
+    assert_eq!(frame.headers().get("x-viewport-h").unwrap(), "700");
+    assert_eq!(frame.bytes().unwrap().as_ref(), &[0xff, 0xd8, 0xff, 0xd9]);
+
+    for ev in [
+        json!({"kind": "resize", "w": 1440, "h": 820, "mobile": false}),
+        json!({"kind": "down", "x": 120, "y": 240}),
+        json!({"kind": "move", "x": 200, "y": 240, "buttons": 1}),
+        json!({"kind": "up", "x": 200, "y": 240}),
+        json!({"kind": "wheel", "x": 200, "y": 240, "dx": 0, "dy": 320}),
+        json!({"kind": "key", "key": "Enter"}),
+    ] {
+        assert_eq!(http_fast().post(format!("{}/input", session.url)).json(&ev).send().unwrap().status(), 200);
+    }
+    assert_eq!(http_fast().post(format!("{}/tab", session.url)).json(&json!({"id": "tab_terms"})).send().unwrap().status(), 200);
+    assert_eq!(activated.lock().unwrap().last().map(String::as_str), Some("tab_terms"));
+    assert_eq!(http_fast().post(format!("{}/done", session.url)).json(&json!({})).send().unwrap().status(), 200);
+    assert_eq!(session.wait(), "done");
+
+    let logged = cdp_cmds.lock().unwrap();
+    assert!(logged.iter().any(|c| c["method"] == "Page.bringToFront"));
+    assert!(logged.iter().any(|c| c["method"] == "Page.captureScreenshot" && c["params"]["clip"]["scale"] == 1 && c["params"]["clip"]["y"] == 40.0));
+    assert!(logged.iter().any(|c| c["method"] == "Input.dispatchMouseEvent" && c["params"]["type"] == "mousePressed" && c["params"]["buttons"] == 1));
+    assert!(logged.iter().any(|c| c["method"] == "Input.dispatchMouseEvent" && c["params"]["type"] == "mouseWheel" && c["params"]["deltaY"] == 320.0));
+    assert!(logged.iter().any(|c| c["method"] == "Emulation.setDeviceMetricsOverride" && c["params"]["width"] == 1440));
+    assert!(logged.iter().any(|c| c["method"] == "Emulation.clearDeviceMetricsOverride"));
+    assert!(logged.iter().any(|c| c["method"] == "Input.dispatchKeyEvent" && c["params"]["key"] == "Enter" && c["params"]["windowsVirtualKeyCode"] == 13));
+    let _ = std::fs::remove_dir_all(&dir);
+}

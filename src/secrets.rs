@@ -135,7 +135,7 @@ mod tests {
     fn normalizes_and_redacts_secrets() {
         assert_eq!(normalize_name("gmail-app pass").unwrap(), "GMAIL_APP_PASS");
         let mut map = BTreeMap::new();
-        map.insert("WORKDAY_PASS".into(), "S3cr3t!Pass#9".into());
+        map.insert("STORE_API_KEY".into(), "S3cr3t!Pass#9".into());
         let b64 = base64::engine::general_purpose::STANDARD.encode("S3cr3t!Pass#9");
         let scrubbed = redact(&format!("logged in with S3cr3t!Pass#9 and encoded {b64} and S3cr3t%21Pass%239"), &map);
         assert!(!scrubbed.contains("S3cr3t!Pass#9") && !scrubbed.contains(&b64) && !scrubbed.contains("S3cr3t%21Pass%239"));
@@ -146,10 +146,10 @@ mod tests {
     fn file_vault_roundtrip() {
         std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
         let dir = std::env::temp_dir().join(format!("yh-sec-{}", uuid::Uuid::new_v4().simple()));
-        assert_eq!(set(&dir, "linkedin-pass", "topsecret123").unwrap(), "LINKEDIN_PASS");
-        assert_eq!(list_names(&dir), vec!["LINKEDIN_PASS"]);
-        assert_eq!(resolve_all(&dir).get("LINKEDIN_PASS").map(String::as_str), Some("topsecret123"));
-        assert!(delete(&dir, "linkedin-pass").unwrap() && list_names(&dir).is_empty());
+        assert_eq!(set(&dir, "store-token", "topsecret123").unwrap(), "STORE_TOKEN");
+        assert_eq!(list_names(&dir), vec!["STORE_TOKEN"]);
+        assert_eq!(resolve_all(&dir).get("STORE_TOKEN").map(String::as_str), Some("topsecret123"));
+        assert!(delete(&dir, "store-token").unwrap() && list_names(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

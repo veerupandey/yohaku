@@ -23,18 +23,14 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
-/// Effective working context window for `[meter]` (272k standard-rate/attention cap for 1M models
-/// unless `YOHAKU_CONTEXT_WINDOW` is explicitly set).
+/// Effective working context window for `[meter]` (200k default unless `YOHAKU_CONTEXT_WINDOW`
+/// is explicitly set).
 pub fn context_window_for_model(model: &str) -> u64 {
     context_window_for_model_with_override(model, env_str("YOHAKU_CONTEXT_WINDOW").as_deref())
 }
 
-pub fn context_window_for_model_with_override(model: &str, env_override: Option<&str>) -> u64 {
-    if let Some(v) = env_override.and_then(|s| s.parse::<u64>().ok()).filter(|&n| n >= 4_000) { return v; }
-    let m = model.to_ascii_lowercase();
-    if ["gemini-", "gpt-4.1", "gpt-5", "gpt-6", "/o3", "/o4"].iter().any(|k| m.contains(k)) || m.starts_with("o3") || m.starts_with("o4") { return 272_000; }
-    if ["gpt-4o", "deepseek", "qwen", "llama"].iter().any(|k| m.contains(k)) { return 128_000; }
-    200_000
+pub fn context_window_for_model_with_override(_model: &str, env_override: Option<&str>) -> u64 {
+    env_override.and_then(|s| s.parse::<u64>().ok()).filter(|&n| n >= 4_000).unwrap_or(200_000)
 }
 
 pub fn list_memory_files(state_dir: &Path, max_entries: usize) -> (Vec<String>, usize) {
@@ -268,13 +264,11 @@ mod tests {
 
     #[test]
     fn infers_context_windows_and_respects_override() {
-        assert_eq!(context_window_for_model_with_override("gpt-5.4", None), 272_000);
-        assert_eq!(context_window_for_model_with_override("gpt-6.1-terra", None), 272_000);
-        assert_eq!(context_window_for_model_with_override("openai/gpt-6.1-terra", None), 272_000);
-        assert_eq!(context_window_for_model_with_override("claude-sonnet-4-6", None), 200_000);
-        assert_eq!(context_window_for_model_with_override("gemini-2.5-pro", None), 272_000);
-        assert_eq!(context_window_for_model_with_override("gpt-4o", None), 128_000);
-        assert_eq!(context_window_for_model_with_override("gpt-5.4", Some("64000")), 64_000);
+        assert_eq!(context_window_for_model_with_override("test-model", None), 200_000);
+        assert_eq!(context_window_for_model_with_override("test-model", Some("64000")), 64_000);
+        assert_eq!(context_window_for_model_with_override("test-model", Some("1048576")), 1_048_576);
+        assert_eq!(context_window_for_model_with_override("test-model", Some("100")), 200_000);
+        assert_eq!(context_window_for_model_with_override("test-model", Some("abc")), 200_000);
     }
 
     #[test]

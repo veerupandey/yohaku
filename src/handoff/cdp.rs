@@ -1,0 +1,104 @@
+use crate::session::http_fast;
+use anyhow::{bail, Context, Result};
+use base64::Engine;
+use serde_json::{json, Value};
+use std::{net::TcpStream, time::Duration};
+use tungstenite::{connect, Message};
+
+pub(super) struct CdpTab {
+    http_base: String,
+    target_id: String,
+    ws: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+    seq: u64,
+}
+
+impl CdpTab {
+    fn list_pages(base: &str) -> Result<Vec<Value>> {
+        let pages: Vec<Value> = http_fast().get(format!("{base}/json/list")).send().context("query Chrome CDP /json/list")?.json()?;
+        Ok(pages.into_iter().filter(|p| p["type"].as_str() == Some("page") && p["webSocketDebuggerUrl"].is_string()).collect())
+    }
+
+    pub(super) fn connect(http_base: &str, filter: Option<&str>) -> Result<Self> {
+        let (base, pages) = (http_base.trim_end_matches('/'), Self::list_pages(http_base.trim_end_matches('/'))?);
+        let q = filter.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+        let page = q.as_deref().and_then(|f| pages.iter().find(|p| p["id"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(f)) || p["url"].as_str().is_some_and(|s| s.to_ascii_lowercase().contains(f)) || p["title"].as_str().is_some_and(|s| s.to_ascii_lowercase().contains(f))))
+            .or_else(|| pages.iter().find(|p| p["url"].as_str().is_some_and(|u| u.starts_with("http")))).or_else(|| pages.first()).context("no debuggable Chrome tab found")?;
+        let target_id = page["id"].as_str().unwrap_or("").to_owned();
+        if !target_id.is_empty() { let _ = http_fast().get(format!("{base}/json/activate/{target_id}")).send(); }
+        let (mut ws, _) = connect(page["webSocketDebuggerUrl"].as_str().context("missing webSocketDebuggerUrl")?).context("connect CDP WebSocket")?;
+        if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_mut() { let _ = s.set_read_timeout(Some(Duration::from_secs(4))); }
+        let mut tab = Self { http_base: base.to_owned(), target_id, ws, seq: 0 };
+        let _ = tab.call("Page.bringToFront", json!({}));
+        Ok(tab)
+    }
+
+    pub(super) fn connect_tab(&mut self, filter: Option<&str>) -> Result<()> { *self = Self::connect(&self.http_base, filter)?; Ok(()) }
+    fn with_retry<T>(&mut self, f: impl Fn(&mut Self) -> Result<T>) -> Result<T> {
+        f(self).or_else(|_| { self.connect_tab(Some(&self.target_id.clone())).or_else(|_| self.connect_tab(None))?; f(self) })
+    }
+
+    pub(super) fn tabs_json(&self) -> Result<Value> {
+        let tabs: Vec<Value> = Self::list_pages(&self.http_base)?.into_iter().map(|p| json!({"id": p["id"], "title": p["title"].as_str().filter(|s| !s.is_empty()).or(p["url"].as_str()).unwrap_or("Tab"), "url": p["url"]})).collect();
+        Ok(json!({"active": self.target_id, "tabs": tabs}))
+    }
+
+    pub(super) fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.seq += 1;
+        let id = self.seq;
+        self.ws.send(Message::Text(json!({"id": id, "method": method, "params": params}).to_string().into()))?;
+        loop {
+            match self.ws.read()? {
+                Message::Text(txt) => {
+                    let msg: Value = serde_json::from_str(&txt)?;
+                    if msg["id"].as_u64() == Some(id) { if !msg["error"].is_null() { bail!("CDP error: {}", msg["error"]); } return Ok(msg["result"].clone()); }
+                }
+                Message::Ping(p) => { let _ = self.ws.send(Message::Pong(p)); }
+                Message::Close(_) => bail!("CDP WebSocket closed"),
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn screenshot(&mut self) -> Result<(f64, f64, Vec<u8>)> {
+        self.with_retry(|s| {
+            let m = s.call("Page.getLayoutMetrics", json!({}))?;
+            let vv = &m["cssVisualViewport"];
+            let w = vv["clientWidth"].as_f64().filter(|&v| v > 0.0).or_else(|| m["cssLayoutViewport"]["clientWidth"].as_f64()).unwrap_or(1280.0);
+            let h = vv["clientHeight"].as_f64().filter(|&v| v > 0.0).or_else(|| m["cssLayoutViewport"]["clientHeight"].as_f64()).unwrap_or(800.0);
+            let shot = s.call("Page.captureScreenshot", json!({"format": "jpeg", "quality": 70, "fromSurface": true, "clip": {"x": vv["pageX"].as_f64().unwrap_or(0.0), "y": vv["pageY"].as_f64().unwrap_or(0.0), "width": w, "height": h, "scale": 1}}))?;
+            Ok((w, h, base64::engine::general_purpose::STANDARD.decode(shot["data"].as_str().unwrap_or("")).context("decode CDP screenshot")?))
+        })
+    }
+
+    pub(super) fn dispatch_input(&mut self, ev: &Value) -> Result<()> {
+        self.with_retry(|s| {
+            let (x, y) = (ev["x"].as_f64().unwrap_or(0.0), ev["y"].as_f64().unwrap_or(0.0));
+            let m = |s: &mut Self, p: Value| s.call("Input.dispatchMouseEvent", p).map(|_| ());
+            match ev["kind"].as_str() {
+                Some("click" | "down") => {
+                    m(s, json!({"type": "mouseMoved", "x": x, "y": y, "buttons": 0}))?;
+                    m(s, json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1}))?;
+                    if ev["kind"].as_str() == Some("click") { m(s, json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1}))?; }
+                }
+                Some("move") => m(s, json!({"type": "mouseMoved", "x": x, "y": y, "buttons": ev["buttons"].as_i64().unwrap_or(0)}))?,
+                Some("up") => m(s, json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1}))?,
+                Some("wheel") => m(s, json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": ev["dx"].as_f64().unwrap_or(0.0), "deltaY": ev["dy"].as_f64().unwrap_or(0.0)}))?,
+                Some("resize") => {
+                    let (w, h) = (ev["w"].as_i64().unwrap_or(1280).clamp(320, 1600), ev["h"].as_i64().unwrap_or(800).clamp(320, 1200));
+                    s.call("Emulation.setDeviceMetricsOverride", json!({"width": w, "height": h, "deviceScaleFactor": 1, "mobile": ev["mobile"].as_bool().unwrap_or(false)}))?;
+                }
+                Some("text") => if let Some(t) = ev["text"].as_str() { s.call("Input.insertText", json!({"text": t}))?; },
+                Some("key") => if let Some(k) = ev["key"].as_str() {
+                    let vk = match k { "Backspace" => 8, "Tab" => 9, "Enter" => 13, "Escape" => 27, "PageUp" => 33, "PageDown" => 34, "End" => 35, "Home" => 36, "ArrowLeft" => 37, "ArrowUp" => 38, "ArrowRight" => 39, "ArrowDown" => 40, "Delete" => 46, _ => 0 };
+                    for t in ["keyDown", "keyUp"] {
+                        let mut p = json!({"type": t, "key": k, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk});
+                        if t == "keyDown" && k == "Enter" { p["text"] = json!("\r"); }
+                        s.call("Input.dispatchKeyEvent", p)?;
+                    }
+                },
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+}

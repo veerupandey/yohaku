@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/veerupandey/yohaku/releases/latest"><img src="https://img.shields.io/badge/release-v0.4.5-f59e0b?style=for-the-badge" alt="Release v0.4.5"></a>
+  <a href="https://github.com/veerupandey/yohaku/releases/latest"><img src="https://img.shields.io/badge/release-v0.4.6-f59e0b?style=for-the-badge" alt="Release v0.4.6"></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-10b981?style=for-the-badge" alt="macOS · Linux · Windows">
   <img src="https://img.shields.io/badge/runtime-Single%20Rust%20Binary-0ea5e9?style=for-the-badge" alt="Single Rust Binary">
   <a href="https://t.me/BotFather"><img src="https://img.shields.io/badge/interface-Telegram%20%2B%20CLI-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram + CLI"></a>
@@ -53,6 +53,8 @@ It is a single, quiet binary that gives frontier models a real shell, a real bro
 
 ### 1. Install Yohaku
 
+The installer downloads the release binary, verifies its SHA-256 checksum, adds it to `PATH`, and launches `yohaku setup` automatically (set `YOHAKU_NO_SETUP=1` for headless/scripted installs):
+
 **macOS & Linux**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/veerupandey/yohaku/main/install.sh | sh
@@ -63,17 +65,17 @@ curl -fsSL https://raw.githubusercontent.com/veerupandey/yohaku/main/install.sh 
 irm https://raw.githubusercontent.com/veerupandey/yohaku/main/install.ps1 | iex
 ```
 
-### 2. Create your private bot
+### 2. Create your private bot (optional)
 - Open **[@BotFather](https://t.me/BotFather)** in Telegram and send `/newbot`.
 - Choose a name and username — BotFather replies with your **bot token**.
 
-### 3. Connect & say hello
+### 3. Configure model & service (`yohaku setup`)
+`yohaku setup` prompts for your provider (`OpenAI`, `Anthropic`, `Google Gemini`, `OpenAI-compatible`, or `OpenAI Codex`), API key (or `codex login`), model name, optional reasoning effort, and optional BotFather token, then starts the background service. Afterwards verify everything with:
 ```sh
-yohaku setup     # Paste your model API key + BotFather token, and enable the background service
-yohaku doctor    # Verify everything is green
+yohaku doctor
 ```
 
-Open your new bot in Telegram and send `Hi` — your first message locks you in as the sole owner.
+Open your bot in Telegram and send `Hi` — your first message locks you in as the sole owner. See [Model Configuration & Switching](docs/reference.md#model-configuration--switching) for env vars and live `/model` provider profiles.
 
 > **Prefer the terminal?** Skip the BotFather token during setup and run `yohaku`. Terminal and Telegram always share the same live sessions.
 

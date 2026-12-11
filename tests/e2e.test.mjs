@@ -64,8 +64,8 @@ test("Single-binary E2E: built-in Telegram + live Chromium CDP persistence + ski
         message_id: 101,
         from: { id: 42, is_bot: false },
         chat: { id: 42, type: "private" },
-        caption: "Apply to Acme with my attached resume",
-        document: { file_id: "file_resume_1", file_name: "resume.pdf", mime_type: "application/pdf", file_size: 24 },
+        caption: "Audit bareandfair.ca with my attached launch brief",
+        document: { file_id: "file_brief_1", file_name: "launch-brief.pdf", mime_type: "application/pdf", file_size: 24 },
       },
     },
   ];
@@ -79,7 +79,7 @@ test("Single-binary E2E: built-in Telegram + live Chromium CDP persistence + ski
     const url = req.url || "";
     if (url.startsWith("/file/bot")) {
       res.writeHead(200, { "Content-Type": "application/pdf" });
-      res.end(Buffer.from("%PDF-1.4\nSample Resume\n"));
+      res.end(Buffer.from("%PDF-1.4\nSample Launch Brief\n"));
       return;
     }
     const method = url.split("/").pop();
@@ -97,14 +97,14 @@ test("Single-binary E2E: built-in Telegram + live Chromium CDP persistence + ski
       return;
     }
     if (method === "getFile") {
-      res.end(JSON.stringify({ ok: true, result: { file_path: "docs/resume.pdf" } }));
+      res.end(JSON.stringify({ ok: true, result: { file_path: "docs/launch-brief.pdf" } }));
       return;
     }
     res.end(JSON.stringify({ ok: true, result: { message_id: tgCalls.length } }));
 
     // Trigger Turn 2 as soon as Turn 1's final reply arrives (skip mid-turn notify!)
     const sentMsgs = tgCalls.filter((c) => c.method === "sendMessage");
-    if (sentMsgs.some((m) => m.body.text.includes("Acme")) && !turn2Queued) {
+    if (sentMsgs.some((m) => m.body.text.includes("Kageha")) && !turn2Queued) {
       turn2Queued = true;
       pendingUpdates.push({
         update_id: 2,
@@ -140,7 +140,7 @@ test("Single-binary E2E: built-in Telegram + live Chromium CDP persistence + ski
 set -e
 test -z "$TELEGRAM_BOT_TOKEN"
 "${BINARY}" react "👨‍💻"
-"${BINARY}" notify "Working on your **application** now..."
+"${BINARY}" notify "Working on your **storefront audit** now..."
 "${BINARY}" schedule add --id "followup-1" --in 1s "Check status"
 ls "$YOHAKU_INBOX"
 echo "SIGNED_IN_CDP=$YOHAKU_CHROME_CDP_URL"
@@ -168,7 +168,7 @@ with sync_playwright() as p:
     print("TURN1_FILLED=" + page.input_value("#name"))
     b.close()
 PY
-echo "# Job Applications" > "$YOHAKU_SKILLS/job-applications.md"
+echo "# Site Audit" > "$YOHAKU_SKILLS/site-audit.md"
 `;
       message = {
         role: "assistant",
@@ -176,7 +176,7 @@ echo "# Job Applications" > "$YOHAKU_SKILLS/job-applications.md"
         tool_calls: [{ id: "call_1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: script, timeout_s: 30 }) } }],
       };
     } else if (llmStep === 2) {
-      message = { role: "assistant", content: "Filled **Acme** form and kept tab open. Reply with the 8-digit verification code." };
+      message = { role: "assistant", content: "Updated **Kageha** form and kept tab open. Reply with the 8-digit verification code." };
     } else if (llmStep === 3) {
       const script = `
 set -e
@@ -195,7 +195,7 @@ with sync_playwright() as p:
     b.close()
 PY
 cp receipt.txt "$YOHAKU_OUTBOX/receipt.txt"
-echo "- Acme submitted with 12345678" >> "$YOHAKU_MEMORY"
+echo "- Kageha submitted with 12345678" >> "$YOHAKU_MEMORY"
 kill "$(cat chrome.pid)" 2>/dev/null || true
 `;
       message = {
@@ -238,7 +238,7 @@ kill "$(cat chrome.pid)" 2>/dev/null || true
           TELEGRAM_BOT_TOKEN: "TEST_TOKEN",
           TELEGRAM_OWNER_ID: "42",
           TELEGRAM_API_BASE: `http://127.0.0.1:${tgPort}`,
-          YOHAKU_TELEGRAM_SESSION: "acme-e2e",
+          YOHAKU_TELEGRAM_SESSION: "kageha-e2e",
         },
         stdio: ["ignore", "pipe", "pipe"],
       }
@@ -254,8 +254,8 @@ kill "$(cat chrome.pid)" 2>/dev/null || true
 
     const sentMsgs = tgCalls.filter((c) => c.method === "sendMessage");
     assert.ok(sentMsgs.length >= 4, `expected notify + turn1 + turn2 + scheduled reply, got ${sentMsgs.length}`);
-    assert.ok(sentMsgs.some((m) => m.body.parse_mode === "HTML" && /Working on your <b>application<\/b>/.test(m.body.text)));
-    assert.ok(sentMsgs.some((m) => /<b>Acme<\/b>/.test(m.body.text)));
+    assert.ok(sentMsgs.some((m) => m.body.parse_mode === "HTML" && /Working on your <b>storefront audit<\/b>/.test(m.body.text)));
+    assert.ok(sentMsgs.some((m) => /<b>Kageha<\/b>/.test(m.body.text)));
     assert.ok(!sentMsgs.some((m) => m.body.text.includes("get started")), "No canned ack");
     assert.ok(sentMsgs.some((m) => /<b>12345678<\/b>/.test(m.body.text)));
     assert.ok(sentMsgs.some((m) => m.body.text.includes("Scheduled check complete!")));
@@ -283,11 +283,11 @@ kill "$(cat chrome.pid)" 2>/dev/null || true
     assert.equal(capturedSystems[0], capturedSystems[1]);
     assert.ok(capturedSystems[0].includes("YOHAKU_SECRET_DEMO_PASS"));
     assert.ok(!capturedSystems[0].includes("UltraSecret#99"));
-    assert.ok(capturedSystems[2].includes("job-applications.md"));
+    assert.ok(capturedSystems[2].includes("site-audit.md"));
 
     // Persisted memory & history (2 user turns + 1 scheduled turn = 10 msgs)
-    const sessionDir = join(stateDir, "sessions", "acme-e2e");
-    assert.match(await readFile(join(sessionDir, "memory.md"), "utf8"), /Acme submitted with 12345678/);
+    const sessionDir = join(stateDir, "sessions", "kageha-e2e");
+    assert.match(await readFile(join(sessionDir, "memory.md"), "utf8"), /Kageha submitted with 12345678/);
     const history = JSON.parse(await readFile(join(sessionDir, "history.json"), "utf8"));
     assert.equal(history.length, 10);
   } finally {

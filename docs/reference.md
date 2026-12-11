@@ -11,6 +11,29 @@ cargo build --release
 cp target/release/yohaku ~/.local/bin/yohaku
 ```
 
+## Model Configuration & Switching
+
+`yohaku setup` writes `~/.config/yohaku/config.env` (`%APPDATA%\yohaku\config.env` on Windows) with `0600` permissions. For headless/scripted installs, set `YOHAKU_NO_SETUP=1` when running `install.sh` / `install.ps1` and configure env vars directly. No default model name is hardcoded.
+
+| Protocol (`YOHAKU_MODEL_PROTOCOL`) | Required Env Vars |
+| --- | --- |
+| `openai_responses` | `OPENAI_API_KEY`, `OPENAI_MODEL` (or `YOHAKU_MODEL_NAME`) |
+| `codex` | `OPENAI_MODEL` (or `YOHAKU_MODEL_NAME`) + `codex login` (`~/.codex/auth.json`) |
+| `anthropic_compat` | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` (or `YOHAKU_MODEL_NAME`) |
+| `gemini` | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), `GEMINI_MODEL` (or `YOHAKU_MODEL_NAME`) |
+| `openai_compat` | `OPENAI_BASE_URL`, `OPENAI_MODEL` (or `YOHAKU_MODEL_NAME`), optional `OPENAI_API_KEY` |
+
+Optional model env vars: `YOHAKU_REASONING_EFFORT` (`low`, `medium`, `high`, `max`, `default`), `YOHAKU_CONTEXT_WINDOW`, `YOHAKU_MAX_OUTPUT_TOKENS`, `YOHAKU_NO_STREAM=1`, `YOHAKU_ATIF_PATH`.
+
+**Multi-provider profiles & live switching:** store additional `.env` files in `~/.config/yohaku/providers/<name>.env`, then switch per-run or live in Telegram:
+
+```sh
+yohaku chat --model <model[@effort]>                  # Override model / reasoning effort
+yohaku chat --model <profile>[:<model>][@<effort>]     # Switch provider profile (and optional model/effort)
+```
+
+In Telegram: `/model` (show active), `/model <provider[:model]> [effort]`, `/model @<effort>`, `/model default`.
+
 ## Signed-In Browser & Isolated Profiles
 
 ```sh
@@ -23,10 +46,10 @@ yohaku browser --profile worker-1 --port 0 --headless --json # Isolated parallel
 Passwords never touch Telegram or LLM APIs. Values live in macOS Keychain, Windows DPAPI, 1Password (`op://`), or a `chmod 600` vault, are injected as `YOHAKU_SECRET_*`, and are automatically redacted from tool outputs.
 
 ```sh
-yohaku secret set workday_pass      # Hidden prompt -> OS keychain / vault
+yohaku secret set store_api_key     # Hidden prompt -> OS keychain / vault
 yohaku secret list                  # Lists YOHAKU_SECRET_* names only (never values)
-yohaku secret delete workday_pass   # Remove stored secret
-yohaku handoff secret workday_pass  # 1-time mobile link (Tailscale -> cloudflared -> localhost)
+yohaku secret delete store_api_key  # Remove stored secret
+yohaku handoff secret store_api_key # 1-time mobile link (Tailscale -> cloudflared -> localhost)
 yohaku handoff browser [filter]     # 1-time live browser view (click/drag/scroll/tab switcher) for CAPTCHA / SSO / 2FA
 ```
 
@@ -44,18 +67,18 @@ yohaku service uninstall  # Remove the background service
 ## Proactive Schedules & Telegram Helpers
 
 ```sh
-yohaku schedule add --in 2h "Check Gmail for interview reply"
-yohaku schedule add --every 24h "Scan LinkedIn for Senior AI Engineer roles in Vancouver"
+yohaku schedule add --in 2h "Check kageha.ca uptime and inbox alerts"
+yohaku schedule add --every 24h "Audit bareandfair.ca storefront pages and send a summary"
 yohaku schedule list
 yohaku schedule remove <id>
-yohaku notify "Applied to #1, starting #2..."   # Mid-task Telegram progress ping
+yohaku notify "Finished auditing kageha.ca, starting bareandfair.ca..."   # Mid-task Telegram progress ping
 yohaku react "🔥"                               # Native emoji reaction on latest message
 ```
 
 ## Parallel Subagents, Isolated Browsers & Stop Control
 
 ```sh
-yohaku chat -s worker-1 --fresh --max-rounds 8 -p "Research Acme" --json
+yohaku chat -s worker-1 --fresh --max-rounds 8 -p "Audit kageha.ca" --json
 yohaku browser --profile worker-1 --port 0 --headless --json
 yohaku stop worker-1          # Stops session + any child subagents it spawned
 yohaku stop --all             # Stops all currently running sessions
@@ -69,11 +92,11 @@ yohaku memory show -s <session>        # Inspect memory for a specific session
 yohaku memory consolidate [-s <id>]    # Run an autonomous memory/skill consolidation pass now
 ```
 
-Useful env overrides: `YOHAKU_CONTEXT_WINDOW` (overrides effective working window in `[meter]`), `YOHAKU_AUTO_CONSOLIDATE` (`0` disables idle daemon consolidation), `YOHAKU_MEMORY_MODEL`.
+Useful env overrides: `YOHAKU_CONTEXT_WINDOW` (overrides effective working window in `[meter]`), `YOHAKU_MAX_OUTPUT_TOKENS` (caps per-request output tokens), `YOHAKU_ATIF_PATH` (writes live `ATIF-v1.6` trajectory JSON), `YOHAKU_AUTO_CONSOLIDATE` (`0` disables idle daemon consolidation), `YOHAKU_MEMORY_MODEL`.
 
 ## Telegram Commands
 
-`/start`, `/help`, `/new [name]`, `/use <name>`, `/sessions`, `/memory`, `/consolidate`, `/skills`, `/schedules`, `/secrets`, `/handoff <secret NAME | browser>`, `/reset`, `/stop [session|all]`, `/meter`, `/cdp`
+`/start`, `/help`, `/model [provider[:model] [effort]|@effort|default]`, `/new [name]`, `/use <name>`, `/sessions`, `/memory`, `/consolidate`, `/skills`, `/schedules`, `/secrets`, `/handoff <secret NAME | browser>`, `/reset`, `/stop [session|all]`, `/meter`, `/cdp`
 
 Distinct Telegram sessions run concurrently without blocking slash commands, and attachments are saved directly into `$YOHAKU_INBOX`.
 

@@ -141,11 +141,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("yh-bash-sec-{}", uuid::Uuid::new_v4().simple()));
         let paths = SessionPaths::from_root(&dir, "test");
         paths.ensure_dirs().unwrap();
-        secrets::set(&dir, "workday_pass", "MyTopSecret#42").unwrap();
+        secrets::set(&dir, "store_api_key", "MyTopSecret#42").unwrap();
         let cmd = if cfg!(windows) {
-            r#"if ($env:YOHAKU_SECRET_WORKDAY_PASS -ne 'MyTopSecret#42') { exit 1 }; Write-Output ("ok leaked=" + $env:YOHAKU_SECRET_WORKDAY_PASS)"#
+            r#"if ($env:YOHAKU_SECRET_STORE_API_KEY -ne 'MyTopSecret#42') { exit 1 }; Write-Output ("ok leaked=" + $env:YOHAKU_SECRET_STORE_API_KEY)"#
         } else {
-            r#"test "$YOHAKU_SECRET_WORKDAY_PASS" = "MyTopSecret#42" && echo "ok leaked=$YOHAKU_SECRET_WORKDAY_PASS""#
+            r#"test "$YOHAKU_SECRET_STORE_API_KEY" = "MyTopSecret#42" && echo "ok leaked=$YOHAKU_SECRET_STORE_API_KEY""#
         };
         let res = run(&paths, None, cmd, 10, &Arc::new(AtomicBool::new(false))).unwrap();
         assert_eq!(res.exit_code, 0);

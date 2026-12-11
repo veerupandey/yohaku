@@ -90,13 +90,13 @@ mod tests {
         let paths = SessionPaths::from_root(&PathBuf::from("/tmp/yh"), "default");
         let (mem_files, skills, secrets) = (
             vec!["projects.md".into()],
-            vec!["job-applications.md".into()],
+            vec!["site-audit.md".into()],
             vec!["GMAIL_APP_PASS".into()],
         );
         let a = system_prompt_for(&paths, None, "pref", "note", &mem_files, 0, &skills, &secrets, false);
         assert_eq!(a, system_prompt_for(&paths, None, "pref", "note", &mem_files, 0, &skills, &secrets, false));
         assert!(a.contains("projects.md") && a.contains("YOHAKU_MEMORY_DIR"));
-        assert!(a.contains("job-applications.md") && a.contains("YOHAKU_SECRET_GMAIL_APP_PASS") && a.contains("nohup chromium"));
+        assert!(a.contains("site-audit.md") && a.contains("YOHAKU_SECRET_GMAIL_APP_PASS") && a.contains("nohup chromium"));
         assert!(a.contains("yohaku chat -s <worker> --fresh") && a.contains("yohaku browser --profile <name> --port 0"));
         assert!(a.contains("\"images\":[\"path.png\"]") && a.contains("Managing context is yours") && !a.contains("internal telemetry"));
         assert!(a.split_whitespace().count() < 200, "unix prompt was {} words", a.split_whitespace().count());

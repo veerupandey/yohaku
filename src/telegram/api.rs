@@ -1,0 +1,197 @@
+use crate::session::{floor_char_boundary, http_client};
+use anyhow::{bail, Context, Result};
+use reqwest::blocking::multipart;
+use serde_json::{json, Value};
+use std::{fs, io::Read, path::Path};
+
+pub(super) fn tg_json_api(api_base: &str, token: &str, method: &str, body: &Value) -> Result<Value> {
+    let resp = http_client().post(format!("{}/bot{token}/{method}", api_base.trim_end_matches('/'))).json(body).send().with_context(|| format!("Telegram {method} failed"))?;
+    let (status, data) = (resp.status(), resp.json::<Value>().unwrap_or(Value::Null));
+    if !status.is_success() || data["ok"].as_bool() != Some(true) { bail!("Telegram {method} HTTP {status}: {}", data["description"].as_str().unwrap_or("failed")); }
+    Ok(data["result"].clone())
+}
+
+pub(super) fn send_text_api(api_base: &str, token: &str, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> {
+    let clean = text.replace('\0', "");
+    let clean = if clean.trim().is_empty() { "Done." } else { clean.trim() };
+    for (i, chunk) in split_chunks(clean, 3900).iter().enumerate() {
+        let mut body = json!({"chat_id": chat_id, "text": markdown_to_telegram_html(chunk), "parse_mode": "HTML", "link_preview_options": {"is_disabled": true}});
+        if i == 0 { if let Some(mid) = reply_to { body["reply_parameters"] = json!({"message_id": mid, "allow_sending_without_reply": true}); } }
+        if tg_json_api(api_base, token, "sendMessage", &body).is_err() {
+            body["text"] = json!(chunk);
+            if let Some(obj) = body.as_object_mut() { obj.remove("parse_mode"); }
+            tg_json_api(api_base, token, "sendMessage", &body)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn send_files_api(api_base: &str, token: &str, chat_id: i64, paths: &[String], reply_to: Option<i64>) -> Result<()> {
+    let base = api_base.trim_end_matches('/');
+    let (photos, others): (Vec<&str>, Vec<&str>) = paths.iter().map(String::as_str).partition(|p| is_sendable_photo(p));
+    for (idx, batch) in photos.chunks(10).enumerate() {
+        if batch.len() >= 2 {
+            let mut form = multipart::Form::new().text("chat_id", chat_id.to_string());
+            if idx == 0 { if let Some(mid) = reply_to { form = form.text("reply_parameters", json!({"message_id": mid, "allow_sending_without_reply": true}).to_string()); } }
+            let mut media = Vec::new();
+            for (i, path) in batch.iter().enumerate() {
+                let f = format!("photo{i}");
+                form = form.part(f.clone(), multipart::Part::bytes(fs::read(path)?).file_name(clean_filename(path)));
+                media.push(json!({"type": "photo", "media": format!("attach://{f}")}));
+            }
+            let resp = http_client().post(format!("{base}/bot{token}/sendMediaGroup")).multipart(form.text("media", Value::Array(media).to_string())).send()?;
+            if !resp.status().is_success() { bail!("Telegram sendMediaGroup HTTP {}", resp.status()); }
+        } else if let Some(single) = batch.first() {
+            send_single_file_api(base, token, chat_id, single, reply_to)?;
+        }
+    }
+    for path in others { send_single_file_api(base, token, chat_id, path, reply_to)?; }
+    Ok(())
+}
+
+fn send_single_file_api(base: &str, token: &str, chat_id: i64, path: &str, reply_to: Option<i64>) -> Result<()> {
+    let name = clean_filename(path);
+    let (method, field) = if is_sendable_photo(path) { ("sendPhoto", "photo") } else if name.to_ascii_lowercase().ends_with(".mp4") { ("sendVideo", "video") } else { ("sendDocument", "document") };
+    let mut form = multipart::Form::new().text("chat_id", chat_id.to_string()).part(field, multipart::Part::bytes(fs::read(path)?).file_name(name));
+    if let Some(mid) = reply_to { form = form.text("reply_parameters", json!({"message_id": mid, "allow_sending_without_reply": true}).to_string()); }
+    let resp = http_client().post(format!("{base}/bot{token}/{method}")).multipart(form).send()?;
+    if !resp.status().is_success() { bail!("Telegram {method} HTTP {}", resp.status()); }
+    Ok(())
+}
+
+pub fn send_proactive_text(api_base: &str, token: &str, chat_id: i64, text: &str) -> Result<()> {
+    if text.trim().is_empty() { Ok(()) } else { send_text_api(api_base, token, chat_id, text, None) }
+}
+
+pub fn deliver_proactive(api_base: &str, token: &str, chat_id: i64, reply: &str, files: &[String]) -> Result<()> {
+    send_proactive_text(api_base, token, chat_id, reply)?;
+    if !files.is_empty() { send_files_api(api_base, token, chat_id, files, None)?; }
+    Ok(())
+}
+
+pub fn send_reaction(api_base: &str, token: &str, chat_id: i64, message_id: i64, emoji: &str) -> Result<String> {
+    let e = emoji.trim();
+    let e = if e.is_empty() { "👍" } else { e };
+    tg_json_api(api_base, token, "setMessageReaction", &json!({"chat_id": chat_id, "message_id": message_id, "reaction": [{"type": "emoji", "emoji": e}]}))?;
+    Ok(e.to_owned())
+}
+
+fn is_photo(path: &str) -> bool { let l = path.to_ascii_lowercase(); l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".png") || l.ends_with(".webp") }
+
+pub(super) fn is_sendable_photo(path: &str) -> bool {
+    is_photo(path) && !(path.to_ascii_lowercase().ends_with(".png") && fs::read(path).is_ok_and(|b| png_has_transparency(&b)))
+}
+
+/// Streaming O(width) PNG alpha check: opaque RGBA screenshots stay photo albums while transparent PNGs send via `sendDocument`.
+pub fn png_has_transparency(bytes: &[u8]) -> bool {
+    if bytes.len() < 33 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" { return false; }
+    let (mut pos, mut w, mut h, mut depth, mut ctype, mut interlace, mut idat) = (8usize, 0u32, 0u32, 0u8, 0u8, 0u8, Vec::new());
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let Some(end) = (pos + 8).checked_add(len).filter(|&e| e + 4 <= bytes.len()) else { break };
+        let data = &bytes[pos + 8..end];
+        match &bytes[pos + 4..pos + 8] {
+            b"IHDR" if len >= 13 => { w = u32::from_be_bytes(data[0..4].try_into().unwrap()); h = u32::from_be_bytes(data[4..8].try_into().unwrap()); depth = data[8]; ctype = data[9]; interlace = data[12]; }
+            b"tRNS" if (ctype == 3 && data.iter().any(|&a| a < 250)) || (matches!(ctype, 0 | 2) && !data.is_empty()) => return true,
+            b"IDAT" if matches!(ctype, 4 | 6) => idat.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = end + 4;
+    }
+    if !matches!(ctype, 4 | 6) || w == 0 || h == 0 || w > 16_384 || h > 16_384 { return false; }
+    if interlace != 0 { return true; }
+    let (ch, bd) = match (ctype, depth) { (4, 8) => (2, 1), (4, 16) => (2, 2), (6, 8) => (4, 1), (6, 16) => (4, 2), _ => return false };
+    let (bpp, row_bytes) = (ch * bd, (w as usize).saturating_mul(ch * bd));
+    let (mut dec, mut prev, mut curr, mut flt) = (flate2::read::ZlibDecoder::new(idat.as_slice()), vec![0u8; row_bytes], vec![0u8; row_bytes], [0u8; 1]);
+    for _ in 0..h {
+        if dec.read_exact(&mut flt).is_err() || dec.read_exact(&mut curr).is_err() { return false; }
+        for i in 0..row_bytes {
+            let (a, b, c) = (if i >= bpp { curr[i - bpp] } else { 0 }, prev[i], if i >= bpp { prev[i - bpp] } else { 0 });
+            let add = match flt[0] {
+                0 => 0, 1 => a, 2 => b, 3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                4 => { let (ai, bi, ci) = (i32::from(a), i32::from(b), i32::from(c)); let p = ai + bi - ci; let (pa, pb, pc) = ((p - ai).abs(), (p - bi).abs(), (p - ci).abs()); if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c } }
+                _ => return false,
+            };
+            curr[i] = curr[i].wrapping_add(add);
+        }
+        if curr.chunks_exact(bpp).any(|px| px[bpp - bd] < 250) { return true; }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    false
+}
+
+fn clean_filename(path: &str) -> String {
+    let name = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    name.split_once('-').filter(|(p, r)| p.len() >= 10 && p.chars().all(|c| c.is_ascii_digit()) && !r.is_empty()).map_or(name, |(_, r)| r).to_owned()
+}
+
+fn escape_html(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") }
+
+pub fn markdown_to_telegram_html(input: &str) -> String {
+    let text = input.replace('\0', "").replace("\r\n", "\n");
+    let (mut out, mut in_code, mut lang, mut code, mut first) = (String::with_capacity(text.len() + 32), false, String::new(), String::new(), true);
+    let nl = |o: &mut String, f: &mut bool| { if !*f { o.push('\n'); } *f = false; };
+    for line in text.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("```") {
+            if !in_code { in_code = true; lang = rest.trim().into(); code.clear(); } else {
+                nl(&mut out, &mut first);
+                let body = escape_html(code.trim_end_matches('\n'));
+                out.push_str(&if lang.is_empty() { format!("<pre>{body}</pre>") } else { format!("<pre><code class=\"language-{}\">{body}</code></pre>", escape_html(&lang)) });
+                in_code = false;
+            }
+            continue;
+        }
+        if in_code { code.push_str(line); code.push('\n'); continue; }
+        nl(&mut out, &mut first);
+        let t = line.trim_start();
+        let h = t.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&h) && t[h..].starts_with(' ') { out.push_str(&format!("<b>{}</b>", format_inline(&t[h + 1..]))); }
+        else if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) { out.push_str(&format!("{}• {}", &line[..line.len() - t.len()], format_inline(rest))); }
+        else { out.push_str(&format_inline(line)); }
+    }
+    if in_code { nl(&mut out, &mut first); out.push_str(&format!("<pre>{}</pre>", escape_html(code.trim_end_matches('\n')))); }
+    out
+}
+
+fn format_inline(line: &str) -> String {
+    let (mut out, b, mut i) = (String::with_capacity(line.len() + 16), line.as_bytes(), 0);
+    while i < b.len() {
+        if b[i] == b'`' { if let Some(e) = line[i + 1..].find('`') { out.push_str(&format!("<code>{}</code>", escape_html(&line[i + 1..i + 1 + e]))); i += e + 2; continue; } }
+        if b[i] == b'[' {
+            if let Some(cb) = line[i + 1..].find(']') {
+                let a = i + cb + 2;
+                if let Some(cp) = line[a..].strip_prefix('(').and_then(|s| s.find(')')) {
+                    let url = &line[a + 1..a + 1 + cp];
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        out.push_str(&format!("<a href=\"{}\">{}</a>", escape_html(url), escape_html(&line[i + 1..i + 1 + cb])));
+                        i = a + cp + 2; continue;
+                    }
+                }
+            }
+        }
+        if line[i..].starts_with("**") { if let Some(e) = line[i + 2..].find("**").filter(|&e| e > 0) { out.push_str(&format!("<b>{}</b>", escape_html(&line[i + 2..i + 2 + e]))); i += e + 4; continue; } }
+        if b[i] == b'*' && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            if let Some(e) = line[i + 1..].find('*').filter(|&e| e > 0 && !line[i + 1..].starts_with(' ')) {
+                out.push_str(&format!("<i>{}</i>", escape_html(&line[i + 1..i + 1 + e]))); i += e + 2; continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        match ch { '&' => out.push_str("&amp;"), '<' => out.push_str("&lt;"), '>' => out.push_str("&gt;"), _ => out.push(ch) }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn split_chunks(text: &str, limit: usize) -> Vec<String> {
+    if text.len() <= limit { return vec![text.to_owned()]; }
+    let (mut chunks, mut rest) = (Vec::new(), text);
+    while rest.len() > limit {
+        let b = floor_char_boundary(rest, limit);
+        let cut = rest[..b].rfind("\n\n").filter(|&p| p >= b / 2).or_else(|| rest[..b].rfind('\n').filter(|&p| p >= b / 2)).unwrap_or(b);
+        chunks.push(rest[..cut].trim_end().to_owned());
+        rest = rest[cut..].trim_start();
+    }
+    if !rest.is_empty() { chunks.push(rest.to_owned()); }
+    chunks
+}
