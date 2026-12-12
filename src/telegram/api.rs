@@ -1,8 +1,8 @@
-use crate::session::{floor_char_boundary, http_client};
+use crate::session::{floor_char_boundary, http_client, http_fast};
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::multipart;
 use serde_json::{json, Value};
-use std::{fs, io::Read, path::Path};
+use std::{fs, io::Read, path::Path, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread, time::Duration};
 
 pub(super) fn tg_json_api(api_base: &str, token: &str, method: &str, body: &Value) -> Result<Value> {
     let resp = http_client().post(format!("{}/bot{token}/{method}", api_base.trim_end_matches('/'))).json(body).send().with_context(|| format!("Telegram {method} failed"))?;
@@ -61,6 +61,16 @@ fn send_single_file_api(base: &str, token: &str, chat_id: i64, path: &str, reply
 
 pub fn send_proactive_text(api_base: &str, token: &str, chat_id: i64, text: &str) -> Result<()> {
     if text.trim().is_empty() { Ok(()) } else { send_text_api(api_base, token, chat_id, text, None) }
+}
+
+pub fn start_typing(api_base: &str, token: &str, chat_id: i64) -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (flag, url) = (stop.clone(), format!("{}/bot{token}/sendChatAction", api_base.trim_end_matches('/')));
+    thread::spawn(move || while !flag.load(Ordering::Relaxed) {
+        let _ = http_fast().post(&url).json(&json!({"chat_id": chat_id, "action": "typing"})).send();
+        for _ in 0..40 { if flag.load(Ordering::Relaxed) { break; } thread::sleep(Duration::from_millis(100)); }
+    });
+    stop
 }
 
 pub fn deliver_proactive(api_base: &str, token: &str, chat_id: i64, reply: &str, files: &[String]) -> Result<()> {

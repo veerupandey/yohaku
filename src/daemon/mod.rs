@@ -145,25 +145,30 @@ impl Shared {
 
     pub fn handoff_done_hook(self: &Arc<Self>, session: Option<&str>, mode: &str, name: Option<&str>) -> Option<handoff::DoneHook> {
         let sid = session.map(str::trim).filter(|s| !s.is_empty()).map(session::sanitize_session_id)?;
-        let text = match (mode, name) {
+        let (ack, text) = match (mode, name) {
             ("secret", Some(n)) => {
                 let var = secrets::normalize_name(n).map(|k| secrets::env_var_name(&k)).unwrap_or_else(|_| secrets::env_var_name(n));
-                format!("[Handoff completed] User saved blind secret {var}. Continue the task.")
+                ("Secret saved — resuming…", format!("[Handoff completed] User saved blind secret {var}. Continue the task."))
             }
-            _ => "[Handoff completed] User clicked 'Done — Hand Back' in the browser handoff. Inspect the current browser state and continue the task.".into(),
+            _ => ("Handed back — resuming…", "[Handoff completed] User clicked 'Done — Hand Back' in the browser handoff. Inspect the current browser state and continue the task.".into()),
         };
         let sh = self.clone();
         Some(Arc::new(move |_| {
+            let tg = sh.resolve_telegram_chat(&sid);
+            if let Some((ref base, ref tok, cid)) = tg { let _ = telegram::send_proactive_text(base, tok, cid, ack); }
             if sh.try_steer(&sid, text.clone(), Vec::new()) { return; }
+            let stop_typing = tg.as_ref().map(|(base, tok, cid)| telegram::start_typing(base, tok, *cid));
             let req = Request::Say { session: sid.clone(), text: text.clone(), images: Vec::new(), parent_session: None, model: None, max_rounds: None, fresh: false };
-            match dispatch(req, &sh) {
-                Ok(res) => if let Some((base, tok, cid)) = sh.resolve_telegram_chat(&sid) {
+            let res = dispatch(req, &sh);
+            if let Some(flag) = stop_typing { flag.store(true, Ordering::Relaxed); }
+            match res {
+                Ok(res) => if let Some((base, tok, cid)) = tg.or_else(|| sh.resolve_telegram_chat(&sid)) {
                     let files: Vec<String> = res["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
                     let _ = telegram::deliver_proactive(&base, &tok, cid, res["reply"].as_str().unwrap_or("").trim(), &files);
                 },
                 Err(err) => {
                     eprintln!("handoff resume for '{sid}' failed: {err:#}");
-                    if let Some((base, tok, cid)) = sh.resolve_telegram_chat(&sid) {
+                    if let Some((base, tok, cid)) = tg.or_else(|| sh.resolve_telegram_chat(&sid)) {
                         let _ = telegram::send_proactive_text(&base, &tok, cid, &format!("Handoff resume error: {err:#}"));
                     }
                 }

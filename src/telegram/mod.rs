@@ -2,13 +2,13 @@ mod api;
 #[cfg(test)]
 mod tests;
 
-pub use api::{deliver_proactive, markdown_to_telegram_html, png_has_transparency, send_proactive_text, send_reaction};
+pub use api::{deliver_proactive, markdown_to_telegram_html, png_has_transparency, send_proactive_text, send_reaction, start_typing};
 
 use crate::{
     chrome_cdp,
     daemon::{self, Request, Shared},
     handoff, memory, model, schedule, secrets,
-    session::{self, env_str, floor_char_boundary, http_client, http_fast, now_ms, sanitize_session_id, SessionPaths},
+    session::{self, env_str, floor_char_boundary, http_client, now_ms, sanitize_session_id, SessionPaths},
 };
 use anyhow::{bail, Result};
 use api::{send_files_api, send_text_api, tg_json_api};
@@ -17,7 +17,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
-    sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex},
+    sync::{atomic::Ordering, mpsc, Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -132,12 +132,7 @@ impl TelegramBot {
         let _ = fs::write(self.state_dir.join("telegram-chat.txt"), format!("{chat_id}\n"));
         if let Some(mid) = msg_id { self.shared.set_telegram_target(session, chat_id, mid); }
 
-        let stop_typing = Arc::new(AtomicBool::new(false));
-        let (flag, url) = (stop_typing.clone(), format!("{}/bot{}/sendChatAction", self.api_base, self.token));
-        thread::spawn(move || while !flag.load(Ordering::Relaxed) {
-            let _ = http_fast().post(&url).json(&json!({"chat_id": chat_id, "action": "typing"})).send();
-            for _ in 0..40 { if flag.load(Ordering::Relaxed) { break; } thread::sleep(Duration::from_millis(100)); }
-        });
+        let stop_typing = start_typing(&self.api_base, &self.token, chat_id);
 
         let result = (|| -> Result<()> {
             let (prompt, images) = self.prepare_prompt(session, msg_id, msg, attachment)?;
