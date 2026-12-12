@@ -5,6 +5,8 @@ use serde_json::{json, Value};
 use std::{net::TcpStream, time::Duration};
 use tungstenite::{connect, Message};
 
+const SELECT_GUARD_JS: &str = "(()=>{if(window.__yhSelGuard)return;window.__yhSelGuard=1;const isSel=e=>e.target&&e.target.closest&&e.target.closest('select:not([multiple])');document.addEventListener('mousedown',e=>{const s=isSel(e);if(s&&s.size<=1)e.preventDefault();},true);document.addEventListener('keydown',e=>{const s=isSel(e);if(s&&s.size<=1&&[' ','ArrowDown','ArrowUp','Enter'].includes(e.key))e.preventDefault();},true);})();";
+
 pub(super) struct CdpTab {
     http_base: String,
     target_id: String,
@@ -33,6 +35,8 @@ impl CdpTab {
         tab.call("Page.getLayoutMetrics", json!({})).with_context(|| {
             format!("CDP tab '{}' renderer is unresponsive (hung/blocked) — reopen its URL in a new tab and close the hung tab", tab.target_id)
         })?;
+        let _ = tab.call("Page.addScriptToEvaluateOnNewDocument", json!({"source": SELECT_GUARD_JS}));
+        let _ = tab.call("Runtime.evaluate", json!({"expression": SELECT_GUARD_JS}));
         Ok(tab)
     }
 
@@ -86,7 +90,7 @@ impl CdpTab {
 
     fn apply_select(&mut self, idx: i64) -> Result<()> {
         let expr = format!(
-            "((i)=>{{const s=window.__yhSel;if(!s||i<0||i>=s.options.length||s.options[i].disabled)return false;s.focus();const d=Object.getOwnPropertyDescriptor(s.ownerDocument.defaultView.HTMLSelectElement.prototype,'value');if(d&&d.set)d.set.call(s,s.options[i].value);s.selectedIndex=i;s.dispatchEvent(new Event('input',{{bubbles:true,composed:true}}));s.dispatchEvent(new Event('change',{{bubbles:true,composed:true}}));return true;}})({idx})"
+            "((i)=>{{const s=window.__yhSel;if(!s||i<0||i>=s.options.length||s.options[i].disabled)return false;const d=Object.getOwnPropertyDescriptor(s.ownerDocument.defaultView.HTMLSelectElement.prototype,'value');if(d&&d.set)d.set.call(s,s.options[i].value);s.selectedIndex=i;s.dispatchEvent(new Event('input',{{bubbles:true,composed:true}}));s.dispatchEvent(new Event('change',{{bubbles:true,composed:true}}));s.blur();return true;}})({idx})"
         );
         let _ = self.call("Runtime.evaluate", json!({"expression": expr, "returnByValue": true}))?;
         Ok(())

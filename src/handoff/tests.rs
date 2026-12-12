@@ -185,7 +185,8 @@ fn browser_handoff_intercepts_select_without_mouse_press_and_rejects_hung_render
 
     let logged = cdp_cmds.lock().unwrap();
     assert!(!logged.iter().any(|c| c["method"] == "Input.dispatchMouseEvent" && c["params"]["type"] == "mousePressed"));
-    assert!(logged.iter().any(|c| c["method"] == "Runtime.evaluate" && c["params"]["expression"].as_str().is_some_and(|e| e.contains("window.__yhSel") && e.contains("(1)"))));
+    assert!(logged.iter().any(|c| c["method"] == "Page.addScriptToEvaluateOnNewDocument" && c["params"]["source"].as_str().is_some_and(|s| s.contains("__yhSelGuard"))));
+    assert!(logged.iter().any(|c| c["method"] == "Runtime.evaluate" && c["params"]["expression"].as_str().is_some_and(|e| e.contains("window.__yhSel") && e.contains("s.blur()") && e.contains("(1)"))));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
