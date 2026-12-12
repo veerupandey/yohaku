@@ -252,3 +252,27 @@ fn consolidator_aborts_prune_swap_on_concurrent_history_change() {
     assert_eq!(archives, 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn handoff_done_hook_resumes_idle_session_and_steers_active_session() {
+    let dir = std::env::temp_dir().join(format!("yh-hresume-{}", uuid::Uuid::new_v4().simple()));
+    let url = spawn_mock_http(|_, _| {
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": "Resumed after handoff."}}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}}))
+    });
+    let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "test-model".into(), effort: None }, AgentOptions::default(), "tok".into()));
+    assert!(shared.handoff_done_hook(None, "browser", None).is_none());
+
+    let hook = shared.handoff_done_hook(Some("telegram"), "browser", None).unwrap();
+    hook("done");
+    let hist = SessionPaths::from_root(&dir, "telegram").load_history().unwrap();
+    assert!(hist.iter().any(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("[Handoff completed]"))));
+    assert!(hist.iter().any(|m| m["role"] == "assistant" && m["content"] == "Resumed after handoff."));
+
+    let q = shared.attach_steer_queue("active");
+    let secret_hook = shared.handoff_done_hook(Some("active"), "secret", Some("company_pw")).unwrap();
+    secret_hook("saved");
+    let msgs = q.lock().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].text.contains("YOHAKU_SECRET_COMPANY_PW"));
+    let _ = fs::remove_dir_all(&dir);
+}

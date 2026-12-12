@@ -50,7 +50,7 @@ enum Command {
         url: Option<String>,
     },
     Secret { #[command(subcommand)] action: SecretAction },
-    Handoff { mode: String, name: Option<String>, #[arg(long)] cdp: Option<String>, #[arg(long, default_value_t = 300)] ttl: u64, #[arg(long)] local_only: bool },
+    Handoff { mode: String, name: Option<String>, #[arg(short, long, env = "YOHAKU_SESSION")] session: Option<String>, #[arg(long)] cdp: Option<String>, #[arg(long, default_value_t = 300)] ttl: u64, #[arg(long)] local_only: bool },
     Sessions,
     Skills,
     Memory { #[command(subcommand)] action: Option<MemoryAction> },
@@ -111,9 +111,9 @@ fn main() -> Result<()> {
             }
             SecretAction::Delete { name } => { println!("{}", if secrets::delete(&state_dir, &name)? { format!("Deleted secret {name}.") } else { format!("Secret '{name}' not found.") }); Ok(()) }
         },
-        Some(Command::Handoff { mode, name, cdp, ttl, local_only }) => {
+        Some(Command::Handoff { mode, name, session, cdp, ttl, local_only }) => {
             if !local_only {
-                if let Ok(res) = daemon::call(&state_dir, &json!({"action": "handoff", "mode": mode, "name": name, "cdp": cdp, "ttl": ttl})) {
+                if let Ok(res) = daemon::call(&state_dir, &json!({"action": "handoff", "mode": mode, "name": name, "session": session, "cdp": cdp, "ttl": ttl})) {
                     if res["ready"].as_bool() == Some(true) {
                         println!("{}", json!({"url": res["url"], "mode": res["mode"], "expires_in_s": res["expires_in_s"]}));
                         return Ok(());

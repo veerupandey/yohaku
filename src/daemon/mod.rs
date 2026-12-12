@@ -5,7 +5,7 @@ use crate::{
     agent::{self, AgentOptions},
     chrome_cdp, handoff, memory,
     model::{ModelClient, ProviderConfig},
-    schedule,
+    schedule, secrets,
     session::{self, env_str, write_atomic, SessionPaths},
     telegram,
 };
@@ -41,7 +41,7 @@ pub enum Request {
     Consolidate { #[serde(default)] session: Option<String> },
     React { session: String, emoji: String },
     Notify { session: String, text: String },
-    Handoff { mode: String, #[serde(default)] name: Option<String>, #[serde(default)] cdp: Option<String>, #[serde(default)] ttl: Option<u64> },
+    Handoff { mode: String, #[serde(default)] name: Option<String>, #[serde(default)] cdp: Option<String>, #[serde(default)] ttl: Option<u64>, #[serde(default)] session: Option<String> },
     Ping,
 }
 
@@ -142,6 +142,34 @@ impl Shared {
 
     pub fn cancel(&self, session: &str) -> Vec<String> { self.cancel_tree(session, true) }
     pub fn cancel_all(&self) -> Vec<String> { let mut s: Vec<_> = self.active_cancels.lock().unwrap().iter().map(|(id, f)| { f.store(true, Ordering::Relaxed); id.clone() }).collect(); s.sort(); s }
+
+    pub fn handoff_done_hook(self: &Arc<Self>, session: Option<&str>, mode: &str, name: Option<&str>) -> Option<handoff::DoneHook> {
+        let sid = session.map(str::trim).filter(|s| !s.is_empty()).map(session::sanitize_session_id)?;
+        let text = match (mode, name) {
+            ("secret", Some(n)) => {
+                let var = secrets::normalize_name(n).map(|k| secrets::env_var_name(&k)).unwrap_or_else(|_| secrets::env_var_name(n));
+                format!("[Handoff completed] User saved blind secret {var}. Continue the task.")
+            }
+            _ => "[Handoff completed] User clicked 'Done — Hand Back' in the browser handoff. Inspect the current browser state and continue the task.".into(),
+        };
+        let sh = self.clone();
+        Some(Arc::new(move |_| {
+            if sh.try_steer(&sid, text.clone(), Vec::new()) { return; }
+            let req = Request::Say { session: sid.clone(), text: text.clone(), images: Vec::new(), parent_session: None, model: None, max_rounds: None, fresh: false };
+            match dispatch(req, &sh) {
+                Ok(res) => if let Some((base, tok, cid)) = sh.resolve_telegram_chat(&sid) {
+                    let files: Vec<String> = res["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+                    let _ = telegram::deliver_proactive(&base, &tok, cid, res["reply"].as_str().unwrap_or("").trim(), &files);
+                },
+                Err(err) => {
+                    eprintln!("handoff resume for '{sid}' failed: {err:#}");
+                    if let Some((base, tok, cid)) = sh.resolve_telegram_chat(&sid) {
+                        let _ = telegram::send_proactive_text(&base, &tok, cid, &format!("Handoff resume error: {err:#}"));
+                    }
+                }
+            }
+        }))
+    }
 }
 
 struct TurnGuard<'a> { shared: &'a Shared, session: String, parent: Option<String> }
@@ -240,7 +268,17 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Shared>) -> Result<()> 
                 }
                 (Some(done), Some(cancel))
             } else { (None, None) };
-            let res = dispatch_with_cancel(env.request, shared, cancel_ov);
+            let res = match env.request {
+                Request::Handoff { mode, name, cdp, ttl, session } => {
+                    let hook = shared.handoff_done_hook(session.as_deref(), &mode, name.as_deref());
+                    match shared.handoff_hub.register(&mode, name.as_deref(), cdp.as_deref(), ttl.unwrap_or(300), hook) {
+                        Ok(Some((url, expires_in_s))) => Ok(json!({ "ready": true, "url": url, "mode": mode, "expires_in_s": expires_in_s })),
+                        Ok(None) => Ok(json!({ "ready": false })),
+                        Err(err) => Err(err),
+                    }
+                }
+                other => dispatch_with_cancel(other, shared, cancel_ov),
+            };
             if let Some(d) = done_flag { d.store(true, Ordering::Relaxed); }
             match res {
                 Ok(data) => Response::Ok { data },
@@ -273,7 +311,7 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
             Some((base, tok, cid)) => { telegram::send_proactive_text(&base, &tok, cid, &text)?; Ok(json!({ "ok": true })) }
             None => Ok(json!({ "ok": false, "reason": "no Telegram chat configured" })),
         },
-        Request::Handoff { mode, name, cdp, ttl } => match shared.handoff_hub.register(&mode, name.as_deref(), cdp.as_deref(), ttl.unwrap_or(300))? {
+        Request::Handoff { mode, name, cdp, ttl, .. } => match shared.handoff_hub.register(&mode, name.as_deref(), cdp.as_deref(), ttl.unwrap_or(300), None)? {
             Some((url, expires_in_s)) => Ok(json!({ "ready": true, "url": url, "mode": mode, "expires_in_s": expires_in_s })),
             None => Ok(json!({ "ready": false })),
         },

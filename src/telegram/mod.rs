@@ -210,10 +210,15 @@ impl TelegramBot {
                 let (mode, target) = (parts.next().unwrap_or(""), parts.next());
                 if mode != "browser" && !(mode == "secret" && target.is_some()) { "Usage: `/handoff secret <name>` or `/handoff browser`".into() } else {
                     let label = match (mode, target) { ("secret", Some(n)) => format!("One-time secret drop for `YOHAKU_SECRET_{}`", n.to_ascii_uppercase()), _ => "One-time live browser login".into() };
-                    match self.shared.handoff_hub.register(mode, target, None, 300) {
+                    let hook = self.shared.handoff_done_hook(Some(&active), mode, target);
+                    match self.shared.handoff_hub.register(mode, target, None, 300, hook.clone()) {
                         Ok(Some((url, _))) => format!("{label} (expires in 5 min, burns after 1 use):\n{url}"),
                         Ok(None) => match handoff::start(&self.state_dir, mode, target, None, 300, false) {
-                            Ok(s) => { let url = s.url.clone(); thread::spawn(move || { let _ = s.wait(); }); format!("{label} (expires in 5 min, burns after 1 use):\n{url}") }
+                            Ok(s) => {
+                                let url = s.url.clone();
+                                thread::spawn(move || { let out = s.wait(); if out != "expired" { if let Some(cb) = hook { cb(&out); } } });
+                                format!("{label} (expires in 5 min, burns after 1 use):\n{url}")
+                            }
                             Err(e) => format!("Handoff failed: {e:#}"),
                         },
                         Err(e) => format!("Handoff failed: {e:#}"),

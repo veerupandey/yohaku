@@ -18,7 +18,8 @@ use std::{
 };
 
 type SharedCdp = Arc<Mutex<CdpTab>>;
-struct TokenEntry { mode: String, secret_name: Option<String>, cdp: Option<SharedCdp>, expires_at: Instant }
+pub type DoneHook = Arc<dyn Fn(&str) + Send + Sync>;
+struct TokenEntry { mode: String, secret_name: Option<String>, cdp: Option<SharedCdp>, expires_at: Instant, on_done: Option<DoneHook> }
 pub struct HandoffSession { pub url: String, pub mode: String, pub expires_in_s: u64, handle: Option<thread::JoinHandle<String>> }
 impl HandoffSession { pub fn wait(mut self) -> String { self.handle.take().and_then(|h| h.join().ok()).unwrap_or_else(|| "stopped".into()) } }
 
@@ -55,12 +56,13 @@ impl HandoffHub {
         });
     }
 
-    pub fn register(&self, mode: &str, target_name: Option<&str>, cdp_http: Option<&str>, ttl_s: u64) -> Result<Option<(String, u64)>> {
+    pub fn register(&self, mode: &str, target_name: Option<&str>, cdp_http: Option<&str>, ttl_s: u64, on_done: Option<DoneHook>) -> Result<Option<(String, u64)>> {
         let base_url = {
             let mut g = self.exposure.lock().unwrap();
             if g.as_mut().is_some_and(Exposure::is_alive) { g.as_ref().unwrap().base_url.clone() } else { *g = None; return Ok(None); }
         };
-        let (token, ttl_s, entry) = new_token_entry(&self.state_dir, mode, target_name, cdp_http, ttl_s)?;
+        let (token, ttl_s, mut entry) = new_token_entry(&self.state_dir, mode, target_name, cdp_http, ttl_s)?;
+        entry.on_done = on_done;
         let mut map = self.tokens.lock().unwrap();
         map.retain(|_, v| v.expires_at > Instant::now());
         map.insert(token.clone(), entry);
@@ -112,7 +114,7 @@ fn new_token_entry(state_dir: &Path, mode: &str, target_name: Option<&str>, cdp_
         Ok(Arc::new(Mutex::new(CdpTab::connect(&base, target_name)?)))
     }).transpose()?;
     let (ttl_s, token) = (ttl_s.clamp(30, 1800), format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
-    Ok((token, ttl_s, TokenEntry { mode: mode.to_owned(), secret_name, cdp, expires_at: Instant::now() + Duration::from_secs(ttl_s) }))
+    Ok((token, ttl_s, TokenEntry { mode: mode.to_owned(), secret_name, cdp, expires_at: Instant::now() + Duration::from_secs(ttl_s), on_done: None }))
 }
 
 fn serve_one_http(mut stream: TcpStream, tokens: &Mutex<HashMap<String, TokenEntry>>, state_dir: &Path) -> Option<String> {
@@ -128,7 +130,7 @@ fn serve_one_http(mut stream: TcpStream, tokens: &Mutex<HashMap<String, TokenEnt
     };
     let Some((mode, secret_name, cdp)) = entry else { write_http(&mut stream, 404, "text/plain", "", b"Expired or invalid link."); return None; };
     let sub = path.strip_prefix(&format!("/{token}")).unwrap_or("");
-    let done = match (mode.as_str(), method.as_str(), sub) {
+    let done: Option<String> = match (mode.as_str(), method.as_str(), sub) {
         ("secret", "GET", "") => { write_http(&mut stream, 200, "text/html; charset=utf-8", "", secret_page_html(secret_name.as_deref()?, token).as_bytes()); None }
         ("secret", "POST", "") => {
             let val = serde_json::from_slice::<Value>(&body).ok()?["value"].as_str().unwrap_or("").to_owned();
@@ -164,7 +166,12 @@ fn serve_one_http(mut stream: TcpStream, tokens: &Mutex<HashMap<String, TokenEnt
         }
         _ => { write_http(&mut stream, 404, "text/plain", "", b"Not found"); None }
     };
-    if done.is_some() { tokens.lock().unwrap().remove(token); }
+    if let Some(ref outcome) = done {
+        if let Some(cb) = tokens.lock().unwrap().remove(token).and_then(|e| e.on_done) {
+            let o = outcome.clone();
+            thread::spawn(move || cb(&o));
+        }
+    }
     done
 }
 

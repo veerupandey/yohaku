@@ -188,3 +188,28 @@ fn browser_handoff_intercepts_select_without_mouse_press_and_rejects_hung_render
     assert!(logged.iter().any(|c| c["method"] == "Runtime.evaluate" && c["params"]["expression"].as_str().is_some_and(|e| e.contains("window.__yhSel") && e.contains("(1)"))));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn handoff_hub_fires_done_hook_on_completion() {
+    std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
+    let dir = std::env::temp_dir().join(format!("yh-hub-{}", uuid::Uuid::new_v4().simple()));
+    let hub = Arc::new(HandoffHub::new(dir.clone()));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    *hub.exposure.lock().unwrap() = Some(Exposure { base_url: format!("http://127.0.0.1:{port}"), tailscale_port: None, cloudflared: None });
+    let (tokens, st) = (hub.tokens.clone(), Arc::new(dir.clone()));
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (t, s) = (tokens.clone(), st.clone());
+            thread::spawn(move || { let _ = serve_one_http(stream, &t, &s); });
+        }
+    });
+
+    let (tx, rx) = mpsc::channel::<String>();
+    let hook: DoneHook = Arc::new(move |o| { let _ = tx.send(o.to_owned()); });
+    let (url, _) = hub.register("secret", Some("demo_pw"), None, 30, Some(hook)).unwrap().unwrap();
+    assert_eq!(http_fast().post(&url).json(&json!({"value": "s3cr3t"})).send().unwrap().status(), 200);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), "saved");
+    assert_eq!(secrets::resolve_all(&dir).get("DEMO_PW").map(String::as_str), Some("s3cr3t"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
