@@ -29,6 +29,10 @@ impl CdpTab {
         if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_mut() { let _ = s.set_read_timeout(Some(Duration::from_secs(4))); }
         let mut tab = Self { http_base: base.to_owned(), target_id, ws, seq: 0 };
         let _ = tab.call("Page.bringToFront", json!({}));
+        let _ = tab.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
+        tab.call("Page.getLayoutMetrics", json!({})).with_context(|| {
+            format!("CDP tab '{}' renderer is unresponsive (hung/blocked) — reopen its URL in a new tab and close the hung tab", tab.target_id)
+        })?;
         Ok(tab)
     }
 
@@ -70,16 +74,36 @@ impl CdpTab {
         })
     }
 
-    pub(super) fn dispatch_input(&mut self, ev: &Value) -> Result<()> {
+    fn hit_select(&mut self, x: f64, y: f64) -> Option<Value> {
+        if !x.is_finite() || !y.is_finite() { return None; }
+        let expr = format!(
+            "((x,y)=>{{let d=document,el=null;for(let i=0;i<6;i++){{el=d.elementFromPoint(x,y);if(!el)return null;while(el.shadowRoot){{const n=el.shadowRoot.elementFromPoint(x,y);if(!n||n===el)break;el=n;}}if(el.tagName==='IFRAME'){{let cd=null;try{{cd=el.contentDocument;}}catch{{}}if(cd){{const r=el.getBoundingClientRect();x-=r.left;y-=r.top;d=cd;continue;}}}}break;}}const s=el&&el.closest?el.closest('select'):null;if(!s||s.disabled||s.multiple||s.size>1)return null;window.__yhSel=s;return {{selected:s.selectedIndex,options:Array.from(s.options).map((o,i)=>({{i,l:o.text.trim(),d:!!o.disabled}}))}};}})({x},{y})"
+        );
+        let val = self.call("Runtime.evaluate", json!({"expression": expr, "returnByValue": true})).ok()?;
+        let sel = val.pointer("/result/value")?.clone();
+        sel.get("options").and_then(Value::as_array).is_some().then_some(sel)
+    }
+
+    fn apply_select(&mut self, idx: i64) -> Result<()> {
+        let expr = format!(
+            "((i)=>{{const s=window.__yhSel;if(!s||i<0||i>=s.options.length||s.options[i].disabled)return false;s.focus();const d=Object.getOwnPropertyDescriptor(s.ownerDocument.defaultView.HTMLSelectElement.prototype,'value');if(d&&d.set)d.set.call(s,s.options[i].value);s.selectedIndex=i;s.dispatchEvent(new Event('input',{{bubbles:true,composed:true}}));s.dispatchEvent(new Event('change',{{bubbles:true,composed:true}}));return true;}})({idx})"
+        );
+        let _ = self.call("Runtime.evaluate", json!({"expression": expr, "returnByValue": true}))?;
+        Ok(())
+    }
+
+    pub(super) fn dispatch_input(&mut self, ev: &Value) -> Result<Option<Value>> {
         self.with_retry(|s| {
             let (x, y) = (ev["x"].as_f64().unwrap_or(0.0), ev["y"].as_f64().unwrap_or(0.0));
             let m = |s: &mut Self, p: Value| s.call("Input.dispatchMouseEvent", p).map(|_| ());
             match ev["kind"].as_str() {
                 Some("click" | "down") => {
+                    if let Some(sel) = s.hit_select(x, y) { return Ok(Some(sel)); }
                     m(s, json!({"type": "mouseMoved", "x": x, "y": y, "buttons": 0}))?;
                     m(s, json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1}))?;
                     if ev["kind"].as_str() == Some("click") { m(s, json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1}))?; }
                 }
+                Some("select") => if let Some(idx) = ev["index"].as_i64() { s.apply_select(idx)?; },
                 Some("move") => m(s, json!({"type": "mouseMoved", "x": x, "y": y, "buttons": ev["buttons"].as_i64().unwrap_or(0)}))?,
                 Some("up") => m(s, json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1}))?,
                 Some("wheel") => m(s, json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": ev["dx"].as_f64().unwrap_or(0.0), "deltaY": ev["dy"].as_f64().unwrap_or(0.0)}))?,
@@ -98,7 +122,7 @@ impl CdpTab {
                 },
                 _ => {}
             }
-            Ok(())
+            Ok(None)
         })
     }
 }

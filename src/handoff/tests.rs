@@ -92,11 +92,99 @@ fn browser_handoff_filters_and_switches_tabs_and_dispatches_drag_wheel_key() {
 
     let logged = cdp_cmds.lock().unwrap();
     assert!(logged.iter().any(|c| c["method"] == "Page.bringToFront"));
+    assert!(logged.iter().any(|c| c["method"] == "Emulation.setFocusEmulationEnabled" && c["params"]["enabled"] == true));
+    assert!(logged.iter().any(|c| c["method"] == "Emulation.setFocusEmulationEnabled" && c["params"]["enabled"] == false));
     assert!(logged.iter().any(|c| c["method"] == "Page.captureScreenshot" && c["params"]["clip"]["scale"] == 1 && c["params"]["clip"]["y"] == 40.0));
     assert!(logged.iter().any(|c| c["method"] == "Input.dispatchMouseEvent" && c["params"]["type"] == "mousePressed" && c["params"]["buttons"] == 1));
     assert!(logged.iter().any(|c| c["method"] == "Input.dispatchMouseEvent" && c["params"]["type"] == "mouseWheel" && c["params"]["deltaY"] == 320.0));
     assert!(logged.iter().any(|c| c["method"] == "Emulation.setDeviceMetricsOverride" && c["params"]["width"] == 1440));
     assert!(logged.iter().any(|c| c["method"] == "Emulation.clearDeviceMetricsOverride"));
     assert!(logged.iter().any(|c| c["method"] == "Input.dispatchKeyEvent" && c["params"]["key"] == "Enter" && c["params"]["windowsVirtualKeyCode"] == 13));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn browser_handoff_intercepts_select_without_mouse_press_and_rejects_hung_renderer() {
+    let ws_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let ws_port = ws_l.local_addr().unwrap().port();
+    let cdp_cmds: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cmds2 = cdp_cmds.clone();
+    thread::spawn(move || {
+        for stream in ws_l.incoming().flatten() {
+            let cmds = cmds2.clone();
+            thread::spawn(move || {
+                let Ok(mut ws) = tungstenite::accept(stream) else { return };
+                while let Ok(Message::Text(txt)) = ws.read() {
+                    let req: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
+                    let id = req["id"].as_u64().unwrap_or(0);
+                    let m = req["method"].as_str().unwrap_or("");
+                    cmds.lock().unwrap().push(req.clone());
+                    let msg = match m {
+                        "Page.getLayoutMetrics" => json!({"id": id, "result": {"cssVisualViewport": {"pageX": 0.0, "pageY": 0.0, "clientWidth": 800.0, "clientHeight": 600.0}}}),
+                        "Runtime.evaluate" if req["params"]["expression"].as_str().is_some_and(|e| e.contains("elementFromPoint")) => {
+                            json!({"id": id, "result": {"result": {"value": {"selected": 0, "options": [{"i": 0, "l": "VISA", "d": false}, {"i": 1, "l": "MasterCard", "d": false}]}}}})
+                        }
+                        _ => json!({"id": id, "result": {}}),
+                    };
+                    let _ = ws.send(Message::Text(msg.to_string().into()));
+                }
+            });
+        }
+    });
+
+    let hung_ws_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let hung_ws_port = hung_ws_l.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in hung_ws_l.incoming().flatten() {
+            thread::spawn(move || {
+                let Ok(mut ws) = tungstenite::accept(stream) else { return };
+                while let Ok(Message::Text(txt)) = ws.read() {
+                    let req: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
+                    let id = req["id"].as_u64().unwrap_or(0);
+                    let m = req["method"].as_str().unwrap_or("");
+                    let msg = if m == "Page.getLayoutMetrics" {
+                        json!({"id": id, "error": {"code": -32000, "message": "renderer hung"}})
+                    } else {
+                        json!({"id": id, "result": {}})
+                    };
+                    let _ = ws.send(Message::Text(msg.to_string().into()));
+                }
+            });
+        }
+    });
+
+    let http_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let http_port = http_l.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let tabs = json!([
+            {"id": "tab_ok", "type": "page", "title": "Checkout", "url": "https://pay.example/checkout", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/ok")},
+            {"id": "tab_hung", "type": "page", "title": "Frozen", "url": "https://pay.example/frozen", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{hung_ws_port}/hung")}
+        ]);
+        for mut st in http_l.incoming().flatten() {
+            if let Ok((_, path, _)) = read_http_request(&mut st) {
+                if path == "/json/list" { write_http(&mut st, 200, "application/json", "", tabs.to_string().as_bytes()); }
+                else if path.starts_with("/json/activate/") { write_http(&mut st, 200, "text/plain", "", b"Target activated"); }
+                else { write_http(&mut st, 404, "text/plain", "", b"not found"); }
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("yh-bsel-{}", uuid::Uuid::new_v4().simple()));
+    let err = start(&dir, "browser", Some("frozen"), Some(&format!("http://127.0.0.1:{http_port}")), 30, true).err().unwrap();
+    assert!(format!("{err:#}").contains("unresponsive"), "unexpected error: {err:#}");
+
+    let session = start(&dir, "browser", Some("checkout"), Some(&format!("http://127.0.0.1:{http_port}")), 30, true).unwrap();
+    let res: Value = http_fast().post(format!("{}/input", session.url)).json(&json!({"kind": "down", "x": 150, "y": 200})).send().unwrap().json().unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["select"]["options"][1]["l"], "MasterCard");
+
+    let apply: Value = http_fast().post(format!("{}/input", session.url)).json(&json!({"kind": "select", "index": 1})).send().unwrap().json().unwrap();
+    assert_eq!(apply["ok"], true);
+    assert_eq!(http_fast().post(format!("{}/done", session.url)).json(&json!({})).send().unwrap().status(), 200);
+    assert_eq!(session.wait(), "done");
+
+    let logged = cdp_cmds.lock().unwrap();
+    assert!(!logged.iter().any(|c| c["method"] == "Input.dispatchMouseEvent" && c["params"]["type"] == "mousePressed"));
+    assert!(logged.iter().any(|c| c["method"] == "Runtime.evaluate" && c["params"]["expression"].as_str().is_some_and(|e| e.contains("window.__yhSel") && e.contains("(1)"))));
     let _ = std::fs::remove_dir_all(&dir);
 }
