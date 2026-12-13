@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.8
+
+Self-healing interception for accidental raw JSON image-inspection replies.
+
+- **Self-healing image-JSON interception (`src/agent/mod.rs`, `src/prompt.rs`)**:
+  - Clarified in the system prompt that local image inspection entries (`{"role":"user","content":"...","images":["path.png"]}`) must be appended to `$YOHAKU_HISTORY` via `bash`, never emitted as a reply.
+  - Added a lean `parse_image_msg` interceptor unified with the existing `no_tool_retries` continuation loop: if a model emits a bare or fenced JSON image-inspection object with no tool calls, Yohaku redacts secrets in `content`, appends the image message to history, and immediately continues to the next round so the images are actually loaded instead of leaking raw JSON to Telegram or CLI output.
+  - Strictly validates keys/types to prevent false positives on prose or non-image JSON and caps consecutive no-tool continuations at 3.
+
 ## 0.4.7
 
 Reliable browser handoff (`<select>` overlay picker, password/paste focus, auto-resume with instant Telegram feedback) and Linux cloud-VM hardening.
