@@ -8,7 +8,7 @@ use crate::{
     chrome_cdp,
     daemon::{self, Request, Shared},
     handoff, memory, model, schedule, secrets,
-    session::{self, env_str, floor_char_boundary, http_client, now_ms, sanitize_session_id, SessionPaths},
+    session::{self, env_str, floor_char_boundary, http_client, now_ms, sanitize_session_id, str_array, SessionPaths},
 };
 use anyhow::{bail, Result};
 use api::{send_files_api, send_text_api, tg_json_api};
@@ -178,14 +178,14 @@ impl TelegramBot {
                     }
                 }
             }
-            "sessions" => session::list_sessions(&self.shared.state_dir).map(|sessions| {
+            "sessions" => session::list_sessions(&self.shared.state_dir).map_or_else(|e| format!("Error: {e:#}"), |sessions| {
                 let (cur, running) = (sanitize_session_id(&active), self.shared.active_sessions().into_iter().collect::<HashSet<_>>());
                 let list: Vec<String> = sessions.into_iter().map(|s| {
                     let tags: Vec<&str> = [(s == cur, "active"), (running.contains(&s), "running")].into_iter().filter(|(b, _)| *b).map(|(_, l)| l).collect();
                     if tags.is_empty() { format!("- `{s}`") } else { format!("- `{s}` ({})", tags.join(", ")) }
                 }).collect();
                 if list.is_empty() { "No sessions yet.".into() } else { list.join("\n") }
-            }).unwrap_or_else(|e| format!("Error: {e:#}")),
+            }),
             "skills" => {
                 let l = session::list_skills(&self.shared.state_dir);
                 if l.is_empty() { "No skills learned yet.".into() } else { format!("**Learned skills**\n{}", bullet(l)) }
@@ -193,7 +193,7 @@ impl TelegramBot {
             "memory" => memory::format_memory_overview(&self.shared.state_dir, &active),
             "consolidate" => {
                 let target = if arg.eq_ignore_ascii_case("all") { None } else if !arg.is_empty() { Some(arg.to_owned()) } else { Some(active) };
-                daemon::dispatch(Request::Consolidate { session: target }, &self.shared).map(|v| v["summary"].as_str().unwrap_or("Done.").to_owned()).unwrap_or_else(|e| format!("Consolidate error: {e:#}"))
+                daemon::dispatch(Request::Consolidate { session: target }, &self.shared).map_or_else(|e| format!("Consolidate error: {e:#}"), |v| v["summary"].as_str().unwrap_or("Done.").to_owned())
             }
             "schedules" => schedule::format_summary(&schedule::load(&self.state_dir)),
             "secrets" => {
@@ -237,8 +237,8 @@ impl TelegramBot {
     }
 }
 
-pub fn run_forever(token: String, owner_id: Option<String>, state_dir: PathBuf, shared: Arc<Shared>) {
-    let Ok(bot) = TelegramBot::new(token, owner_id, state_dir.clone(), shared).map(Arc::new) else { return };
+pub fn run_forever(token: String, owner_id: Option<String>, state_dir: &std::path::Path, shared: Arc<Shared>) {
+    let Ok(bot) = TelegramBot::new(token, owner_id, state_dir.to_path_buf(), shared).map(Arc::new) else { return };
     eprintln!("Telegram bot polling active");
     let offset_file = state_dir.join("telegram-offset.txt");
     let mut offset: i64 = fs::read_to_string(&offset_file).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
@@ -253,8 +253,6 @@ pub fn run_forever(token: String, owner_id: Option<String>, state_dir: PathBuf, 
     }
 }
 
-fn str_array(v: &Value) -> Vec<String> { v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() }
-
 fn parse_slash(raw: &str) -> (&str, &str) {
     let mut p = raw.splitn(2, char::is_whitespace);
     let cmd = p.next().unwrap_or("").trim_start_matches('/');
@@ -265,9 +263,10 @@ struct Attachment { kind: &'static str, id: String, size: Option<u64>, filename:
 
 fn extract_attachment(msg: &Value) -> Option<Attachment> {
     for (kind, item) in [("photo", msg["photo"].as_array().and_then(|a| a.last())), ("document", msg.get("document")), ("voice", msg.get("voice")), ("audio", msg.get("audio")), ("video", msg.get("video")), ("animation", msg.get("animation"))] {
-        if let Some(id) = item.and_then(|o| o["file_id"].as_str()).filter(|s| !s.is_empty()) {
-            let obj = item.unwrap();
-            return Some(Attachment { kind, id: id.into(), size: obj["file_size"].as_u64(), filename: obj["file_name"].as_str().unwrap_or("").into(), mime: obj["mime_type"].as_str().unwrap_or("").into() });
+        if let Some(obj) = item {
+            if let Some(id) = obj["file_id"].as_str().filter(|s| !s.is_empty()) {
+                return Some(Attachment { kind, id: id.into(), size: obj["file_size"].as_u64(), filename: obj["file_name"].as_str().unwrap_or("").into(), mime: obj["mime_type"].as_str().unwrap_or("").into() });
+            }
         }
     }
     None
@@ -275,9 +274,9 @@ fn extract_attachment(msg: &Value) -> Option<Attachment> {
 
 pub fn build_user_prompt(msg: &Value, saved_path: Option<&str>) -> String {
     let mut parts = Vec::new();
-    let quote = msg["reply_to_message"]["text"].as_str().or_else(|| msg["reply_to_message"]["caption"].as_str()).map(str::trim).unwrap_or("");
+    let quote = msg["reply_to_message"]["text"].as_str().or_else(|| msg["reply_to_message"]["caption"].as_str()).map_or("", str::trim);
     if !quote.is_empty() { parts.push(format!("[Replying to: {}]", json!(&quote[..floor_char_boundary(quote, 600)]))); }
-    let text = msg["text"].as_str().or_else(|| msg["caption"].as_str()).map(str::trim).unwrap_or("");
+    let text = msg["text"].as_str().or_else(|| msg["caption"].as_str()).map_or("", str::trim);
     if !text.is_empty() { parts.push(text.to_owned()); }
     if let Some(p) = saved_path { parts.push(format!("[Incoming attachment saved at: {p}]")); }
     parts.join("\n\n")

@@ -1,30 +1,16 @@
 use super::*;
+use crate::test_util::TempDir;
 use base64::Engine;
 use tungstenite::Message;
 
-#[test]
-fn one_time_secret_drop_saves_and_burns_token() {
-    std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
-    let dir = std::env::temp_dir().join(format!("yh-hoff-{}", uuid::Uuid::new_v4().simple()));
-    let session = start(&dir, "secret", Some("store_api_key"), None, 30, true).unwrap();
-    let base = session.url.rsplit_once('/').unwrap().0;
-    assert_eq!(http_fast().get(format!("{base}/_health")).send().unwrap().text().unwrap(), "ok");
-    assert!(http_fast().get(&session.url).send().unwrap().text().unwrap().contains("YOHAKU_SECRET_STORE_API_KEY"));
-    assert_eq!(http_fast().post(&session.url).json(&json!({"value": "BurnAfterReading#1"})).send().unwrap().status(), 200);
-    assert_eq!(session.wait(), "saved");
-    assert_eq!(secrets::resolve_all(&dir).get("STORE_API_KEY").map(String::as_str), Some("BurnAfterReading#1"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn browser_handoff_filters_and_switches_tabs_and_dispatches_drag_wheel_key() {
+fn spawn_mock_ws(handler: impl Fn(&str, &Value) -> Value + Send + Sync + 'static) -> (u16, Arc<Mutex<Vec<Value>>>) {
     let ws_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let ws_port = ws_l.local_addr().unwrap().port();
-    let cdp_cmds: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let cmds2 = cdp_cmds.clone();
+    let cmds: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let (cmds2, h) = (cmds.clone(), Arc::new(handler));
     thread::spawn(move || {
         for stream in ws_l.incoming().flatten() {
-            let cmds = cmds2.clone();
+            let (cmds, h) = (cmds2.clone(), h.clone());
             thread::spawn(move || {
                 let Ok(mut ws) = tungstenite::accept(stream) else { return };
                 while let Ok(Message::Text(txt)) = ws.read() {
@@ -32,26 +18,22 @@ fn browser_handoff_filters_and_switches_tabs_and_dispatches_drag_wheel_key() {
                     let id = req["id"].as_u64().unwrap_or(0);
                     let m = req["method"].as_str().unwrap_or("");
                     cmds.lock().unwrap().push(req.clone());
-                    let res = match m {
-                        "Page.getLayoutMetrics" => json!({"cssVisualViewport": {"pageX": 0.0, "pageY": 40.0, "clientWidth": 1000.0, "clientHeight": 700.0}}),
-                        "Page.captureScreenshot" => json!({"data": base64::engine::general_purpose::STANDARD.encode([0xff, 0xd8, 0xff, 0xd9])}),
-                        _ => json!({}),
-                    };
-                    let _ = ws.send(Message::Text(json!({"id": id, "result": res}).to_string().into()));
+                    let mut reply = h(m, &req);
+                    reply["id"] = json!(id);
+                    let _ = ws.send(Message::Text(reply.to_string().into()));
                 }
             });
         }
     });
+    (ws_port, cmds)
+}
 
+fn spawn_mock_cdp_http(tabs: Value) -> (u16, Arc<Mutex<Vec<String>>>) {
     let http_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let http_port = http_l.local_addr().unwrap().port();
     let activated: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let act2 = activated.clone();
     thread::spawn(move || {
-        let tabs = json!([
-            {"id": "tab_terms", "type": "page", "title": "Kageha Docs", "url": "https://kageha.ca/docs", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/t1")},
-            {"id": "tab_signup", "type": "page", "title": "Bare & Fair Signup", "url": "https://bareandfair.ca/signup", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/t2")}
-        ]);
         for mut st in http_l.incoming().flatten() {
             if let Ok((_, path, _)) = read_http_request(&mut st) {
                 if path == "/json/list" { write_http(&mut st, 200, "application/json", "", tabs.to_string().as_bytes()); }
@@ -60,8 +42,35 @@ fn browser_handoff_filters_and_switches_tabs_and_dispatches_drag_wheel_key() {
             }
         }
     });
+    (http_port, activated)
+}
 
-    let dir = std::env::temp_dir().join(format!("yh-bhoff-{}", uuid::Uuid::new_v4().simple()));
+#[test]
+fn one_time_secret_drop_saves_and_burns_token() {
+    std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
+    let dir = TempDir::new("yh-hoff");
+    let session = start(&dir, "secret", Some("store_api_key"), None, 30, true).unwrap();
+    let base = session.url.rsplit_once('/').unwrap().0;
+    assert_eq!(http_fast().get(format!("{base}/_health")).send().unwrap().text().unwrap(), "ok");
+    assert!(http_fast().get(&session.url).send().unwrap().text().unwrap().contains("YOHAKU_SECRET_STORE_API_KEY"));
+    assert_eq!(http_fast().post(&session.url).json(&json!({"value": "BurnAfterReading#1"})).send().unwrap().status(), 200);
+    assert_eq!(session.wait(), "saved");
+    assert_eq!(secrets::resolve_all(&dir).get("STORE_API_KEY").map(String::as_str), Some("BurnAfterReading#1"));
+}
+
+#[test]
+fn browser_handoff_filters_and_switches_tabs_and_dispatches_drag_wheel_key() {
+    let (ws_port, cdp_cmds) = spawn_mock_ws(|m, _| match m {
+        "Page.getLayoutMetrics" => json!({"result": {"cssVisualViewport": {"pageX": 0.0, "pageY": 40.0, "clientWidth": 1000.0, "clientHeight": 700.0}}}),
+        "Page.captureScreenshot" => json!({"result": {"data": base64::engine::general_purpose::STANDARD.encode([0xff, 0xd8, 0xff, 0xd9])}}),
+        _ => json!({"result": {}}),
+    });
+    let (http_port, activated) = spawn_mock_cdp_http(json!([
+        {"id": "tab_terms", "type": "page", "title": "Kageha Docs", "url": "https://kageha.ca/docs", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/t1")},
+        {"id": "tab_signup", "type": "page", "title": "Bare & Fair Signup", "url": "https://bareandfair.ca/signup", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/t2")}
+    ]));
+
+    let dir = TempDir::new("yh-bhoff");
     let session = start(&dir, "browser", Some("signup"), Some(&format!("http://127.0.0.1:{http_port}")), 30, true).unwrap();
     assert_eq!(activated.lock().unwrap().as_slice(), &["tab_signup"]);
 
@@ -100,76 +109,26 @@ fn browser_handoff_filters_and_switches_tabs_and_dispatches_drag_wheel_key() {
     assert!(logged.iter().any(|c| c["method"] == "Emulation.setDeviceMetricsOverride" && c["params"]["width"] == 1440));
     assert!(logged.iter().any(|c| c["method"] == "Emulation.clearDeviceMetricsOverride"));
     assert!(logged.iter().any(|c| c["method"] == "Input.dispatchKeyEvent" && c["params"]["key"] == "Enter" && c["params"]["windowsVirtualKeyCode"] == 13));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn browser_handoff_intercepts_select_without_mouse_press_and_rejects_hung_renderer() {
-    let ws_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let ws_port = ws_l.local_addr().unwrap().port();
-    let cdp_cmds: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let cmds2 = cdp_cmds.clone();
-    thread::spawn(move || {
-        for stream in ws_l.incoming().flatten() {
-            let cmds = cmds2.clone();
-            thread::spawn(move || {
-                let Ok(mut ws) = tungstenite::accept(stream) else { return };
-                while let Ok(Message::Text(txt)) = ws.read() {
-                    let req: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
-                    let id = req["id"].as_u64().unwrap_or(0);
-                    let m = req["method"].as_str().unwrap_or("");
-                    cmds.lock().unwrap().push(req.clone());
-                    let msg = match m {
-                        "Page.getLayoutMetrics" => json!({"id": id, "result": {"cssVisualViewport": {"pageX": 0.0, "pageY": 0.0, "clientWidth": 800.0, "clientHeight": 600.0}}}),
-                        "Runtime.evaluate" if req["params"]["expression"].as_str().is_some_and(|e| e.contains("elementFromPoint")) => {
-                            json!({"id": id, "result": {"result": {"value": {"selected": 0, "options": [{"i": 0, "l": "VISA", "d": false}, {"i": 1, "l": "MasterCard", "d": false}]}}}})
-                        }
-                        _ => json!({"id": id, "result": {}}),
-                    };
-                    let _ = ws.send(Message::Text(msg.to_string().into()));
-                }
-            });
+    let (ws_port, cdp_cmds) = spawn_mock_ws(|m, req| match m {
+        "Page.getLayoutMetrics" => json!({"result": {"cssVisualViewport": {"pageX": 0.0, "pageY": 0.0, "clientWidth": 800.0, "clientHeight": 600.0}}}),
+        "Runtime.evaluate" if req["params"]["expression"].as_str().is_some_and(|e| e.contains("elementFromPoint")) => {
+            json!({"result": {"result": {"value": {"selected": 0, "options": [{"i": 0, "l": "VISA", "d": false}, {"i": 1, "l": "MasterCard", "d": false}]}}}})
         }
+        _ => json!({"result": {}}),
     });
-
-    let hung_ws_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let hung_ws_port = hung_ws_l.local_addr().unwrap().port();
-    thread::spawn(move || {
-        for stream in hung_ws_l.incoming().flatten() {
-            thread::spawn(move || {
-                let Ok(mut ws) = tungstenite::accept(stream) else { return };
-                while let Ok(Message::Text(txt)) = ws.read() {
-                    let req: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
-                    let id = req["id"].as_u64().unwrap_or(0);
-                    let m = req["method"].as_str().unwrap_or("");
-                    let msg = if m == "Page.getLayoutMetrics" {
-                        json!({"id": id, "error": {"code": -32000, "message": "renderer hung"}})
-                    } else {
-                        json!({"id": id, "result": {}})
-                    };
-                    let _ = ws.send(Message::Text(msg.to_string().into()));
-                }
-            });
-        }
+    let (hung_ws_port, _) = spawn_mock_ws(|m, _| {
+        if m == "Page.getLayoutMetrics" { json!({"error": {"code": -32000, "message": "renderer hung"}}) } else { json!({"result": {}}) }
     });
+    let (http_port, _) = spawn_mock_cdp_http(json!([
+        {"id": "tab_ok", "type": "page", "title": "Checkout", "url": "https://pay.example/checkout", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/ok")},
+        {"id": "tab_hung", "type": "page", "title": "Frozen", "url": "https://pay.example/frozen", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{hung_ws_port}/hung")}
+    ]));
 
-    let http_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let http_port = http_l.local_addr().unwrap().port();
-    thread::spawn(move || {
-        let tabs = json!([
-            {"id": "tab_ok", "type": "page", "title": "Checkout", "url": "https://pay.example/checkout", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/ok")},
-            {"id": "tab_hung", "type": "page", "title": "Frozen", "url": "https://pay.example/frozen", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{hung_ws_port}/hung")}
-        ]);
-        for mut st in http_l.incoming().flatten() {
-            if let Ok((_, path, _)) = read_http_request(&mut st) {
-                if path == "/json/list" { write_http(&mut st, 200, "application/json", "", tabs.to_string().as_bytes()); }
-                else if path.starts_with("/json/activate/") { write_http(&mut st, 200, "text/plain", "", b"Target activated"); }
-                else { write_http(&mut st, 404, "text/plain", "", b"not found"); }
-            }
-        }
-    });
-
-    let dir = std::env::temp_dir().join(format!("yh-bsel-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-bsel");
     let err = start(&dir, "browser", Some("frozen"), Some(&format!("http://127.0.0.1:{http_port}")), 30, true).err().unwrap();
     assert!(format!("{err:#}").contains("unresponsive"), "unexpected error: {err:#}");
 
@@ -187,18 +146,17 @@ fn browser_handoff_intercepts_select_without_mouse_press_and_rejects_hung_render
     assert!(!logged.iter().any(|c| c["method"] == "Input.dispatchMouseEvent" && c["params"]["type"] == "mousePressed"));
     assert!(logged.iter().any(|c| c["method"] == "Page.addScriptToEvaluateOnNewDocument" && c["params"]["source"].as_str().is_some_and(|s| s.contains("__yhSelGuard"))));
     assert!(logged.iter().any(|c| c["method"] == "Runtime.evaluate" && c["params"]["expression"].as_str().is_some_and(|e| e.contains("window.__yhSel") && e.contains("s.blur()") && e.contains("(1)"))));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn handoff_hub_fires_done_hook_on_completion() {
     std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
-    let dir = std::env::temp_dir().join(format!("yh-hub-{}", uuid::Uuid::new_v4().simple()));
-    let hub = Arc::new(HandoffHub::new(dir.clone()));
+    let dir = TempDir::new("yh-hub");
+    let hub = Arc::new(HandoffHub::new(dir.to_path_buf()));
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     *hub.exposure.lock().unwrap() = Some(Exposure { base_url: format!("http://127.0.0.1:{port}"), tailscale_port: None, cloudflared: None });
-    let (tokens, st) = (hub.tokens.clone(), Arc::new(dir.clone()));
+    let (tokens, st) = (hub.tokens.clone(), Arc::new(dir.to_path_buf()));
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let (t, s) = (tokens.clone(), st.clone());
@@ -212,5 +170,4 @@ fn handoff_hub_fires_done_hook_on_completion() {
     assert_eq!(http_fast().post(&url).json(&json!({"value": "s3cr3t"})).send().unwrap().status(), 200);
     assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), "saved");
     assert_eq!(secrets::resolve_all(&dir).get("DEMO_PW").map(String::as_str), Some("s3cr3t"));
-    let _ = std::fs::remove_dir_all(&dir);
 }

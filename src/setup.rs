@@ -44,7 +44,7 @@ pub fn run_setup(state_dir: &Path) -> Result<()> {
                 "YOHAKU_MODEL_PROTOCOL=codex".into(),
                 format!("OPENAI_MODEL={}", prompt_required("Model name: ")?),
             ]);
-            let codex_auth = env_str("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env_str("HOME").or_else(|| env_str("USERPROFILE")).unwrap_or_default()).join(".codex")).join("auth.json");
+            let codex_auth = crate::model::codex_auth_path();
             if !codex_auth.is_file() {
                 println!("  Note: {} not found — run `codex login` before chatting.", codex_auth.display());
             }
@@ -117,7 +117,7 @@ pub fn run_doctor(state_dir: &Path) -> Result<()> {
 pub fn service_cmd(state_dir: &Path, action: &str) -> Result<()> {
     let (exe, log_path) = (std::env::current_exe().context("locate yohaku")?, state_dir.join("yohaku.log"));
     if action == "status" && !cfg!(all(unix, not(target_os = "macos"))) {
-        println!("{}", daemon::call(state_dir, &json!({"action": "ping"})).map(|v| format!("Running (model: {})", v["model"].as_str().unwrap_or("?"))).unwrap_or_else(|_| "Not running".into()));
+        println!("{}", daemon::call(state_dir, &json!({"action": "ping"})).map_or_else(|_| "Not running".into(), |v| format!("Running (model: {})", v["model"].as_str().unwrap_or("?"))));
         return Ok(());
     }
     if action == "logs" && !cfg!(all(unix, not(target_os = "macos"))) {
@@ -235,7 +235,7 @@ pub fn read_hidden(prompt: &str) -> Result<String> {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "windows", test))]
 fn windows_service_script(exe: &Path, state_dir: &Path, log_path: &Path) -> String {
     let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
     format!("$ErrorActionPreference = 'Continue'\r\n$env:PATH = '{};' + $env:PATH\r\n$env:YOHAKU_STATE_DIR = '{}'\r\nwhile ($true) {{\r\n  & '{}' serve *>> '{}'\r\n  Start-Sleep -Seconds 3\r\n}}\r\n", exe.parent().map(esc).unwrap_or_default(), esc(state_dir), esc(exe), esc(log_path))

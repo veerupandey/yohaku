@@ -3,7 +3,7 @@ mod cdp;
 mod tests;
 
 use cdp::CdpTab;
-use crate::{chrome_cdp, secrets, session::{env_str, http_fast}};
+use crate::{chrome_cdp, secrets, session::{env_str, http_fast, random_token}};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -59,7 +59,10 @@ impl HandoffHub {
     pub fn register(&self, mode: &str, target_name: Option<&str>, cdp_http: Option<&str>, ttl_s: u64, on_done: Option<DoneHook>) -> Result<Option<(String, u64)>> {
         let base_url = {
             let mut g = self.exposure.lock().unwrap();
-            if g.as_mut().is_some_and(Exposure::is_alive) { g.as_ref().unwrap().base_url.clone() } else { *g = None; return Ok(None); }
+            match g.as_mut() {
+                Some(exp) => if exp.is_alive() { exp.base_url.clone() } else { *g = None; return Ok(None); },
+                None => return Ok(None),
+            }
         };
         let (token, ttl_s, mut entry) = new_token_entry(&self.state_dir, mode, target_name, cdp_http, ttl_s)?;
         entry.on_done = on_done;
@@ -77,13 +80,13 @@ pub fn start(state_dir: &Path, mode: &str, target_name: Option<&str>, cdp_http: 
     listener.set_nonblocking(true)?;
     let tokens = Arc::new(Mutex::new(HashMap::from([(token.clone(), entry)])));
     let (stop, outcome, exp_slot) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None::<String>)), Arc::new(Mutex::new(None::<Exposure>)));
-    let (sc, oc, ec, tc, stc) = (stop.clone(), outcome.clone(), exp_slot.clone(), tokens.clone(), Arc::new(state_dir.to_path_buf()));
+    let (ec, stc) = (exp_slot.clone(), Arc::new(state_dir.to_path_buf()));
     let handle = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(ttl_s);
-        while !sc.load(Ordering::Relaxed) && Instant::now() < deadline {
+        while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let (t, s, st, out) = (tc.clone(), stc.clone(), sc.clone(), oc.clone());
+                    let (t, s, st, out) = (tokens.clone(), stc.clone(), stop.clone(), outcome.clone());
                     thread::spawn(move || {
                         let _ = stream.set_nonblocking(false);
                         if let Some(done) = serve_one_http(stream, &t, &s) {
@@ -98,7 +101,7 @@ pub fn start(state_dir: &Path, mode: &str, target_name: Option<&str>, cdp_http: 
             }
         }
         ec.lock().unwrap().take();
-        oc.lock().unwrap().clone().unwrap_or_else(|| "expired".into())
+        outcome.lock().unwrap().clone().unwrap_or_else(|| "expired".into())
     });
     let exposure = expose_url(port, local_only);
     let url = format!("{}/{token}", exposure.base_url.trim_end_matches('/'));
@@ -113,7 +116,7 @@ fn new_token_entry(state_dir: &Path, mode: &str, target_name: Option<&str>, cdp_
         let base = cdp_http.map(str::to_owned).or_else(|| chrome_cdp::discover(Some(state_dir), None, None).map(|ep| ep.http_url)).unwrap_or_else(|| "http://127.0.0.1:9222".into());
         Ok(Arc::new(Mutex::new(CdpTab::connect(&base, target_name)?)))
     }).transpose()?;
-    let (ttl_s, token) = (ttl_s.clamp(30, 1800), format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
+    let (ttl_s, token) = (ttl_s.clamp(30, 1800), random_token());
     Ok((token, ttl_s, TokenEntry { mode: mode.to_owned(), secret_name, cdp, expires_at: Instant::now() + Duration::from_secs(ttl_s), on_done: None }))
 }
 
@@ -143,10 +146,14 @@ fn serve_one_http(mut stream: TcpStream, tokens: &Mutex<HashMap<String, TokenEnt
             }
         }
         ("browser", "GET", "") => { write_http(&mut stream, 200, "text/html; charset=utf-8", "", browser_page_html(token).as_bytes()); None }
-        ("browser", "GET", "/frame") => match cdp.as_ref()?.lock().ok().and_then(|mut t| t.screenshot().ok()) {
-            Some((w, h, jpeg)) => { write_http(&mut stream, 200, "image/jpeg", &format!("X-Viewport-W: {w}\r\nX-Viewport-H: {h}\r\n"), &jpeg); None }
-            None => { write_http(&mut stream, 500, "text/plain", "", b"CDP frame error"); None }
-        },
+        ("browser", "GET", "/frame") => {
+            if let Some((w, h, jpeg)) = cdp.as_ref()?.lock().ok().and_then(|mut t| t.screenshot().ok()) {
+                write_http(&mut stream, 200, "image/jpeg", &format!("X-Viewport-W: {w}\r\nX-Viewport-H: {h}\r\n"), &jpeg);
+            } else {
+                write_http(&mut stream, 500, "text/plain", "", b"CDP frame error");
+            }
+            None
+        }
         ("browser", "GET", "/tabs") => { write_http(&mut stream, 200, "application/json", "", cdp.as_ref()?.lock().ok().and_then(|t| t.tabs_json().ok()).unwrap_or_else(|| json!({"active": "", "tabs": []})).to_string().as_bytes()); None }
         ("browser", "POST", "/tab") => {
             let ok = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["id"].as_str().map(str::to_owned)).and_then(|id| cdp.as_ref()?.lock().ok().map(|mut t| t.connect_tab(Some(&id)).is_ok())).unwrap_or(false);
@@ -159,8 +166,8 @@ fn serve_one_http(mut stream: TcpStream, tokens: &Mutex<HashMap<String, TokenEnt
         }
         ("browser", "POST", "/done") => {
             if let Ok(mut t) = cdp.as_ref()?.lock() {
-                let _ = t.call("Emulation.clearDeviceMetricsOverride", json!({}));
-                let _ = t.call("Emulation.setFocusEmulationEnabled", json!({"enabled": false}));
+                let _ = t.call("Emulation.clearDeviceMetricsOverride", &json!({}));
+                let _ = t.call("Emulation.setFocusEmulationEnabled", &json!({"enabled": false}));
             }
             write_http(&mut stream, 200, "application/json", "", br#"{"ok":true}"#); Some("done".into())
         }
@@ -201,7 +208,10 @@ fn write_http(stream: &mut TcpStream, status: u16, ct: &str, extra: &str, body: 
 }
 
 struct Exposure { base_url: String, tailscale_port: Option<u16>, cloudflared: Option<Child> }
-impl Exposure { fn is_alive(&mut self) -> bool { self.cloudflared.as_mut().is_none_or(|c| c.try_wait().ok().flatten().is_none()) } }
+impl Exposure {
+    fn local(base_url: String) -> Self { Self { base_url, tailscale_port: None, cloudflared: None } }
+    fn is_alive(&mut self) -> bool { self.cloudflared.as_mut().is_none_or(|c| c.try_wait().ok().flatten().is_none()) }
+}
 impl Drop for Exposure {
     fn drop(&mut self) {
         if let Some(p) = self.tailscale_port { let _ = Command::new("tailscale").args(["serve", &format!("--https={p}"), "off"]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
@@ -211,11 +221,11 @@ impl Drop for Exposure {
 
 fn expose_url(port: u16, local_only: bool) -> Exposure {
     let local = format!("http://127.0.0.1:{port}");
-    if local_only { return Exposure { base_url: local, tailscale_port: None, cloudflared: None }; }
-    if let Some(public) = env_str("YOHAKU_PUBLIC_URL") { return Exposure { base_url: public.trim_end_matches('/').to_owned(), tailscale_port: None, cloudflared: None }; }
+    if local_only { return Exposure::local(local); }
+    if let Some(public) = env_str("YOHAKU_PUBLIC_URL") { return Exposure::local(public.trim_end_matches('/').to_owned()); }
     if let Some(out) = Command::new("tailscale").args(["status", "--json"]).output().ok().filter(|o| o.status.success()) {
         if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
-            let dns = val["Self"]["DNSName"].as_str().map(|s| s.trim_end_matches('.')).unwrap_or("");
+            let dns = val["Self"]["DNSName"].as_str().map_or("", |s| s.trim_end_matches('.'));
             if val["BackendState"].as_str() == Some("Running") && !dns.is_empty()
                 && Command::new("tailscale").args(["serve", "--bg", "--https=8443", &local]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
             {
@@ -248,7 +258,7 @@ fn expose_url(port: u16, local_only: bool) -> Exposure {
         }
         let _ = child.kill(); let _ = child.wait();
     }
-    Exposure { base_url: local, tailscale_port: None, cloudflared: None }
+    Exposure::local(local)
 }
 
 fn extract_trycloudflare(line: &str) -> Option<String> {

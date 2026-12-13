@@ -1,4 +1,4 @@
-use crate::session::write_atomic;
+use crate::session::{read_json, write_atomic};
 use anyhow::{ensure, Context, Result};
 use base64::Engine;
 use std::{
@@ -33,7 +33,7 @@ fn backend() -> &'static str {
 
 pub fn list_names(state_dir: &Path) -> Vec<String> {
     if backend() == "file" { load_file_vault(state_dir).into_keys().collect() }
-    else { fs::read_to_string(state_dir.join("secrets-index.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
+    else { read_json(&state_dir.join("secrets-index.json")).unwrap_or_default() }
 }
 
 pub fn set(state_dir: &Path, raw_name: &str, value: &str) -> Result<String> {
@@ -125,7 +125,7 @@ fn read_all_dpapi(state_dir: &Path, names: &[String]) -> Result<BTreeMap<String,
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-fn load_file_vault(state_dir: &Path) -> BTreeMap<String, String> { fs::read_to_string(state_dir.join("secrets.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
+fn load_file_vault(state_dir: &Path) -> BTreeMap<String, String> { read_json(&state_dir.join("secrets.json")).unwrap_or_default() }
 
 #[cfg(test)]
 mod tests {
@@ -145,11 +145,10 @@ mod tests {
     #[test]
     fn file_vault_roundtrip() {
         std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
-        let dir = std::env::temp_dir().join(format!("yh-sec-{}", uuid::Uuid::new_v4().simple()));
+        let dir = crate::test_util::TempDir::new("yh-sec");
         assert_eq!(set(&dir, "store-token", "topsecret123").unwrap(), "STORE_TOKEN");
         assert_eq!(list_names(&dir), vec!["STORE_TOKEN"]);
         assert_eq!(resolve_all(&dir).get("STORE_TOKEN").map(String::as_str), Some("topsecret123"));
         assert!(delete(&dir, "store-token").unwrap() && list_names(&dir).is_empty());
-        let _ = fs::remove_dir_all(&dir);
     }
 }

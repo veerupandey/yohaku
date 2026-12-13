@@ -1,5 +1,5 @@
 use super::*;
-use crate::{model::Protocol, test_util::spawn_mock_http};
+use crate::test_util::{mock_provider, spawn_mock_http, TempDir};
 
 fn spawn_mock_llm(handler: impl Fn(Value) -> Value + Send + Sync + 'static) -> String {
     spawn_mock_http(move |_, req| (200, handler(req)))
@@ -7,42 +7,38 @@ fn spawn_mock_llm(handler: impl Fn(Value) -> Value + Send + Sync + 'static) -> S
 
 #[test]
 fn loopback_tcp_auth_rejects_bad_token_and_handles_ping() {
-    let dir = std::env::temp_dir().join(format!("yh-daemon-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-daemon");
     fs::create_dir_all(&dir).unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: "http://127.0.0.1:1".into(), api_key: String::new(), model: "test-model".into(), effort: None }, AgentOptions::default(), "secret-tok".into()));
-    let s2 = shared.clone();
-    thread::spawn(move || for st in listener.incoming().take(2).flatten() { let _ = handle_connection(st, &s2); });
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1", "test-model"), AgentOptions::default(), "secret-tok".into()));
+    thread::spawn(move || for st in listener.incoming().take(2).flatten() { let _ = handle_connection(st, &shared); });
     assert!(call_addr(port, "wrong-token", &json!({"action": "ping"})).is_err());
     assert_eq!(call_addr(port, "secret-tok", &json!({"action": "ping"})).unwrap()["model"], "test-model");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn runs_distinct_sessions_concurrently_and_applies_fresh_and_model_override() {
-    let dir = std::env::temp_dir().join(format!("yh-par-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-par");
     let s1 = SessionPaths::from_root(&dir, "s1");
     s1.ensure_dirs().unwrap();
     s1.save_history(&[json!({"role": "user", "content": "stale"})]).unwrap();
     let barrier = Arc::new(std::sync::Barrier::new(2));
-    let b2 = barrier.clone();
     let url = spawn_mock_llm(move |req| {
-        b2.wait();
-        json!({"choices": [{"message": {"role": "assistant", "content": format!("model={} msgs={}", req["model"].as_str().unwrap_or("?"), req["messages"].as_array().map(|a| a.len()).unwrap_or(0))}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
+        barrier.wait();
+        json!({"choices": [{"message": {"role": "assistant", "content": format!("model={} msgs={}", req["model"].as_str().unwrap_or("?"), req["messages"].as_array().map_or(0, Vec::len))}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
     });
-    let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "default-model".into(), effort: None }, AgentOptions::default(), "tok".into()));
-    let (sh1, sh2) = (shared.clone(), shared.clone());
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "default-model"), AgentOptions::default(), "tok".into()));
+    let sh1 = shared.clone();
     let t1 = thread::spawn(move || dispatch(Request::Say { session: "s1".into(), text: "hi 1".into(), images: vec![], parent_session: None, model: Some("fast-model".into()), max_rounds: Some(5), fresh: true }, &sh1).unwrap());
-    let t2 = thread::spawn(move || dispatch(Request::Say { session: "s2".into(), text: "hi 2".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false }, &sh2).unwrap());
+    let t2 = thread::spawn(move || dispatch(Request::Say { session: "s2".into(), text: "hi 2".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false }, &shared).unwrap());
     assert_eq!(t1.join().unwrap()["reply"], "model=fast-model msgs=2");
     assert_eq!(t2.join().unwrap()["reply"], "model=default-model msgs=2");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn cancelling_parent_recursively_cancels_child_and_grandchild() {
-    let shared = Shared::new(std::env::temp_dir(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: "http://127.0.0.1:1".into(), api_key: String::new(), model: "m".into(), effort: None }, AgentOptions::default(), "tok".into());
+    let shared = Shared::new(std::env::temp_dir(), mock_provider("http://127.0.0.1:1", "m"), AgentOptions::default(), "tok".into());
     let (pf, cf, gf) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let (_g1, _g2, _g3) = (
         shared.register_turn_with_limits("parent", None, pf.clone(), 2, 6).unwrap(),
@@ -56,7 +52,7 @@ fn cancelling_parent_recursively_cancels_child_and_grandchild() {
 
 #[test]
 fn enforces_subagent_depth_and_concurrency_caps() {
-    let shared = Shared::new(std::env::temp_dir(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: "http://127.0.0.1:1".into(), api_key: String::new(), model: "m".into(), effort: None }, AgentOptions::default(), "tok".into());
+    let shared = Shared::new(std::env::temp_dir(), mock_provider("http://127.0.0.1:1", "m"), AgentOptions::default(), "tok".into());
     let f = || Arc::new(AtomicBool::new(false));
     let _root = shared.register_turn_with_limits("root", None, f(), 1, 2).unwrap();
     let _c1 = shared.register_turn_with_limits("w1", Some("root"), f(), 1, 2).unwrap();
@@ -69,13 +65,13 @@ fn enforces_subagent_depth_and_concurrency_caps() {
 
 #[test]
 fn tcp_client_disconnect_cancels_running_daemon_turn() {
-    let dir = std::env::temp_dir().join(format!("yh-disc-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-disc");
     fs::create_dir_all(&dir).unwrap();
     let sleep_cmd = if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" };
     let url = spawn_mock_llm(move |_| json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": sleep_cmd, "timeout_s": 30}).to_string()}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}));
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "m".into(), effort: None }, AgentOptions::default(), "disc-tok".into()));
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "m"), AgentOptions::default(), "disc-tok".into()));
     let s2 = shared.clone();
     let srv = thread::spawn(move || { if let Ok((st, _)) = listener.accept() { let _ = handle_connection(st, &s2); } });
     let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -87,12 +83,11 @@ fn tcp_client_disconnect_cancels_running_daemon_turn() {
     while !shared.active_sessions().is_empty() && std::time::Instant::now() < deadline { thread::sleep(Duration::from_millis(50)); }
     assert!(shared.active_sessions().is_empty());
     let _ = srv.join();
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn daemon_consolidates_session_and_updates_memory() {
-    let dir = std::env::temp_dir().join(format!("yh-cons-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-cons");
     let s1 = SessionPaths::from_root(&dir, "work");
     s1.ensure_dirs().unwrap();
     s1.save_history(&[
@@ -115,19 +110,18 @@ fn daemon_consolidates_session_and_updates_memory() {
         }
     });
 
-    let shared = Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into(), effort: None }, AgentOptions::default(), "tok".into());
+    let shared = Shared::new(dir.to_path_buf(), mock_provider(url, "mock"), AgentOptions::default(), "tok".into());
     let report = dispatch(Request::Consolidate { session: Some("work".into()) }, &shared).unwrap();
     assert_eq!(report["summary"], "Saved Python style preference.");
 
     assert!(memory::format_memory_overview(&dir, "work").contains("snake_case"));
     assert!(memory::list_memory_files(&dir, 30).0.iter().any(|f| f == "style.md"));
     assert!(!session::list_sessions(&dir).unwrap().iter().any(|s| s == memory::CONSOLIDATOR_SESSION));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn mid_turn_steer_is_injected_before_next_model_round() {
-    let dir = std::env::temp_dir().join(format!("yh-steer-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-steer");
     fs::create_dir_all(&dir).unwrap();
 
     let in_tool = Arc::new(AtomicBool::new(false));
@@ -147,7 +141,7 @@ fn mid_turn_steer_is_injected_before_next_model_round() {
         }
     });
 
-    let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into(), effort: None }, AgentOptions::default(), "tok".into()));
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "mock"), AgentOptions::default(), "tok".into()));
     let sh1 = shared.clone();
     let worker = thread::spawn(move || {
         dispatch(Request::Say { session: "live".into(), text: "audit site".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false }, &sh1).unwrap()
@@ -160,12 +154,11 @@ fn mid_turn_steer_is_injected_before_next_model_round() {
 
     let reply = worker.join().unwrap();
     assert_eq!(reply["reply"], "STEERED_OK");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn consolidator_stages_and_atomically_prunes_high_context_session() {
-    let dir = std::env::temp_dir().join(format!("yh-prune-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-prune");
     let s1 = SessionPaths::from_root(&dir, "big");
     s1.ensure_dirs().unwrap();
     s1.save_history(&[
@@ -196,7 +189,7 @@ fn consolidator_stages_and_atomically_prunes_high_context_session() {
         }
     });
 
-    let shared = Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "test-model".into(), effort: None }, AgentOptions::default(), "tok".into());
+    let shared = Shared::new(dir.to_path_buf(), mock_provider(url, "test-model"), AgentOptions::default(), "tok".into());
     let report = dispatch(Request::Consolidate { session: Some("big".into()) }, &shared).unwrap();
     assert_eq!(report["summary"], "Pruned stale output.");
     assert!(saw_staged.load(Ordering::SeqCst));
@@ -211,12 +204,11 @@ fn consolidator_stages_and_atomically_prunes_high_context_session() {
     assert!(meter.last_context_tokens < 20_000, "expected scaled tokens, got {}", meter.last_context_tokens);
     let worker_staged = SessionPaths::from_root(&dir, memory::CONSOLIDATOR_SESSION).workspace.join("prune-big.json");
     assert!(!worker_staged.exists());
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn consolidator_aborts_prune_swap_on_concurrent_history_change() {
-    let dir = std::env::temp_dir().join(format!("yh-cas-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-cas");
     let s1 = SessionPaths::from_root(&dir, "race");
     s1.ensure_dirs().unwrap();
     s1.save_history(&[
@@ -241,7 +233,7 @@ fn consolidator_aborts_prune_swap_on_concurrent_history_change() {
         }
     });
 
-    let shared = Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "test-model".into(), effort: None }, AgentOptions::default(), "tok".into());
+    let shared = Shared::new(dir.to_path_buf(), mock_provider(url, "test-model"), AgentOptions::default(), "tok".into());
     dispatch(Request::Consolidate { session: Some("race".into()) }, &shared).unwrap();
 
     let after = s1.load_history().unwrap();
@@ -250,16 +242,15 @@ fn consolidator_aborts_prune_swap_on_concurrent_history_change() {
     assert_eq!(s1.load_meter().context_edits, 0);
     let archives = fs::read_dir(&s1.session_dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().starts_with("history.archive.")).count();
     assert_eq!(archives, 0);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn handoff_done_hook_resumes_idle_session_and_steers_active_session() {
-    let dir = std::env::temp_dir().join(format!("yh-hresume-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-hresume");
     let url = spawn_mock_http(|_, _| {
         (200, json!({"choices": [{"message": {"role": "assistant", "content": "Resumed after handoff."}}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}}))
     });
-    let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "test-model".into(), effort: None }, AgentOptions::default(), "tok".into()));
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "test-model"), AgentOptions::default(), "tok".into()));
     assert!(shared.handoff_done_hook(None, "browser", None).is_none());
 
     let hook = shared.handoff_done_hook(Some("telegram"), "browser", None).unwrap();
@@ -274,5 +265,4 @@ fn handoff_done_hook_resumes_idle_session_and_steers_active_session() {
     let msgs = q.lock().unwrap();
     assert_eq!(msgs.len(), 1);
     assert!(msgs[0].text.contains("YOHAKU_SECRET_COMPANY_PW"));
-    let _ = fs::remove_dir_all(&dir);
 }

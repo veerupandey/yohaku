@@ -1,5 +1,5 @@
 use super::ProviderConfig;
-use crate::session::{default_config_dir, env_str};
+use crate::session::{default_config_dir, env_str, parse_env_file};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
@@ -7,8 +7,14 @@ use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
 pub(super) const CODEX_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 pub(super) fn is_codex_url(url: &str) -> bool { url.contains("chatgpt.com/backend-api/codex") }
 
+pub fn codex_auth_path() -> PathBuf {
+    env_str("CODEX_HOME")
+        .map_or_else(|| PathBuf::from(env_str("HOME").or_else(|| env_str("USERPROFILE")).unwrap_or_default()).join(".codex"), PathBuf::from)
+        .join("auth.json")
+}
+
 pub(super) fn codex_auth() -> Result<(String, String)> {
-    let p = env_str("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env_str("HOME").or_else(|| env_str("USERPROFILE")).unwrap_or_default()).join(".codex")).join("auth.json");
+    let p = codex_auth_path();
     let v: Value = serde_json::from_str(&fs::read_to_string(&p).with_context(|| format!("read {} (run `codex login`)", p.display()))?)?;
     Ok((v["tokens"]["access_token"].as_str().filter(|s| !s.is_empty()).context("missing Codex access_token (run `codex login`)")?.into(), v["tokens"]["account_id"].as_str().filter(|s| !s.is_empty()).context("missing Codex account_id (run `codex login`)")?.into()))
 }
@@ -32,13 +38,13 @@ fn load_profile_cfg(
         return None;
     }
     Some((|| {
-        let map: BTreeMap<String, String> = fs::read_to_string(&path)?.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().into(), v.trim().trim_matches('"').trim_matches('\'').into()))).collect();
+        let raw = fs::read_to_string(&path)?;
+        let map: BTreeMap<&str, &str> = parse_env_file(&raw).collect();
         ProviderConfig::from_lookup(|k| {
             if k == "YOHAKU_MODEL_NAME" {
-                model_ov.map(str::to_owned).or_else(|| map.get(k).cloned().filter(|v| !v.is_empty()))
+                model_ov.map(str::to_owned).or_else(|| map.get(k).map(|&v| v.to_owned()))
             } else {
-                map.get(k).cloned().filter(|v| !v.is_empty()).or_else(|| k.ends_with("_API_KEY").then(|| fallback(k)).flatten())
+                map.get(k).map(|&v| v.to_owned()).or_else(|| k.ends_with("_API_KEY").then(|| fallback(k)).flatten())
             }
         })
     })())

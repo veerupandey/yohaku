@@ -69,7 +69,7 @@ pub(super) fn assemble_responses_sse<R: BufRead>(mut reader: R) -> Result<Value>
 pub(super) fn parse_max_output_tokens(raw: Option<&str>) -> Option<u64> { raw.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0) }
 pub(super) fn max_output_tokens() -> Option<u64> { parse_max_output_tokens(env_str("YOHAKU_MAX_OUTPUT_TOKENS").as_deref()) }
 pub(super) fn bash_schema() -> Value { json!({"type": "object", "properties": {"command": {"type": "string"}, "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600}}, "required": ["command"], "additionalProperties": false}) }
-pub(super) fn str_or_uuid(v: &Value) -> String { v.as_str().map(str::to_owned).unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple())) }
+pub(super) fn str_or_uuid(v: &Value) -> String { v.as_str().map_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple()), str::to_owned) }
 pub(super) fn parse_json_str(s: Option<&str>) -> Value { s.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_else(|| json!({})) }
 
 pub fn strip_images_from_history(history: &mut [Value]) -> usize {

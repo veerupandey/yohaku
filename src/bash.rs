@@ -112,33 +112,32 @@ fn kill_tree(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TempDir;
 
     #[test]
     fn runs_bash_in_workspace_with_env() {
-        let dir = std::env::temp_dir().join(format!("yh-bash-{}", uuid::Uuid::new_v4().simple()));
+        let dir = TempDir::new("yh-bash");
         let paths = SessionPaths::from_root(&dir, "test");
         paths.ensure_dirs().unwrap();
         let cmd = if cfg!(windows) { "Write-Output hello; Get-Location" } else { "echo hello && pwd" };
         let res = run(&paths, None, cmd, 10, &Arc::new(AtomicBool::new(false))).unwrap();
         assert_eq!(res.exit_code, 0);
         assert!(!res.timed_out && res.output.contains("hello"));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn enforces_timeout() {
-        let dir = std::env::temp_dir().join(format!("yh-bash-to-{}", uuid::Uuid::new_v4().simple()));
+        let dir = TempDir::new("yh-bash-to");
         let paths = SessionPaths::from_root(&dir, "test");
         paths.ensure_dirs().unwrap();
         let cmd = if cfg!(windows) { "Start-Sleep -Seconds 10" } else { "sleep 10" };
         assert!(run(&paths, None, cmd, 1, &Arc::new(AtomicBool::new(false))).unwrap().timed_out);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn injects_and_redacts_blind_secrets() {
         std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
-        let dir = std::env::temp_dir().join(format!("yh-bash-sec-{}", uuid::Uuid::new_v4().simple()));
+        let dir = TempDir::new("yh-bash-sec");
         let paths = SessionPaths::from_root(&dir, "test");
         paths.ensure_dirs().unwrap();
         secrets::set(&dir, "store_api_key", "MyTopSecret#42").unwrap();
@@ -150,6 +149,5 @@ mod tests {
         let res = run(&paths, None, cmd, 10, &Arc::new(AtomicBool::new(false))).unwrap();
         assert_eq!(res.exit_code, 0);
         assert!(res.output.contains("ok leaked=[REDACTED]") && !res.output.contains("MyTopSecret#42"));
-        let _ = fs::remove_dir_all(&dir);
     }
 }

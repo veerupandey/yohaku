@@ -16,14 +16,18 @@ pub struct ChromeEndpoints { pub ws_url: String, pub http_url: String }
 #[derive(Debug, Clone)]
 pub struct ChromeLaunch { pub endpoints: ChromeEndpoints, pub profile_dir: PathBuf, pub pid: Option<u32> }
 
+fn active_port_if_reachable(dir: &Path) -> Option<ChromeEndpoints> {
+    from_devtools_active_port(dir).filter(|ep| port_reachable(&ep.http_url))
+}
+
 pub fn discover(state_dir: Option<&Path>, explicit_cdp: Option<&str>, explicit_data_dir: Option<&Path>) -> Option<ChromeEndpoints> {
     if let Some(ep) = explicit_cdp.map(str::to_owned).or_else(|| env_str("YOHAKU_CHROME_CDP_URL")).and_then(|r| parse_cdp_url(&r)) { return Some(ep); }
-    let dirs: Vec<PathBuf> = explicit_data_dir.map(Path::to_path_buf).into_iter()
+    explicit_data_dir.map(Path::to_path_buf).into_iter()
         .chain(env_str("YOHAKU_CHROME_DATA_DIR").map(PathBuf::from))
         .chain(state_dir.map(|s| s.join("chrome-profile")))
         .chain(default_browser_data_dirs_for(cfg!(target_os = "macos"), cfg!(target_os = "windows"), env_str("HOME").map(PathBuf::from).as_deref(), env_str("LOCALAPPDATA").map(PathBuf::from).as_deref()))
-        .collect();
-    dirs.into_iter().find_map(|d| from_devtools_active_port(&d).filter(|ep| port_reachable(&ep.http_url))).or_else(|| probe_http_cdp("http://127.0.0.1:9222"))
+        .find_map(|d| active_port_if_reachable(&d))
+        .or_else(|| probe_http_cdp("http://127.0.0.1:9222"))
 }
 
 pub fn launch_browser(state_dir: &Path, port: u16, headless: bool, initial_url: Option<&str>) -> Result<ChromeEndpoints> {
@@ -33,7 +37,7 @@ pub fn launch_browser(state_dir: &Path, port: u16, headless: bool, initial_url: 
 pub fn launch_browser_with_profile(state_dir: &Path, profile: Option<&str>, port: u16, headless: bool, initial_url: Option<&str>) -> Result<ChromeLaunch> {
     let profile_dir = resolve_profile_dir(state_dir, profile);
     fs::create_dir_all(&profile_dir)?;
-    if let Some(ep) = from_devtools_active_port(&profile_dir).filter(|ep| port_reachable(&ep.http_url)).or_else(|| (profile.is_none() && port > 0).then(|| probe_http_cdp(&format!("http://127.0.0.1:{port}"))).flatten()) {
+    if let Some(ep) = active_port_if_reachable(&profile_dir).or_else(|| (profile.is_none() && port > 0).then(|| probe_http_cdp(&format!("http://127.0.0.1:{port}"))).flatten()) {
         if let Some(url) = initial_url {
             let enc: String = url::form_urlencoded::byte_serialize(url.as_bytes()).collect();
             let _ = http_fast().put(format!("{}/json/new?{enc}", ep.http_url.trim_end_matches('/'))).send();
@@ -57,7 +61,7 @@ pub fn launch_browser_with_profile(state_dir: &Path, profile: Option<&str>, port
     let pid = Some(cmd.spawn().with_context(|| format!("launch Chrome at {}", chrome_bin.display()))?.id());
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if let Some(ep) = probe_http_cdp(&http_base).or_else(|| from_devtools_active_port(&profile_dir).filter(|e| port_reachable(&e.http_url))) { return Ok(ChromeLaunch { endpoints: ep, profile_dir, pid }); }
+        if let Some(ep) = probe_http_cdp(&http_base).or_else(|| active_port_if_reachable(&profile_dir)) { return Ok(ChromeLaunch { endpoints: ep, profile_dir, pid }); }
         thread::sleep(Duration::from_millis(80));
     }
     bail!("Chrome started but CDP did not become ready on {http_base}")
@@ -113,11 +117,9 @@ pub fn parse_cdp_url(raw: &str) -> Option<ChromeEndpoints> {
     let trimmed = raw.trim();
     let url = Url::parse(trimmed).ok()?;
     let (host, port) = (url.host_str()?, url.port_or_known_default()?);
-    match url.scheme() {
-        "ws" | "wss" => Some(ChromeEndpoints { ws_url: trimmed.to_owned(), http_url: format!("{}://{host}:{port}", if url.scheme() == "wss" { "https" } else { "http" }) }),
-        "http" | "https" => Some(ChromeEndpoints { ws_url: format!("{}://{host}:{port}", if url.scheme() == "https" { "wss" } else { "ws" }), http_url: format!("{}://{host}:{port}", url.scheme()) }),
-        _ => None,
-    }
+    let (http_s, ws_s) = match url.scheme() { "ws" | "http" => ("http", "ws"), "wss" | "https" => ("https", "wss"), _ => return None };
+    let ws_url = if url.scheme().starts_with("ws") { trimmed.to_owned() } else { format!("{ws_s}://{host}:{port}") };
+    Some(ChromeEndpoints { ws_url, http_url: format!("{http_s}://{host}:{port}") })
 }
 
 fn port_reachable(http_url: &str) -> bool {
@@ -139,13 +141,12 @@ mod tests {
 
     #[test]
     fn parses_devtools_active_port() {
-        let dir = std::env::temp_dir().join(format!("yh-cdp-{}", uuid::Uuid::new_v4().simple()));
+        let dir = crate::test_util::TempDir::new("yh-cdp");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("DevToolsActivePort"), "9222\n/devtools/browser/12345678\n").unwrap();
         let ep = from_devtools_active_port(&dir).unwrap();
         assert_eq!(ep.ws_url, "ws://127.0.0.1:9222/devtools/browser/12345678");
         assert_eq!(ep.http_url, "http://127.0.0.1:9222");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

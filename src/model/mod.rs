@@ -3,7 +3,7 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
-pub use profiles::list_provider_profiles;
+pub use profiles::{codex_auth_path, list_provider_profiles};
 pub use wire::{encode_image_bytes, strip_images_from_history};
 
 use crate::session::{env_str, http_model, http_model_stream};
@@ -136,9 +136,11 @@ impl ModelClient {
                     let is_sse = stream.is_some() && (is_codex_url(&self.config.url)
                         || resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream")));
                     if status.is_success() {
-                        let parsed = match (stream, is_sse) {
-                            (Some(assemble), true) => assemble(BufReader::new(resp)),
-                            _ => { let text = resp.text().unwrap_or_default(); serde_json::from_str(&text).with_context(|| format!("invalid model JSON: {}", &text[..text.len().min(300)])) }
+                        let parsed = if let (Some(assemble), true) = (stream, is_sse) {
+                            assemble(BufReader::new(resp))
+                        } else {
+                            let text = resp.text().unwrap_or_default();
+                            serde_json::from_str(&text).with_context(|| format!("invalid model JSON: {}", &text[..text.len().min(300)]))
                         };
                         match parsed {
                             Ok(val) => return Ok(val),

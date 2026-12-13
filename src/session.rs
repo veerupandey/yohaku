@@ -53,7 +53,7 @@ impl SessionPaths {
     }
 
     pub fn save_history(&self, messages: &[Value]) -> Result<()> { write_atomic(&self.history, &serde_json::to_vec_pretty(messages)?, false) }
-    pub fn load_meter(&self) -> Meter { fs::read_to_string(&self.meter).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
+    pub fn load_meter(&self) -> Meter { read_json(&self.meter).unwrap_or_default() }
     pub fn save_meter(&self, meter: &Meter) -> Result<()> { write_atomic(&self.meter, &serde_json::to_vec_pretty(meter)?, false) }
 
     pub fn drain_outbox(&self) -> Result<Vec<PathBuf>> {
@@ -136,6 +136,13 @@ pub fn sanitize_session_id(raw: &str) -> String {
 }
 
 pub fn env_str(key: &str) -> Option<String> { std::env::var(key).ok().filter(|v| !v.trim().is_empty()) }
+pub fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T { env_str(key).and_then(|s| s.trim().parse().ok()).unwrap_or(default) }
+pub fn str_array(v: &Value) -> Vec<String> { v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() }
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> { fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()) }
+pub fn parse_env_file(raw: &str) -> impl Iterator<Item = (&str, &str)> {
+    raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim(), v.trim().trim_matches(['"', '\'']))).filter(|(k, v)| !k.is_empty() && !v.is_empty())
+}
 
 fn default_dir(override_env: &str, win_env: &str, xdg_env: &str, unix_rel: &str) -> PathBuf {
     if let Some(v) = env_str(override_env) { return PathBuf::from(v); }
@@ -153,15 +160,14 @@ pub fn default_config_dir() -> PathBuf { default_dir("YOHAKU_CONFIG_DIR", "APPDA
 pub fn load_config_env() {
     let explicit = ["YOHAKU_MODEL_PROTOCOL", "YOHAKU_MODEL_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"].iter().any(|k| env_str(k).is_some());
     let Ok(raw) = fs::read_to_string(default_config_dir().join("config.env")) else { return };
-    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let Some((k, v)) = line.split_once('=') else { continue };
-        let (key, val) = (k.trim(), v.trim().trim_matches('"').trim_matches('\''));
+    for (key, val) in parse_env_file(&raw) {
         let is_model = ["YOHAKU_MODEL_", "OPENAI_", "ANTHROPIC_", "GEMINI_"].iter().any(|p| key.starts_with(p));
-        if (!explicit || !is_model) && !key.is_empty() && !val.is_empty() && std::env::var_os(key).is_none() { std::env::set_var(key, val); }
+        if (!explicit || !is_model) && std::env::var_os(key).is_none() { std::env::set_var(key, val); }
     }
 }
 
-pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
+pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
+pub fn random_token() -> String { format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()) }
 
 pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
@@ -176,18 +182,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
 pub fn floor_char_boundary(s: &str, mut i: usize) -> usize { i = i.min(s.len()); while i > 0 && !s.is_char_boundary(i) { i -= 1; } i }
 pub fn ceil_char_boundary(s: &str, mut i: usize) -> usize { i = i.min(s.len()); while i < s.len() && !s.is_char_boundary(i) { i += 1; } i }
 
-pub fn http_client() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| Client::builder().timeout(Duration::from_secs(45)).user_agent(format!("yohaku/{}", env!("CARGO_PKG_VERSION"))).build().expect("http")) }
-pub fn http_fast() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| Client::builder().timeout(Duration::from_secs(4)).build().expect("http_fast")) }
-pub fn http_model() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| Client::builder().timeout(Duration::from_secs(300)).user_agent(format!("yohaku/{}", env!("CARGO_PKG_VERSION"))).build().expect("http_model")) }
-pub fn http_model_stream() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| Client::builder().connect_timeout(Duration::from_secs(30)).tcp_keepalive(Duration::from_secs(30)).timeout(Duration::from_secs(900)).user_agent(format!("yohaku/{}", env!("CARGO_PKG_VERSION"))).build().expect("http_model_stream")) }
+fn build_http(timeout_s: u64, with_ua: bool, stream: bool) -> Client {
+    let mut b = Client::builder().timeout(Duration::from_secs(timeout_s));
+    if with_ua { b = b.user_agent(format!("yohaku/{}", env!("CARGO_PKG_VERSION"))); }
+    if stream { b = b.connect_timeout(Duration::from_secs(30)).tcp_keepalive(Duration::from_secs(30)); }
+    b.build().expect("http")
+}
+pub fn http_client() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| build_http(45, true, false)) }
+pub fn http_fast() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| build_http(4, false, false)) }
+pub fn http_model() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| build_http(300, true, false)) }
+pub fn http_model_stream() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| build_http(900, true, true)) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TempDir;
 
     #[test]
     fn session_roundtrip_and_outbox_drain() {
-        let dir = std::env::temp_dir().join(format!("yh-test-{}", uuid::Uuid::new_v4().simple()));
+        let dir = TempDir::new("yh-test");
         let paths = SessionPaths::from_root(&dir, "my chat/1");
         assert_eq!(paths.session_id, "my_chat_1");
         paths.ensure_dirs().unwrap();
@@ -197,7 +210,6 @@ mod tests {
         let delivered = paths.drain_outbox().unwrap();
         assert_eq!(delivered.len(), 1);
         assert!(delivered[0].exists() && paths.drain_outbox().unwrap().is_empty());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -216,11 +228,10 @@ mod tests {
 
     #[test]
     fn workspace_override_replaces_default_session_workspace() {
-        let dir = std::env::temp_dir().join(format!("yh-ws-{}", uuid::Uuid::new_v4().simple()));
+        let dir = TempDir::new("yh-ws");
         let custom = dir.join("app");
         let paths = SessionPaths::from_root_with_workspace(&dir, "bench", Some(custom.clone()));
         assert_eq!(paths.workspace, custom);
         assert_eq!(paths.history, dir.join("sessions/bench/history.json"));
-        let _ = fs::remove_dir_all(&dir);
     }
 }

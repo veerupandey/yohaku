@@ -107,7 +107,7 @@ impl Shared {
     }
 
     fn register_turn<'a>(&'a self, session: &str, parent: Option<&str>, flag: Arc<AtomicBool>) -> Result<TurnGuard<'a>> {
-        self.register_turn_with_limits(session, parent, flag, env_str("YOHAKU_MAX_SUBAGENT_DEPTH").and_then(|s| s.parse().ok()).unwrap_or(1), env_str("YOHAKU_MAX_SUBAGENTS").and_then(|s| s.parse().ok()).unwrap_or(6))
+        self.register_turn_with_limits(session, parent, flag, session::env_parse("YOHAKU_MAX_SUBAGENT_DEPTH", 1), session::env_parse("YOHAKU_MAX_SUBAGENTS", 6))
     }
 
     fn register_turn_with_limits<'a>(&'a self, session: &str, parent: Option<&str>, flag: Arc<AtomicBool>, max_depth: usize, max_children: usize) -> Result<TurnGuard<'a>> {
@@ -143,11 +143,33 @@ impl Shared {
     pub fn cancel(&self, session: &str) -> Vec<String> { self.cancel_tree(session, true) }
     pub fn cancel_all(&self) -> Vec<String> { let mut s: Vec<_> = self.active_cancels.lock().unwrap().iter().map(|(id, f)| { f.store(true, Ordering::Relaxed); id.clone() }).collect(); s.sort(); s }
 
+    pub fn deliver_proactive_result(&self, session: &str, tg: Option<(String, String, i64)>, res: Result<Value>, err_label: &str) {
+        let target = tg.or_else(|| self.resolve_telegram_chat(session));
+        match res {
+            Ok(res) => if let Some((base, tok, cid)) = target {
+                let _ = telegram::deliver_proactive(&base, &tok, cid, res["reply"].as_str().unwrap_or("").trim(), &session::str_array(&res["files"]));
+            },
+            Err(err) => {
+                eprintln!("{err_label} failed: {err:#}");
+                if let Some((base, tok, cid)) = target {
+                    let _ = telegram::send_proactive_text(&base, &tok, cid, &format!("{err_label} error: {err:#}"));
+                }
+            }
+        }
+    }
+
+    fn register_handoff(&self, mode: &str, name: Option<&str>, cdp: Option<&str>, ttl: Option<u64>, hook: Option<handoff::DoneHook>) -> Result<Value> {
+        match self.handoff_hub.register(mode, name, cdp, ttl.unwrap_or(300), hook)? {
+            Some((url, expires_in_s)) => Ok(json!({ "ready": true, "url": url, "mode": mode, "expires_in_s": expires_in_s })),
+            None => Ok(json!({ "ready": false })),
+        }
+    }
+
     pub fn handoff_done_hook(self: &Arc<Self>, session: Option<&str>, mode: &str, name: Option<&str>) -> Option<handoff::DoneHook> {
         let sid = session.map(str::trim).filter(|s| !s.is_empty()).map(session::sanitize_session_id)?;
         let (ack, text) = match (mode, name) {
             ("secret", Some(n)) => {
-                let var = secrets::normalize_name(n).map(|k| secrets::env_var_name(&k)).unwrap_or_else(|_| secrets::env_var_name(n));
+                let var = secrets::normalize_name(n).map_or_else(|_| secrets::env_var_name(n), |k| secrets::env_var_name(&k));
                 ("Secret saved — resuming…", format!("[Handoff completed] User saved blind secret {var}. Continue the task."))
             }
             _ => ("Handed back — resuming…", "[Handoff completed] User clicked 'Done — Hand Back' in the browser handoff. Inspect the current browser state and continue the task.".into()),
@@ -161,18 +183,7 @@ impl Shared {
             let req = Request::Say { session: sid.clone(), text: text.clone(), images: Vec::new(), parent_session: None, model: None, max_rounds: None, fresh: false };
             let res = dispatch(req, &sh);
             if let Some(flag) = stop_typing { flag.store(true, Ordering::Relaxed); }
-            match res {
-                Ok(res) => if let Some((base, tok, cid)) = tg.or_else(|| sh.resolve_telegram_chat(&sid)) {
-                    let files: Vec<String> = res["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-                    let _ = telegram::deliver_proactive(&base, &tok, cid, res["reply"].as_str().unwrap_or("").trim(), &files);
-                },
-                Err(err) => {
-                    eprintln!("handoff resume for '{sid}' failed: {err:#}");
-                    if let Some((base, tok, cid)) = tg.or_else(|| sh.resolve_telegram_chat(&sid)) {
-                        let _ = telegram::send_proactive_text(&base, &tok, cid, &format!("Handoff resume error: {err:#}"));
-                    }
-                }
-            }
+            sh.deliver_proactive_result(&sid, tg, res, &format!("Handoff resume ({sid})"));
         }))
     }
 }
@@ -196,12 +207,12 @@ pub fn serve(state_dir: PathBuf, port: u16, provider: ProviderConfig, options: A
     fs::create_dir_all(&state_dir)?;
     let listener = TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("bind 127.0.0.1:{port}"))?;
     let actual_port = listener.local_addr()?.port();
-    let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let token = session::random_token();
     write_atomic(&daemon_info_path(&state_dir), &serde_json::to_vec_pretty(&DaemonInfo { port: actual_port, token: token.clone(), pid: std::process::id() })?, true)?;
 
     let chrome = chrome_cdp::discover(Some(&state_dir), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref());
     eprintln!("Yohaku ready on 127.0.0.1:{actual_port}\n  model: {} ({:?})\n  state: {}", provider.model, provider.protocol, state_dir.display());
-    eprintln!("  chrome CDP: {}", chrome.as_ref().map(|e| e.ws_url.as_str()).unwrap_or("none detected"));
+    eprintln!("  chrome CDP: {}", chrome.as_ref().map_or("none detected", |e| e.ws_url.as_str()));
 
     let shared = Arc::new(Shared::new(state_dir.clone(), provider, options, token));
     if enable_telegram && env_str("YOHAKU_NO_TUNNEL").is_none() && !env_str("TELEGRAM_API_BASE").is_some_and(|u| u.contains("127.0.0.1")) {
@@ -210,16 +221,16 @@ pub fn serve(state_dir: PathBuf, port: u16, provider: ProviderConfig, options: A
     if enable_telegram {
         if let Some(bot_token) = env_str("TELEGRAM_BOT_TOKEN") {
             let (owner, sh, st) = (env_str("TELEGRAM_OWNER_ID"), shared.clone(), state_dir.clone());
-            thread::Builder::new().name("yohaku-telegram".into()).spawn(move || telegram::run_forever(bot_token, owner, st, sh))?;
+            thread::Builder::new().name("yohaku-telegram".into()).spawn(move || telegram::run_forever(bot_token, owner, &st, sh))?;
         }
     }
     {
         let (st, sh) = (state_dir.clone(), shared.clone());
-        thread::Builder::new().name("yohaku-schedule".into()).spawn(move || schedule::run_ticker(st, sh))?;
+        thread::Builder::new().name("yohaku-schedule".into()).spawn(move || schedule::run_ticker(&st, &sh))?;
     }
     {
-        let (st, sh) = (state_dir.clone(), shared.clone());
-        thread::Builder::new().name("yohaku-memory".into()).spawn(move || memory::run_idle_ticker(st, sh))?;
+        let sh = shared.clone();
+        thread::Builder::new().name("yohaku-memory".into()).spawn(move || memory::run_idle_ticker(&state_dir, &sh))?;
     }
 
     for stream in listener.incoming().flatten() {
@@ -276,11 +287,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Shared>) -> Result<()> 
             let res = match env.request {
                 Request::Handoff { mode, name, cdp, ttl, session } => {
                     let hook = shared.handoff_done_hook(session.as_deref(), &mode, name.as_deref());
-                    match shared.handoff_hub.register(&mode, name.as_deref(), cdp.as_deref(), ttl.unwrap_or(300), hook) {
-                        Ok(Some((url, expires_in_s))) => Ok(json!({ "ready": true, "url": url, "mode": mode, "expires_in_s": expires_in_s })),
-                        Ok(None) => Ok(json!({ "ready": false })),
-                        Err(err) => Err(err),
-                    }
+                    shared.register_handoff(&mode, name.as_deref(), cdp.as_deref(), ttl, hook)
                 }
                 other => dispatch_with_cancel(other, shared, cancel_ov),
             };
@@ -316,10 +323,7 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
             Some((base, tok, cid)) => { telegram::send_proactive_text(&base, &tok, cid, &text)?; Ok(json!({ "ok": true })) }
             None => Ok(json!({ "ok": false, "reason": "no Telegram chat configured" })),
         },
-        Request::Handoff { mode, name, cdp, ttl, .. } => match shared.handoff_hub.register(&mode, name.as_deref(), cdp.as_deref(), ttl.unwrap_or(300), None)? {
-            Some((url, expires_in_s)) => Ok(json!({ "ready": true, "url": url, "mode": mode, "expires_in_s": expires_in_s })),
-            None => Ok(json!({ "ready": false })),
-        },
+        Request::Handoff { mode, name, cdp, ttl, .. } => shared.register_handoff(&mode, name.as_deref(), cdp.as_deref(), ttl, None),
         Request::Ping => Ok(json!({ "ok": true, "model": shared.provider.model })),
         Request::Consolidate { session } => {
             let _guard = shared.consolidate_lock.lock().unwrap();
@@ -365,7 +369,7 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
             let allow_steer = clean_parent.is_none() && !effective_text.starts_with("[Scheduled task:");
             let client = ModelClient::new(provider)?;
             if allow_steer { opts.steer_queue = Some(shared.attach_steer_queue(&paths.session_id)); }
-            let mut result = agent::run_turn(&client, &paths, &opts, &effective_text, images, &cancel, |_| {});
+            let mut result = agent::run_turn(&client, &paths, &opts, &effective_text, &images, &cancel, |_| {});
             if !allow_steer { return Ok(serde_json::to_value(result?)?); }
             let mut merged: Option<agent::TurnOutput> = None;
             loop {
@@ -386,7 +390,7 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
                 let text = leftovers.iter().map(|m| m.text.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
                 let imgs: Vec<String> = leftovers.into_iter().flat_map(|m| m.images).collect();
                 opts.steer_queue = Some(shared.attach_steer_queue(&paths.session_id));
-                result = agent::run_turn(&client, &paths, &opts, &text, imgs, &cancel, |_| {});
+                result = agent::run_turn(&client, &paths, &opts, &text, &imgs, &cancel, |_| {});
             }
         }
     }

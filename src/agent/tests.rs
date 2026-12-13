@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     model::{Protocol, ProviderConfig},
-    test_util::spawn_mock_http,
+    test_util::{mock_provider, spawn_mock_http, TempDir},
 };
 
 #[test]
@@ -18,23 +18,22 @@ fn repairs_orphaned_tool_calls_after_interruption() {
 
 #[test]
 fn auto_recovers_from_corrupt_history_file() {
-    let dir = std::env::temp_dir().join(format!("yh-corrupt-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-corrupt");
     let paths = SessionPaths::from_root(&dir, "broken");
     paths.ensure_dirs().unwrap();
     fs::write(&paths.history, "{not valid json array").unwrap();
 
     let url = spawn_mock_http(|_, _| (200, json!({"choices":[{"message":{"role":"assistant","content":"RECOVERED"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}})));
-    let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into(), effort: None }).unwrap();
-    let out = run_turn(&model, &paths, &AgentOptions::default(), "hello", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    let model = ModelClient::new(mock_provider(url, "mock")).unwrap();
+    let out = run_turn(&model, &paths, &AgentOptions::default(), "hello", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert_eq!(out.reply, "RECOVERED");
     assert_eq!(paths.load_history().unwrap().len(), 2);
     assert_eq!(fs::read_dir(&paths.session_dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().starts_with("history.corrupt.")).count(), 1);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn adopts_mid_turn_history_edit_and_resolves_local_images() {
-    let dir = std::env::temp_dir().join(format!("yh-edit-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-edit");
     let paths = SessionPaths::from_root(&dir, "edit-img");
     paths.ensure_dirs().unwrap();
     paths.save_history(&[
@@ -60,8 +59,8 @@ fn adopts_mid_turn_history_edit_and_resolves_local_images() {
         }
     });
 
-    let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into(), effort: None }).unwrap();
-    let out = run_turn(&model, &paths, &AgentOptions::default(), "prune and inspect", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    let model = ModelClient::new(mock_provider(url, "mock")).unwrap();
+    let out = run_turn(&model, &paths, &AgentOptions::default(), "prune and inspect", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert_eq!(out.reply, "SAW_IMAGE_AND_PRUNED");
     assert_eq!(out.meter.context_edits, 1);
 
@@ -73,12 +72,11 @@ fn adopts_mid_turn_history_edit_and_resolves_local_images() {
     let tool_idx = second_msgs.iter().position(|m| m["role"] == "tool").unwrap();
     let img_idx = second_msgs.iter().rposition(|m| m["role"] == "user").unwrap();
     assert!(tool_idx < img_idx);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn rolls_back_history_when_api_rejects_agent_edit() {
-    let dir = std::env::temp_dir().join(format!("yh-rb-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-rb");
     let paths = SessionPaths::from_root(&dir, "rollback");
     paths.ensure_dirs().unwrap();
 
@@ -99,19 +97,18 @@ fn rolls_back_history_when_api_rejects_agent_edit() {
         }
     });
 
-    let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into(), effort: None }).unwrap();
-    let out = run_turn(&model, &paths, &AgentOptions::default(), "test rollback", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    let model = ModelClient::new(mock_provider(url, "mock")).unwrap();
+    let out = run_turn(&model, &paths, &AgentOptions::default(), "test rollback", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert_eq!(out.reply, "RECOVERED_AFTER_ROLLBACK");
     let retry_req = seen.lock().unwrap()[2].clone();
     let retry_payload = serde_json::to_string(&retry_req).unwrap();
     assert!(retry_payload.contains("API rejected your edited history.json"));
     assert!(!retry_req["messages"].as_array().unwrap().iter().any(|m| m["role"] == "bogus"));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn reactive_archive_and_trim_recovers_from_context_length_exceeded() {
-    let dir = std::env::temp_dir().join(format!("yh-ovf-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-ovf");
     let paths = SessionPaths::from_root(&dir, "overflow");
     paths.ensure_dirs().unwrap();
     paths.save_history(&[
@@ -126,17 +123,16 @@ fn reactive_archive_and_trim_recovers_from_context_length_exceeded() {
         _ => (200, json!({"choices": [{"message": {"role": "assistant", "content": "TRIMMED_AND_SUCCEEDED"}}], "usage": {"prompt_tokens": 120, "completion_tokens": 10}})),
     });
 
-    let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock".into(), effort: None }).unwrap();
-    let out = run_turn(&model, &paths, &AgentOptions::default(), "continue", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    let model = ModelClient::new(mock_provider(url, "mock")).unwrap();
+    let out = run_turn(&model, &paths, &AgentOptions::default(), "continue", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert_eq!(out.reply, "TRIMMED_AND_SUCCEEDED");
     assert_eq!(out.meter.compactions, 1);
     assert_eq!(fs::read_dir(&paths.session_dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().starts_with("history.archive.")).count(), 1);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn preserves_in_turn_reasoning_without_polluting_history_json() {
-    let dir = std::env::temp_dir().join(format!("yh-rsn-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-rsn");
     let paths = SessionPaths::from_root(&dir, "reasoning");
     paths.ensure_dirs().unwrap();
 
@@ -169,7 +165,7 @@ fn preserves_in_turn_reasoning_without_polluting_history_json() {
         model: "test-model".into(),
         effort: None,
     }).unwrap();
-    let out = run_turn(&model, &paths, &AgentOptions::default(), "think and run", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    let out = run_turn(&model, &paths, &AgentOptions::default(), "think and run", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert_eq!(out.reply, "REASONING_KEPT");
 
     let req2 = serde_json::to_string(&captured.lock().unwrap()[1]).unwrap();
@@ -178,12 +174,11 @@ fn preserves_in_turn_reasoning_without_polluting_history_json() {
     let on_disk = fs::read_to_string(&paths.history).unwrap();
     assert!(!on_disk.contains("opaque_blob_xyz"));
     assert!(!on_disk.contains("\"reasoning\""));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn mid_turn_history_edit_scales_meter_estimate_and_reports_msgs() {
-    let dir = std::env::temp_dir().join(format!("yh-scale-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-scale");
     let paths = SessionPaths::from_root(&dir, "scale");
     paths.ensure_dirs().unwrap();
     paths.save_history(&[
@@ -208,8 +203,8 @@ fn mid_turn_history_edit_scales_meter_estimate_and_reports_msgs() {
         }
     });
 
-    let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "test-model".into(), effort: None }).unwrap();
-    let out = run_turn(&model, &paths, &AgentOptions::default(), "prune old output", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    let model = ModelClient::new(mock_provider(url, "test-model")).unwrap();
+    let out = run_turn(&model, &paths, &AgentOptions::default(), "prune old output", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert_eq!(out.reply, "SCALED_OK");
     assert_eq!(out.meter.context_edits, 1);
 
@@ -217,12 +212,11 @@ fn mid_turn_history_edit_scales_meter_estimate_and_reports_msgs() {
         .find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_owned();
     assert!(tool_msg.contains("[meter]") && tool_msg.contains("msgs="), "missing meter/msgs: {tool_msg}");
     assert!(!tool_msg.contains("ctx=200k/200k"), "expected scaled-down context estimate, got: {tool_msg}");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn continues_on_truncated_reply_and_replays_compat_reasoning_content() {
-    let dir = std::env::temp_dir().join(format!("yh-nudge-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-nudge");
     let paths = SessionPaths::from_root(&dir, "nudge");
     paths.ensure_dirs().unwrap();
 
@@ -237,8 +231,8 @@ fn continues_on_truncated_reply_and_replays_compat_reasoning_content() {
         }
     });
 
-    let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "test-model".into(), effort: None }).unwrap();
-    let out = run_turn(&model, &paths, &AgentOptions::default(), "solve task", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    let model = ModelClient::new(mock_provider(url, "test-model")).unwrap();
+    let out = run_turn(&model, &paths, &AgentOptions::default(), "solve task", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert_eq!(out.reply, "RECOVERED_AFTER_NUDGE");
 
     let reqs = captured.lock().unwrap();
@@ -249,12 +243,11 @@ fn continues_on_truncated_reply_and_replays_compat_reasoning_content() {
     let on_disk = fs::read_to_string(&paths.history).unwrap();
     assert!(!on_disk.contains("deep_cot_step"), "reasoning_content must not pollute history.json");
     assert!(on_disk.contains("[truncated: max_tokens]"));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn high_context_generic_400_triggers_archive_and_trim() {
-    let dir = std::env::temp_dir().join(format!("yh-ovf400-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-ovf400");
     let paths = SessionPaths::from_root(&dir, "ovf400");
     paths.ensure_dirs().unwrap();
     paths.save_history(&[
@@ -269,17 +262,16 @@ fn high_context_generic_400_triggers_archive_and_trim() {
         0 => (400, json!({"error": {"message": "The provider rejected this request (code: 400).", "type": "invalid_request_error"}})),
         _ => (200, json!({"choices": [{"message": {"role": "assistant", "content": "TRIMMED_OK"}}], "usage": {"prompt_tokens": 50_000, "completion_tokens": 5}})),
     });
-    let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "test-model".into(), effort: None }).unwrap();
-    let out = run_turn(&model, &paths, &AgentOptions::default(), "next", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    let model = ModelClient::new(mock_provider(url, "test-model")).unwrap();
+    let out = run_turn(&model, &paths, &AgentOptions::default(), "next", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert_eq!(out.reply, "TRIMMED_OK");
     assert_eq!(out.meter.compactions, 1);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn writes_valid_atif_trajectory_with_redaction() {
     std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
-    let dir = std::env::temp_dir().join(format!("yh-atif-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-atif");
     let paths = SessionPaths::from_root(&dir, "atif");
     paths.ensure_dirs().unwrap();
     secrets::set(&dir, "my_tok", "super_secret_val_999").unwrap();
@@ -290,9 +282,9 @@ fn writes_valid_atif_trajectory_with_redaction() {
         0 => (200, json!({"choices": [{"message": {"role": "assistant", "content": "Running check", "reasoning_content": "plan step", "tool_calls": [{"id": "c_atif", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}}]}}], "usage": {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 20}, "completion_tokens": 15}})),
         _ => (200, json!({"choices": [{"message": {"role": "assistant", "content": "ALL_DONE"}}], "usage": {"prompt_tokens": 150, "prompt_tokens_details": {"cached_tokens": 80}, "completion_tokens": 10}})),
     });
-    let model = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: String::new(), model: "mock-model".into(), effort: None }).unwrap();
+    let model = ModelClient::new(mock_provider(url, "mock-model")).unwrap();
     let opts = AgentOptions { atif_path: Some(atif_file.clone()), ..AgentOptions::default() };
-    let out = run_turn(&model, &paths, &opts, "run check super_secret_val_999", vec![], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    let out = run_turn(&model, &paths, &opts, "run check super_secret_val_999", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert_eq!(out.reply, "ALL_DONE");
 
     let traj: Value = serde_json::from_str(&fs::read_to_string(&atif_file).unwrap()).unwrap();
@@ -305,5 +297,4 @@ fn writes_valid_atif_trajectory_with_redaction() {
     assert_eq!(steps[2]["reasoning_content"], "plan step");
     assert_eq!(traj["final_metrics"]["total_steps"], 4);
     assert!(!serde_json::to_string(&traj).unwrap().contains("super_secret_val_999"));
-    let _ = fs::remove_dir_all(&dir);
 }

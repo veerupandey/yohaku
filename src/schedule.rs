@@ -1,12 +1,10 @@
 use crate::{
     daemon::{self, Request, Shared},
-    session::{floor_char_boundary, now_ms, write_atomic},
-    telegram,
+    session::{env_parse, floor_char_boundary, now_ms, read_json, write_atomic},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::{fs, path::{Path, PathBuf}, sync::Arc, thread, time::Duration};
+use std::{fs, path::Path, sync::Arc, thread, time::Duration};
 
 fn default_true() -> bool { true }
 
@@ -17,7 +15,7 @@ pub struct Job {
     #[serde(default = "default_true")] pub enabled: bool,
 }
 
-pub fn load(state_dir: &Path) -> Vec<Job> { fs::read_to_string(state_dir.join("schedules.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
+pub fn load(state_dir: &Path) -> Vec<Job> { read_json(&state_dir.join("schedules.json")).unwrap_or_default() }
 pub fn save(state_dir: &Path, jobs: &[Job]) -> Result<()> { fs::create_dir_all(state_dir)?; write_atomic(&state_dir.join("schedules.json"), &serde_json::to_vec_pretty(jobs)?, false) }
 
 pub fn parse_duration_s(raw: &str) -> Result<u64> {
@@ -32,7 +30,7 @@ pub fn add(state_dir: &Path, id: Option<&str>, session: &str, prompt: &str, in_s
     ensure!(!prompt.trim().is_empty(), "schedule prompt cannot be empty");
     let delay = in_s.or(every_s).context("specify --in <dur> or --every <dur>")?;
     let mut jobs = load(state_dir);
-    let job_id = id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("job-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+    let job_id = id.map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| format!("job-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]), str::to_owned);
     jobs.retain(|j| j.id != job_id);
     let job = Job { id: job_id, session: session.to_owned(), prompt: prompt.trim().to_owned(), next_run_unix_s: now_ms() / 1000 + delay, every_s, enabled: true };
     jobs.push(job.clone());
@@ -74,25 +72,17 @@ pub fn format_summary(jobs: &[Job]) -> String {
     }).collect::<Vec<_>>().join("\n")
 }
 
-pub fn run_ticker(state_dir: PathBuf, shared: Arc<Shared>) {
-    let poll_ms = std::env::var("YOHAKU_SCHEDULE_POLL_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(15_000).clamp(200, 60_000);
+pub fn run_ticker(state_dir: &Path, shared: &Arc<Shared>) {
+    let poll_ms = env_parse("YOHAKU_SCHEDULE_POLL_MS", 15_000u64).clamp(200, 60_000);
     loop {
         thread::sleep(Duration::from_millis(poll_ms));
-        let Ok(due) = claim_due(&state_dir, now_ms() / 1000) else { continue };
+        let Ok(due) = claim_due(state_dir, now_ms() / 1000) else { continue };
         for job in due {
             let sh = shared.clone();
             thread::spawn(move || {
                 let req = Request::Say { session: job.session.clone(), text: format!("[Scheduled task: {}]\n{}", job.id, job.prompt), images: Vec::new(), parent_session: None, model: None, max_rounds: None, fresh: false };
-                match daemon::dispatch(req, &sh) {
-                    Ok(res) => if let Some((base, tok, cid)) = sh.resolve_telegram_chat(&job.session) {
-                        let files: Vec<String> = res["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-                        let _ = telegram::deliver_proactive(&base, &tok, cid, res["reply"].as_str().unwrap_or("").trim(), &files);
-                    },
-                    Err(err) => {
-                        eprintln!("scheduled job '{}' failed: {err:#}", job.id);
-                        if let Some((base, tok, cid)) = sh.resolve_telegram_chat(&job.session) { let _ = telegram::send_proactive_text(&base, &tok, cid, &format!("Scheduled task `{}` error: {err:#}", job.id)); }
-                    }
-                }
+                let res = daemon::dispatch(req, &sh);
+                sh.deliver_proactive_result(&job.session, None, res, &format!("Scheduled task `{}`", job.id));
             });
         }
     }
@@ -106,7 +96,7 @@ mod tests {
     fn parses_durations_and_advances_due_jobs() {
         assert_eq!((parse_duration_s("30s").unwrap(), parse_duration_s("15m").unwrap(), parse_duration_s("2h").unwrap(), parse_duration_s("1d").unwrap()), (30, 900, 7200, 86400));
         assert!(parse_duration_s("0m").is_err());
-        let dir = std::env::temp_dir().join(format!("yh-sched-{}", uuid::Uuid::new_v4().simple()));
+        let dir = crate::test_util::TempDir::new("yh-sched");
         save(&dir, &[
             Job { id: "once".into(), session: "telegram".into(), prompt: "remind".into(), next_run_unix_s: 100, every_s: None, enabled: true },
             Job { id: "daily".into(), session: "telegram".into(), prompt: "scan".into(), next_run_unix_s: 100, every_s: Some(3600), enabled: true },
@@ -115,6 +105,5 @@ mod tests {
         let after = load(&dir);
         assert!(!after.iter().find(|j| j.id == "once").unwrap().enabled);
         assert_eq!(after.iter().find(|j| j.id == "daily").unwrap().next_run_unix_s, 3700);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -69,7 +69,7 @@ pub fn run_turn(
     paths: &SessionPaths,
     options: &AgentOptions,
     user_text: &str,
-    images: Vec<String>,
+    images: &[String],
     cancelled: &Arc<AtomicBool>,
     mut on_event: impl FnMut(&str),
 ) -> Result<TurnOutput> {
@@ -168,6 +168,8 @@ pub fn run_turn(
 
         if chrome.is_none() { chrome = chrome_cdp::discover(Some(&paths.root), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref()); }
         let results: Vec<(String, String)> = std::thread::scope(|scope| {
+            // Spawn all tool calls concurrently before joining.
+            #[allow(clippy::needless_collect)]
             let handles: Vec<_> = reply.tool_calls.iter().map(|call| {
                 let c = chrome.clone();
                 scope.spawn(move || execute_call(paths, c.as_ref(), call, cancelled))

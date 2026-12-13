@@ -1,5 +1,5 @@
 use super::{api::is_sendable_photo, *};
-use crate::{agent::AgentOptions, model::{Protocol, ProviderConfig}, test_util::spawn_mock_http};
+use crate::{agent::AgentOptions, test_util::{mock_provider, spawn_mock_http, TempDir}};
 
 #[test]
 fn markdown_to_html_formats_and_escapes() {
@@ -17,9 +17,9 @@ fn build_user_prompt_includes_quote_and_attachment() {
 fn make_test_png(color_type: u8, rgba_or_rgb_pixels: &[u8], trns: Option<&[u8]>) -> Vec<u8> {
     use flate2::{write::ZlibEncoder, Compression};
     use std::io::Write;
-    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    fn chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        out.extend_from_slice(kind);
+        out.extend_from_slice(&kind);
         out.extend_from_slice(data);
         out.extend_from_slice(&[0, 0, 0, 0]);
     }
@@ -28,14 +28,14 @@ fn make_test_png(color_type: u8, rgba_or_rgb_pixels: &[u8], trns: Option<&[u8]>)
     ihdr.extend_from_slice(&2u32.to_be_bytes());
     ihdr.extend_from_slice(&1u32.to_be_bytes());
     ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
-    chunk(&mut png, b"IHDR", &ihdr);
-    if let Some(t) = trns { chunk(&mut png, b"tRNS", t); }
+    chunk(&mut png, *b"IHDR", &ihdr);
+    if let Some(t) = trns { chunk(&mut png, *b"tRNS", t); }
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
     enc.write_all(&[0u8]).unwrap();
     enc.write_all(rgba_or_rgb_pixels).unwrap();
     let compressed = enc.finish().unwrap();
-    chunk(&mut png, b"IDAT", &compressed);
-    chunk(&mut png, b"IEND", &[]);
+    chunk(&mut png, *b"IDAT", &compressed);
+    chunk(&mut png, *b"IEND", &[]);
     png
 }
 
@@ -53,14 +53,13 @@ fn detects_transparent_pngs_without_misclassifying_opaque_rgba() {
     let trns_palette = make_test_png(3, &[0, 1], Some(&[0, 255]));
     assert!(png_has_transparency(&trns_palette));
 
-    let dir = std::env::temp_dir().join(format!("yh-png-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-png");
     fs::create_dir_all(&dir).unwrap();
     let (p_op, p_tr) = (dir.join("opaque.png"), dir.join("cutout.png"));
     fs::write(&p_op, &opaque_rgba).unwrap();
     fs::write(&p_tr, &transparent_rgba).unwrap();
     assert!(is_sendable_photo(&p_op.display().to_string()));
     assert!(!is_sendable_photo(&p_tr.display().to_string()));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -68,9 +67,8 @@ fn telegram_dispatches_distinct_sessions_concurrently_without_blocking_commands(
     use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, sync::Barrier};
 
     let barrier = Arc::new(Barrier::new(2));
-    let b2 = barrier.clone();
     let llm_url = spawn_mock_http(move |_, _| {
-        b2.wait();
+        barrier.wait();
         (200, json!({"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}))
     });
 
@@ -99,9 +97,9 @@ fn telegram_dispatches_distinct_sessions_concurrently_without_blocking_commands(
         });
     });
 
-    let dir = std::env::temp_dir().join(format!("yh-tg-par-{}", uuid::Uuid::new_v4().simple()));
-    let shared = Arc::new(Shared::new(dir.clone(), ProviderConfig { protocol: Protocol::OpenAiCompat, url: llm_url, api_key: String::new(), model: "mock".into(), effort: None }, AgentOptions::default(), "tok".into()));
-    let bot = Arc::new(TelegramBot { token: "T".into(), api_base: format!("http://127.0.0.1:{tg_port}"), state_dir: dir.clone(), shared, owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s1".into()), model_override: Mutex::new(None), session_queues: Mutex::new(HashMap::new()) });
+    let dir = TempDir::new("yh-tg-par");
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(llm_url, "mock"), AgentOptions::default(), "tok".into()));
+    let bot = Arc::new(TelegramBot { token: "T".into(), api_base: format!("http://127.0.0.1:{tg_port}"), state_dir: dir.to_path_buf(), shared, owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s1".into()), model_override: Mutex::new(None), session_queues: Mutex::new(HashMap::new()) });
     let mk = |id: i64, text: &str| json!({"message_id": id, "from": {"id": 42, "is_bot": false}, "chat": {"id": 42, "type": "private"}, "text": text});
     bot.dispatch_incoming(mk(1, "task one"));
     bot.dispatch_incoming(mk(2, "/new s2"));
@@ -109,5 +107,4 @@ fn telegram_dispatches_distinct_sessions_concurrently_without_blocking_commands(
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while sent.lock().unwrap().iter().filter(|m| m.as_str() == "ok").count() < 2 && std::time::Instant::now() < deadline { thread::sleep(Duration::from_millis(25)); }
     assert_eq!(sent.lock().unwrap().iter().filter(|m| m.as_str() == "ok").count(), 2);
-    let _ = fs::remove_dir_all(&dir);
 }

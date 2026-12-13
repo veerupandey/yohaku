@@ -1,4 +1,5 @@
 use super::{profiles::CODEX_URL, wire::*, Protocol, ProviderConfig};
+use crate::test_util::TempDir;
 use serde_json::json;
 use std::fs;
 
@@ -22,7 +23,7 @@ fn resolves_provider_from_env() {
     assert_eq!(wire["reasoning_content"], "step 1");
     assert_eq!(wire["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "sig_gem_1");
 
-    let dir = std::env::temp_dir().join(format!("yh-prov-{}", uuid::Uuid::new_v4().simple()));
+    let dir = TempDir::new("yh-prov");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("gem.env"), "YOHAKU_MODEL_PROTOCOL=gemini\nGEMINI_API_KEY=AIza-p\nGEMINI_MODEL=test-gem-1\nYOHAKU_REASONING_EFFORT=medium\n").unwrap();
     fs::write(dir.join("prov.env"), "OPENAI_BASE_URL=https://api.example.com/v1\nOPENAI_API_KEY=pk-1\n").unwrap();
@@ -40,7 +41,6 @@ fn resolves_provider_from_env() {
     assert_eq!(parse_max_output_tokens(Some("0")), None);
     assert_eq!(parse_max_output_tokens(Some("abc")), None);
     assert_eq!(parse_max_output_tokens(None), None);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -3,7 +3,7 @@ use crate::{
     daemon::Shared,
     model::{ModelClient, ProviderConfig},
     secrets,
-    session::{ceil_char_boundary, env_str, floor_char_boundary, list_sessions, now_ms, sanitize_session_id, write_atomic, Meter, SessionPaths},
+    session::{ceil_char_boundary, env_parse, env_str, floor_char_boundary, list_sessions, now_ms, read_json, sanitize_session_id, write_atomic, Meter, SessionPaths},
 };
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
@@ -105,9 +105,9 @@ fn find_split(history: &[Value], keep_chars: usize) -> Option<usize> {
     let (mut kept, mut idx) = (0usize, history.len());
     while idx > 0 {
         idx -= 1;
-        let len = history[idx]["content"].as_str().map(str::len).unwrap_or(0)
+        let len = history[idx]["content"].as_str().map_or(0, str::len)
             + history[idx]["tool_calls"].as_array().into_iter().flatten().map(|c| c["arguments"].to_string().len() + 32).sum::<usize>()
-            + history[idx]["images"].as_array().map(Vec::len).unwrap_or(0) * 4_000;
+            + history[idx]["images"].as_array().map_or(0, Vec::len) * 4_000;
         kept += len.max(32);
         if kept >= keep_chars && idx >= 2 && history[idx]["role"].as_str() != Some("tool") { return Some(idx); }
     }
@@ -118,9 +118,7 @@ fn find_split(history: &[Value], keep_chars: usize) -> Option<usize> {
 
 // ---- Idle & manual autonomous consolidation ----
 
-fn load_cursors(state_dir: &Path) -> BTreeMap<String, u64> {
-    fs::read_to_string(state_dir.join("memory-state.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
-}
+fn load_cursors(state_dir: &Path) -> BTreeMap<String, u64> { read_json(&state_dir.join("memory-state.json")).unwrap_or_default() }
 
 pub fn find_eligible_sessions(state_dir: &Path, active: &[String], idle_s: u64, min_turns: u64, current_ms: u64) -> Vec<String> {
     let busy: HashSet<&str> = active.iter().map(String::as_str).collect();
@@ -132,7 +130,7 @@ pub fn find_eligible_sessions(state_dir: &Path, active: &[String], idle_s: u64, 
         if turns == 0 || turns < cursors.get(sid).copied().unwrap_or(0).saturating_add(min_turns) { return false; }
         if idle_s == 0 { return true; }
         let mtime = fs::metadata(&p.history).and_then(|m| m.modified()).ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(current_ms);
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(current_ms, |d| d.as_millis() as u64);
         current_ms.saturating_sub(mtime) >= idle_s * 1000
     }).collect()
 }
@@ -144,9 +142,7 @@ pub fn consolidate(state_dir: &Path, base_provider: &ProviderConfig, base_option
         ensure!(SessionPaths::from_root(state_dir, &sid).history.is_file(), "session '{sid}' not found");
         vec![sid]
     } else if trigger == "idle" {
-        let idle_s = env_str("YOHAKU_CONSOLIDATE_IDLE_S").and_then(|v| v.parse().ok()).unwrap_or(1200);
-        let min_turns = env_str("YOHAKU_CONSOLIDATE_MIN_TURNS").and_then(|v| v.parse().ok()).unwrap_or(2);
-        find_eligible_sessions(state_dir, active, idle_s, min_turns, now_ms())
+        find_eligible_sessions(state_dir, active, env_parse("YOHAKU_CONSOLIDATE_IDLE_S", 1200), env_parse("YOHAKU_CONSOLIDATE_MIN_TURNS", 2), now_ms())
     } else {
         find_eligible_sessions(state_dir, active, 0, 1, now_ms())
     };
@@ -190,7 +186,7 @@ pub fn consolidate(state_dir: &Path, base_provider: &ProviderConfig, base_option
         lines.join("\n")
     );
 
-    let out = agent::run_turn(&ModelClient::new(provider)?, &worker, &opts, &prompt, Vec::new(), &Arc::new(AtomicBool::new(false)), |_| {})?;
+    let out = agent::run_turn(&ModelClient::new(provider)?, &worker, &opts, &prompt, &[], &Arc::new(AtomicBool::new(false)), |_| {})?;
     let secret_map = secrets::resolve_all(state_dir);
     for (sid, staged, before_hash, before_bytes) in staged_prunes {
         let new_raw = fs::read(&staged).ok();
@@ -230,13 +226,13 @@ pub fn consolidate(state_dir: &Path, base_provider: &ProviderConfig, base_option
     Ok(out.reply)
 }
 
-pub fn run_idle_ticker(state_dir: PathBuf, shared: Arc<Shared>) {
-    let poll_ms = env_str("YOHAKU_CONSOLIDATE_POLL_MS").and_then(|v| v.parse().ok()).unwrap_or(60_000u64).clamp(200, 300_000);
+pub fn run_idle_ticker(state_dir: &Path, shared: &Shared) {
+    let poll_ms = env_parse("YOHAKU_CONSOLIDATE_POLL_MS", 60_000u64).clamp(200, 300_000);
     loop {
         thread::sleep(Duration::from_millis(poll_ms));
         if matches!(env_str("YOHAKU_AUTO_CONSOLIDATE").as_deref().map(str::to_ascii_lowercase).as_deref(), Some("0" | "false" | "off" | "no")) { continue; }
         let Ok(_g) = shared.consolidate_lock.try_lock() else { continue };
-        if let Err(e) = consolidate(&state_dir, &shared.provider, &shared.options, None, &shared.active_sessions(), "idle", Some(&shared)) {
+        if let Err(e) = consolidate(state_dir, &shared.provider, &shared.options, None, &shared.active_sessions(), "idle", Some(shared)) {
             eprintln!("memory consolidation error: {e:#}");
         }
     }
@@ -261,6 +257,7 @@ pub fn format_memory_overview(state_dir: &Path, session_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TempDir;
 
     #[test]
     fn infers_context_windows_and_respects_override() {
@@ -273,7 +270,7 @@ mod tests {
 
     #[test]
     fn bounds_and_redacts_memory_and_lists_nested_files() {
-        let dir = std::env::temp_dir().join(format!("yh-mem-{}", uuid::Uuid::new_v4().simple()));
+        let dir = TempDir::new("yh-mem");
         let paths = SessionPaths::from_root(&dir, "s1");
         paths.ensure_dirs().unwrap();
         let secs = BTreeMap::from([("API".into(), "TopSecretToken#99".into())]);
@@ -286,12 +283,11 @@ mod tests {
         fs::write(paths.memory_dir.join("journal/2026-12.md"), "entry").unwrap();
         fs::write(paths.memory_dir.join(".hidden"), "ignore").unwrap();
         assert_eq!(list_memory_files(&dir, 10), (vec!["journal/2026-12.md".into(), "projects.md".into()], 0));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn archive_and_trim_preserves_raw_history_and_tool_pairs() {
-        let dir = std::env::temp_dir().join(format!("yh-trim-{}", uuid::Uuid::new_v4().simple()));
+        let dir = TempDir::new("yh-trim");
         let paths = SessionPaths::from_root(&dir, "long");
         paths.ensure_dirs().unwrap();
         let mut history = vec![
@@ -311,12 +307,11 @@ mod tests {
         let mut short = vec![json!({"role": "user", "content": "z".repeat(60_000)})];
         assert!(archive_and_trim_history(&paths, &mut short, &mut meter, &BTreeMap::new()).unwrap());
         assert!(short[0]["content"].as_str().unwrap().len() < 35_000 && short[0]["content"].as_str().unwrap().contains("archive:"));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn idle_eligibility_respects_active_turns_and_idle_time() {
-        let dir = std::env::temp_dir().join(format!("yh-elig-{}", uuid::Uuid::new_v4().simple()));
+        let dir = TempDir::new("yh-elig");
         for (name, turns) in [("idle-ready", 3), ("too-few", 1), ("active-now", 5)] {
             let p = SessionPaths::from_root(&dir, name);
             p.ensure_dirs().unwrap();
@@ -324,6 +319,5 @@ mod tests {
             p.save_meter(&Meter { turns, ..Meter::default() }).unwrap();
         }
         assert_eq!(find_eligible_sessions(&dir, &["active-now".into()], 1200, 2, now_ms() + 3_600_000), vec!["idle-ready"]);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

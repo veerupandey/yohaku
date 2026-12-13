@@ -148,13 +148,13 @@ fn main() -> Result<()> {
         }
         Some(Command::Stop { session, all }) => {
             let res = daemon::call(&state_dir, &json!({"action": "stop", "session": session.unwrap_or_else(|| "default".into()), "all": all}))?;
-            let list: Vec<&str> = res["cancelled"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+            let list = session::str_array(&res["cancelled"]);
             println!("{}", if list.is_empty() { "Nothing is running.".into() } else { format!("Stopped: {}", list.join(", ")) });
             Ok(())
         }
         Some(Command::Meter { session }) => { let p = SessionPaths::from_root(&state_dir, &session); println!("{}: {}", p.session_id, p.load_meter().summary_line()); Ok(()) }
         Some(Command::Cdp) => {
-            println!("{}", chrome_cdp::discover(Some(&state_dir), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref()).map(|ep| format!("ws:   {}\nhttp: {}", ep.ws_url, ep.http_url)).unwrap_or_else(|| "No active Chrome CDP endpoint found.".into()));
+            println!("{}", chrome_cdp::discover(Some(&state_dir), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref()).map_or_else(|| "No active Chrome CDP endpoint found.".into(), |ep| format!("ws:   {}\nhttp: {}", ep.ws_url, ep.http_url)));
             Ok(())
         }
         Some(Command::React { emoji, session }) => { println!("{}", daemon::call(&state_dir, &json!({"action": "react", "session": session, "emoji": emoji}))?); Ok(()) }
@@ -168,7 +168,7 @@ fn main() -> Result<()> {
             ScheduleAction::Remove { id } => { println!("{}", if schedule::remove(&state_dir, &id)? { format!("Removed schedule '{id}'.") } else { format!("Schedule '{id}' not found.") }); Ok(()) }
         },
         Some(Command::Serve { port, no_telegram }) => daemon::serve(state_dir, port, ProviderConfig::from_env()?, options, !no_telegram),
-        Some(Command::Chat { session, prompt, image, fresh, model, max_rounds, json }) => run_chat(&state_dir, &session, prompt, &image, fresh, model, max_rounds, json, &options),
+        Some(Command::Chat { session, prompt, image, fresh, model, max_rounds, json }) => run_chat(&state_dir, &session, prompt, &image, fresh, model.as_deref(), max_rounds, json, &options),
         None => {
             if daemon::call(&state_dir, &json!({"action": "ping"})).is_err() && ProviderConfig::from_env().is_err() {
                 setup::run_setup(&state_dir)?;
@@ -180,14 +180,14 @@ fn main() -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_chat(state_dir: &Path, session_name: &str, prompt: Option<String>, images: &[PathBuf], fresh: bool, model_ov: Option<String>, max_rounds: Option<usize>, as_json: bool, options: &AgentOptions) -> Result<()> {
+fn run_chat(state_dir: &Path, session_name: &str, prompt: Option<String>, images: &[PathBuf], fresh: bool, model_ov: Option<&str>, max_rounds: Option<usize>, as_json: bool, options: &AgentOptions) -> Result<()> {
     let image_urls: Vec<String> = images.iter().map(|p| {
         let b = fs::read(p).with_context(|| format!("read {}", p.display()))?;
         model::encode_image_bytes(&b, &p.to_string_lossy(), "").with_context(|| format!("unsupported image: {}", p.display()))
     }).collect::<Result<_>>()?;
     let daemon_info = daemon::call(state_dir, &json!({"action": "ping"})).ok();
     let local_model = if daemon_info.is_none() {
-        let p = ProviderConfig::from_env_with_override(model_ov.as_deref())?;
+        let p = ProviderConfig::from_env_with_override(model_ov)?;
         let client = ModelClient::new(p.clone())?;
         Some((p, client))
     } else { None };
@@ -221,7 +221,7 @@ fn run_chat(state_dir: &Path, session_name: &str, prompt: Option<String>, images
             res
         } else {
             if do_fresh { paths.reset()?; }
-            let out = agent::run_turn(&local_model.as_ref().unwrap().1, &paths, &local_opts, text, imgs, &cancel, |s| {
+            let out = agent::run_turn(&local_model.as_ref().unwrap().1, &paths, &local_opts, text, &imgs, &cancel, |s| {
                 if is_tty { eprint!("\r\x1b[2K[{s}]"); let _ = io::stderr().flush(); }
             })?;
             if is_tty { eprint!("\r\x1b[2K"); let _ = io::stderr().flush(); }
@@ -234,12 +234,12 @@ fn run_chat(state_dir: &Path, session_name: &str, prompt: Option<String>, images
         let out = send_turn(&text, image_urls)?;
         if as_json { println!("{}", serde_json::to_string_pretty(&out)?); } else {
             println!("{}", out["reply"].as_str().unwrap_or(""));
-            for f in out["files"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) { eprintln!("[outbox] {f}"); }
+            for f in session::str_array(&out["files"]) { eprintln!("[outbox] {f}"); }
         }
         return Ok(());
     }
 
-    let label = model_ov.as_deref().or_else(|| daemon_info.as_ref().and_then(|d| d["model"].as_str())).or_else(|| local_model.as_ref().map(|(p, _)| p.model.as_str())).unwrap_or("unknown");
+    let label = model_ov.or_else(|| daemon_info.as_ref().and_then(|d| d["model"].as_str())).or_else(|| local_model.as_ref().map(|(p, _)| p.model.as_str())).unwrap_or("unknown");
     eprintln!("Yohaku ({label}, {}, session '{}') — {}\nCommands: /reset, /memory, /consolidate, /meter, /sessions, /skills, /cdp, /quit", if daemon_info.is_some() { "daemon" } else { "local" }, paths.session_id, paths.workspace.display());
     let (stdin, mut stdout, prompt_tty) = (io::stdin(), io::stdout(), io::stdin().is_terminal() && io::stdout().is_terminal());
     let (mut pending_images, mut line) = (image_urls, String::new());
@@ -266,12 +266,12 @@ fn run_chat(state_dir: &Path, session_name: &str, prompt: Option<String>, images
             }
             "/sessions" => { eprintln!("{}", session::list_sessions(state_dir)?.join(", ")); continue; }
             "/skills" => { eprintln!("{}", session::list_skills(state_dir).join(", ")); continue; }
-            "/cdp" => { eprintln!("{}", chrome_cdp::discover(Some(state_dir), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref()).map(|e| format!("CDP: {}", e.ws_url)).unwrap_or_else(|| "No active Chrome CDP endpoint.".into())); continue; }
+            "/cdp" => { eprintln!("{}", chrome_cdp::discover(Some(state_dir), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref()).map_or_else(|| "No active Chrome CDP endpoint.".into(), |e| format!("CDP: {}", e.ws_url))); continue; }
             _ => {}
         }
         let out = send_turn(trimmed, std::mem::take(&mut pending_images))?;
         writeln!(stdout, "\n{}\n", out["reply"].as_str().unwrap_or(""))?;
-        for f in out["files"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) { eprintln!("[outbox] {f}"); }
+        for f in session::str_array(&out["files"]) { eprintln!("[outbox] {f}"); }
         stdout.flush()?;
     }
     Ok(())

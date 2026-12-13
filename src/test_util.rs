@@ -1,10 +1,26 @@
 use serde_json::Value;
 use std::{
+    fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
+    ops::Deref,
+    path::{Path, PathBuf},
     sync::{atomic::{AtomicUsize, Ordering}, Arc},
     thread,
 };
+
+pub(crate) struct TempDir(PathBuf);
+impl TempDir {
+    pub(crate) fn new(prefix: &str) -> Self { Self(std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()))) }
+    pub(crate) fn to_path_buf(&self) -> PathBuf { self.0.clone() }
+}
+impl Deref for TempDir { type Target = Path; fn deref(&self) -> &Path { &self.0 } }
+impl AsRef<Path> for TempDir { fn as_ref(&self) -> &Path { &self.0 } }
+impl Drop for TempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
+pub(crate) fn mock_provider(url: impl Into<String>, model: &str) -> crate::model::ProviderConfig {
+    crate::model::ProviderConfig { protocol: crate::model::Protocol::OpenAiCompat, url: url.into(), api_key: String::new(), model: model.into(), effort: None }
+}
 
 pub(crate) fn spawn_mock_http(handler: impl Fn(usize, Value) -> (u16, Value) + Send + Sync + 'static) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
