@@ -44,7 +44,11 @@ pub fn launch_browser_with_profile(state_dir: &Path, profile: Option<&str>, port
     let (http_base, chrome_bin) = (format!("http://127.0.0.1:{actual_port}"), find_chrome_binary()?);
     let mut cmd = Command::new(&chrome_bin);
     cmd.args([&format!("--remote-debugging-port={actual_port}"), "--remote-debugging-address=127.0.0.1", &format!("--user-data-dir={}", profile_dir.display()), "--no-first-run", "--no-default-browser-check"]);
-    if headless { cmd.arg("--headless=new"); }
+    #[cfg(unix)]
+    let is_root = unsafe { libc::geteuid() == 0 };
+    #[cfg(not(unix))]
+    let is_root = false;
+    cmd.args(extra_chrome_args(cfg!(target_os = "linux"), headless, env_str("DISPLAY").is_some() || env_str("WAYLAND_DISPLAY").is_some(), is_root));
     cmd.arg(initial_url.unwrap_or("about:blank")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
     unsafe { use std::os::unix::process::CommandExt; cmd.pre_exec(|| { libc::setsid(); Ok(()) }); }
@@ -57,6 +61,14 @@ pub fn launch_browser_with_profile(state_dir: &Path, profile: Option<&str>, port
         thread::sleep(Duration::from_millis(80));
     }
     bail!("Chrome started but CDP did not become ready on {http_base}")
+}
+
+fn extra_chrome_args(is_linux: bool, headless: bool, has_display: bool, is_root: bool) -> Vec<&'static str> {
+    let mut args = Vec::new();
+    if is_linux { args.push("--disable-dev-shm-usage"); }
+    if headless || (is_linux && !has_display) { args.push("--headless=new"); }
+    if is_linux && is_root { args.push("--no-sandbox"); }
+    args
 }
 
 pub fn pick_free_port() -> Result<u16> { Ok(TcpListener::bind(("127.0.0.1", 0)).context("reserve localhost port")?.local_addr()?.port()) }
@@ -157,5 +169,14 @@ mod tests {
         assert_eq!(resolve_profile_dir(s, None), PathBuf::from("/tmp/yh-state/chrome-profile"));
         assert_eq!(resolve_profile_dir(s, Some("worker 1")), PathBuf::from("/tmp/yh-state/chrome-profiles/worker_1"));
         assert_eq!(resolve_profile_dir(s, Some("/tmp/custom-prof")), PathBuf::from("/tmp/custom-prof"));
+    }
+
+    #[test]
+    fn linux_chrome_args_auto_headless_and_sandbox() {
+        assert_eq!(extra_chrome_args(true, false, false, false), vec!["--disable-dev-shm-usage", "--headless=new"]);
+        assert_eq!(extra_chrome_args(true, false, true, false), vec!["--disable-dev-shm-usage"]);
+        assert_eq!(extra_chrome_args(true, false, false, true), vec!["--disable-dev-shm-usage", "--headless=new", "--no-sandbox"]);
+        assert!(extra_chrome_args(false, false, false, false).is_empty());
+        assert_eq!(extra_chrome_args(false, true, false, false), vec!["--headless=new"]);
     }
 }

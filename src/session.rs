@@ -126,7 +126,7 @@ pub fn list_sessions(state_dir: &Path) -> Result<Vec<String>> {
     let mut items: Vec<(SystemTime, String)> = fs::read_dir(&dir)?.filter_map(Result::ok)
         .filter(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('_'))
         .map(|e| (e.path().join("history.json").metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), e.file_name().to_string_lossy().into_owned())).collect();
-    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.sort_by_key(|a| std::cmp::Reverse(a.0));
     Ok(items.into_iter().map(|(_, n)| n).collect())
 }
 

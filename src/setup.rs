@@ -158,7 +158,15 @@ pub fn service_cmd(state_dir: &Path, action: &str) -> Result<()> {
                 fs::create_dir_all(unit.parent().unwrap())?;
                 fs::write(&unit, format!("[Unit]\nDescription=Yohaku Autonomous Agent\nAfter=network-online.target\n\n[Service]\nExecStart={} serve\nEnvironment=PATH={home}/.local/bin:/usr/local/bin:/usr/bin:/bin\nEnvironment=YOHAKU_STATE_DIR={}\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n", exe.display(), state_dir.display()))?;
                 let ok = run_quiet("systemctl", &["--user", "daemon-reload"]) && run_quiet("systemctl", &["--user", "enable", "--now", "yohaku.service"]);
-                println!("{}", if ok { format!("Installed & started systemd service: {}", unit.display()) } else { format!("Wrote {}; run `yohaku serve` directly.", unit.display()) });
+                if ok {
+                    println!("Installed & started systemd service: {}", unit.display());
+                    let user = env_str("USER").unwrap_or_default();
+                    if !user.is_empty() && !run_quiet("loginctl", &["enable-linger", &user]) {
+                        println!("  Note: run `sudo loginctl enable-linger {user}` so Yohaku stays running after SSH logout.");
+                    }
+                } else {
+                    println!("Wrote {}; run `yohaku serve` directly.", unit.display());
+                }
             }
             "uninstall" => { let _ = run_quiet("systemctl", &["--user", "disable", "--now", "yohaku.service"]); let _ = fs::remove_file(&unit); let _ = run_quiet("systemctl", &["--user", "daemon-reload"]); println!("Uninstalled systemd service."); }
             "start" => { Command::new("systemctl").args(["--user", "restart", "yohaku.service"]).status()?; println!("Started Yohaku service."); }
