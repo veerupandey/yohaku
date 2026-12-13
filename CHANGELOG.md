@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.7
+
+Reliable browser handoff (`<select>` overlay picker, password/paste focus, auto-resume with instant Telegram feedback) and Linux cloud-VM hardening.
+
+- **Browser handoff reliability (`src/handoff/cdp.rs`, `src/handoff/mod.rs`)**:
+  - Intercepted clicks on native `<select>` dropdowns (including open Shadow DOM and same-origin `<iframe>` elements) into an in-page overlay picker and added a capture-phase `mousedown`/`keydown` guard (`__yhSelGuard`) + `s.blur()` to eliminate macOS `--headless=new` native `NSMenu` deadlocks and make dropdowns work cleanly on mobile and headless Linux VMs.
+  - Enabled `Emulation.setFocusEmulationEnabled(true)` on connect (cleared on `/done`) so typing into `<input type="password">` and text fields works reliably in headless Chrome even with other tabs open; moved paste handling to `document` (`Cmd+V`/`Ctrl+V`), added `Enter` submit to the top text bar, added a frame-error banner, and probed `Page.getLayoutMetrics` on connect so hung tab renderers fail fast with an actionable error.
+- **Automatic handback resume & instant Telegram feedback (`src/handoff/mod.rs`, `src/daemon/mod.rs`, `src/telegram/`, `src/main.rs`)**:
+  - Pressing **Done — Hand Back** (browser handoff) or **Save & Burn Link** (secret handoff) now fires a `DoneHook` that immediately sends a Telegram ack (`Handed back — resuming…` / `Secret saved — resuming…`), starts the typing indicator, and either steers an active turn or dispatches a resume turn and delivers the reply proactively to Telegram.
+- **Linux cloud-VM hardening (`src/chrome_cdp.rs`, `src/setup.rs`)**:
+  - Auto-enabled `--headless=new` on Linux when `$DISPLAY` and `$WAYLAND_DISPLAY` are unset, added `--disable-dev-shm-usage` on Linux and `--no-sandbox` when running as root, and enabled `loginctl enable-linger` during Linux `yohaku service install` so `systemd --user` survives SSH logout.
+- **Codebase & test hygiene**:
+  - Unified proactive Telegram delivery (`Shared::deliver_proactive_result`), handoff registration, `session::random_token()`, `model::codex_auth_path()`, and `telegram::start_typing()`; migrated unit tests to panic-safe RAII `TempDir` + `mock_provider` with 0 strict clippy warnings across all targets.
+
 ## 0.4.6
 
 Modular codebase layout, zero hardcoded model names, and new-user onboarding polish.

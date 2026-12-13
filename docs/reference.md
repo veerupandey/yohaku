@@ -49,8 +49,8 @@ Passwords never touch Telegram or LLM APIs. Values live in macOS Keychain, Windo
 yohaku secret set store_api_key     # Hidden prompt -> OS keychain / vault
 yohaku secret list                  # Lists YOHAKU_SECRET_* names only (never values)
 yohaku secret delete store_api_key  # Remove stored secret
-yohaku handoff secret store_api_key # 1-time mobile link (Tailscale -> cloudflared -> localhost)
-yohaku handoff browser [filter]     # 1-time live browser view (click/drag/scroll/tab switcher) for CAPTCHA / SSO / 2FA
+yohaku handoff secret store_api_key # 1-time mobile link (auto-resumes session on save)
+yohaku handoff browser [filter]     # 1-time live browser view (click/drag/scroll/select picker/tab switcher; auto-resumes on Done — Hand Back)
 ```
 
 ## Always-On Background Service
