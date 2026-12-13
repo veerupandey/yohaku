@@ -298,3 +298,82 @@ fn writes_valid_atif_trajectory_with_redaction() {
     assert_eq!(traj["final_metrics"]["total_steps"], 4);
     assert!(!serde_json::to_string(&traj).unwrap().contains("super_secret_val_999"));
 }
+
+#[test]
+fn intercepts_accidental_json_image_reply_and_loads_images() {
+    std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
+    let dir = TempDir::new("yh-img-redir");
+    let paths = SessionPaths::from_root(&dir, "img-redir");
+    paths.ensure_dirs().unwrap();
+    secrets::set(&dir, "frame_tok", "super_secret_frame_tok").unwrap();
+    fs::write(paths.workspace.join("shot.png"), [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).unwrap();
+    let abs_jpg = dir.join("abs.jpg");
+    fs::write(&abs_jpg, [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).unwrap();
+    let atif_file = dir.join("traj.json");
+
+    let bare = json!({"role": "user", "content": "Checking frames", "images": ["shot.png", abs_jpg.to_string_lossy()]}).to_string();
+    let fenced = "```JSON\r\n{\"role\":\"user\",\"content\":\"Check super_secret_frame_tok\",\"images\":[\"shot.png\"]}\r\n```";
+    let cmd = if cfg!(windows) { "Write-Output ok" } else { "echo ok" }.to_owned();
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap2 = captured.clone();
+    let url = spawn_mock_http(move |step, req| {
+        cap2.lock().unwrap().push(req);
+        let msg = match step {
+            0 => json!({"role": "assistant", "content": bare}),
+            1 => json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}}]}),
+            2 => json!({"role": "assistant", "content": fenced}),
+            _ => json!({"role": "assistant", "content": "IMAGES_VERIFIED"}),
+        };
+        (200, json!({"choices": [{"message": msg}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}}))
+    });
+
+    let model = ModelClient::new(mock_provider(url, "mock")).unwrap();
+    let opts = AgentOptions { atif_path: Some(atif_file.clone()), ..AgentOptions::default() };
+    let out = run_turn(&model, &paths, &opts, "check frames", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(out.reply, "IMAGES_VERIFIED");
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    let r1 = serde_json::to_string(&reqs[1]).unwrap();
+    assert!(r1.contains("data:image/png;base64,") && r1.contains("data:image/jpeg;base64,"));
+    let r3 = serde_json::to_string(&reqs[3]).unwrap();
+    assert!(r3.contains("data:image/png;base64,") && !r3.contains("super_secret_frame_tok"));
+    assert!(!fs::read_to_string(&paths.history).unwrap().contains("super_secret_frame_tok"));
+    assert!(!fs::read_to_string(&atif_file).unwrap().contains("super_secret_frame_tok"));
+}
+
+#[test]
+fn rejects_non_image_json_and_caps_redirect_loops() {
+    let empty = BTreeMap::new();
+    for bad in [
+        "Done.",
+        "Use:\n```json\n{\"role\":\"user\",\"images\":[\"a.png\"]}\n```",
+        "{\"role\":\"assistant\",\"images\":[\"a.png\"]}",
+        "{\"role\":\"user\",\"images\":[\"a.png\"],\"extra\":1}",
+        "{\"role\":\"user\",\"images\":[]}",
+        "{\"role\":\"user\",\"images\":[\"  \"]}",
+        "{\"role\":\"user\",\"images\":[123]}",
+        "{\"role\":\"user\",\"content\":42,\"images\":[\"a.png\"]}",
+        "```python\n{\"role\":\"user\",\"images\":[\"a.png\"]}\n```",
+        "```json\n{\"role\":\"user\",\"images\":[\"a.png\"]}\n```\n```json\n{\"role\":\"user\",\"images\":[\"b.png\"]}\n```",
+    ] {
+        assert!(parse_image_msg(bad, &empty).is_none(), "false positive: {bad}");
+    }
+    assert_eq!(parse_image_msg("```\n{\"role\":\"user\",\"images\":[\"a.png\"]}\n```", &empty).unwrap()["images"], json!(["a.png"]));
+
+    let dir = TempDir::new("yh-img-cap");
+    let paths = SessionPaths::from_root(&dir, "img-cap");
+    paths.ensure_dirs().unwrap();
+    let loop_json = r#"{"role":"user","content":"loop","images":["missing.png"]}"#;
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap2 = captured.clone();
+    let url = spawn_mock_http(move |_, req| {
+        cap2.lock().unwrap().push(req);
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": loop_json}}], "usage": {"prompt_tokens": 30, "completion_tokens": 10}}))
+    });
+    let model = ModelClient::new(mock_provider(url, "mock")).unwrap();
+    let out = run_turn(&model, &paths, &AgentOptions::default(), "go", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(out.reply, loop_json);
+    assert_eq!(captured.lock().unwrap().len(), 4);
+    assert!(serde_json::to_string(&captured.lock().unwrap()[1]).unwrap().contains("[harness: skipped image 'missing.png'"));
+}

@@ -109,7 +109,7 @@ pub fn run_turn(
         &paths.session_id, model.model_name(), &sys, atif_user, &meter,
     );
     let mut state = TurnState { last_good: history.clone(), history, meter, reasoning: HashMap::new(), edited_pending: false, atif };
-    let mut trunc_retries = 0u8;
+    let mut no_tool_retries = 0u8;
 
     for round in 0..options.max_rounds {
         if cancelled.load(Ordering::Relaxed) {
@@ -124,17 +124,18 @@ pub fn run_turn(
         let reason_txt = extract_reasoning_text(&reply.reasoning);
 
         if reply.tool_calls.is_empty() {
-            if reply.truncated && trunc_retries < 3 {
-                trunc_retries += 1;
-                let partial_text = if reply.text.trim().is_empty() { String::new() } else { secrets::redact(&reply.text, &secret_map) };
+            let redacted = if reply.text.trim().is_empty() { String::new() } else { secrets::redact(&reply.text, &secret_map) };
+            let next_user = (no_tool_retries < 3).then(|| {
+                if reply.truncated { Some(json!({"role": "user", "content": "[truncated: max_tokens]"})) }
+                else { parse_image_msg(&reply.text, &secret_map) }
+            }).flatten();
+            if let Some(user_msg) = next_user {
+                no_tool_retries += 1;
                 if let Some(w) = &mut state.atif {
-                    w.record_agent(&reply, reason_txt.as_deref(), &partial_text, None, &secret_map, &state.meter);
-                    w.push_user("[truncated: max_tokens]", &state.meter);
+                    w.record_agent(&reply, reason_txt.as_deref(), &redacted, None, &secret_map, &state.meter);
+                    w.push_user(user_msg["content"].as_str().unwrap_or(""), &state.meter);
                 }
-                for msg in [
-                    (!partial_text.is_empty()).then(|| json!({"role": "assistant", "content": partial_text})),
-                    Some(json!({"role": "user", "content": "[truncated: max_tokens]"})),
-                ].into_iter().flatten() {
+                for msg in [(reply.truncated && !redacted.is_empty()).then(|| json!({"role": "assistant", "content": redacted})), Some(user_msg)].into_iter().flatten() {
                     state.history.push(msg.clone());
                     state.last_good.push(msg);
                 }
@@ -142,7 +143,7 @@ pub fn run_turn(
                 paths.save_meter(&state.meter)?;
                 continue;
             }
-            let final_text = if reply.text.trim().is_empty() { "Done.".into() } else { secrets::redact(&reply.text, &secret_map) };
+            let final_text = if redacted.is_empty() { "Done.".into() } else { redacted };
             if let Some(w) = &mut state.atif { w.record_agent(&reply, reason_txt.as_deref(), &final_text, None, &secret_map, &state.meter); }
             state.history.push(json!({"role": "assistant", "content": final_text}));
             paths.save_history(&state.history)?;
@@ -154,7 +155,7 @@ pub fn run_turn(
             let files = paths.drain_outbox()?.into_iter().map(|p| p.display().to_string()).collect();
             return Ok(TurnOutput { session: paths.session_id.clone(), reply: final_text, files, meter: state.meter, cancelled: false });
         }
-        trunc_retries = 0;
+        no_tool_retries = 0;
 
         if !reply.reasoning.is_empty() { state.reasoning.insert(reply.tool_calls[0].id.clone(), reply.reasoning.clone()); }
         let mut in_flight = json!({"role": "assistant", "content": reply.text, "tool_calls": reply.tool_calls});
@@ -266,6 +267,20 @@ fn call_with_recovery(
         }
     }
     bail!("model call failed after recovery attempts")
+}
+
+fn parse_image_msg(raw: &str, secret_map: &BTreeMap<String, String>) -> Option<Value> {
+    let t = raw.trim();
+    let s = t.strip_prefix("```").map_or(t, |r| {
+        r.split_once('\n').filter(|(l, _)| l.trim().is_empty() || l.trim().eq_ignore_ascii_case("json"))
+            .and_then(|(_, b)| b.strip_suffix("```")).map(str::trim).filter(|b| !b.contains("```")).unwrap_or("")
+    });
+    let Value::Object(obj) = s.starts_with('{').then(|| serde_json::from_str::<Value>(s).ok()).flatten()? else { return None; };
+    if obj.get("role").and_then(Value::as_str) != Some("user") || !obj.keys().all(|k| matches!(k.as_str(), "role" | "content" | "images")) { return None; }
+    let imgs: Vec<&str> = obj.get("images")?.as_array()?.iter().map(|v| v.as_str().map(str::trim).filter(|p| !p.is_empty())).collect::<Option<Vec<_>>>().filter(|v| !v.is_empty())?;
+    let content = match obj.get("content") { None => String::new(), Some(Value::String(c)) => secrets::redact(c, secret_map), _ => return None };
+    let note = "[harness: loaded images from your JSON reply; next time append to $YOHAKU_HISTORY via bash]";
+    Some(json!({"role": "user", "content": if content.trim().is_empty() { note.into() } else { format!("{content}\n{note}") }, "images": imgs}))
 }
 
 fn execute_call(paths: &SessionPaths, chrome: Option<&chrome_cdp::ChromeEndpoints>, call: &ToolCall, cancelled: &Arc<AtomicBool>) -> String {

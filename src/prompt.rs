@@ -53,7 +53,7 @@ fn system_prompt_for(
     let mut prompt = format!(
         "You are Yohaku, an autonomous host agent.\n\
          - Tool: {shell_line} `{workspace}` (`YOHAKU_WORKSPACE`, 1–3600s); background jobs (e.g. `{bg_example}`) survive across replies.\n\
-         - Context: `{history}` (`YOHAKU_HISTORY`, JSON array), reloaded after each tool round. Managing context is yours—remove or shorten stale/irrelevant tool outputs to cut overhead and stay focused (rejected edits auto-revert). View local images next round via `{{\"role\":\"user\",\"content\":\"...\",\"images\":[\"path.png\"]}}`.\n\
+         - Context: `{history}` (`YOHAKU_HISTORY`, JSON array), reloaded after each tool round. Managing context is yours—remove or shorten stale/irrelevant tool outputs to cut overhead and stay focused (rejected edits auto-revert). To view local images, append `{{\"role\":\"user\",\"content\":\"...\",\"images\":[\"path.png\"]}}` to `YOHAKU_HISTORY` via `bash` (not as a reply).\n\
          - Memory: `{global_mem}` (`YOHAKU_GLOBAL_MEMORY`, cross-session), `{memory}` (`YOHAKU_MEMORY`, session), free-form `{memory_dir}` (`YOHAKU_MEMORY_DIR`; {mem_list}), past `{sessions}` (`YOHAKU_SESSIONS`).\n\
          - Skills: `{skills}` (`YOHAKU_SKILLS`; {skill_list}) — reusable `.md` playbooks.\n\
          - Secrets (blind env vars, auto-redacted): {secret_list}. Never ask for passwords in chat; use `yohaku handoff secret <name>` or `yohaku handoff browser`.\n\
