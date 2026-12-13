@@ -144,8 +144,58 @@ fn browser_handoff_intercepts_select_without_mouse_press_and_rejects_hung_render
 
     let logged = cdp_cmds.lock().unwrap();
     assert!(!logged.iter().any(|c| c["method"] == "Input.dispatchMouseEvent" && c["params"]["type"] == "mousePressed"));
+    assert!(logged.iter().any(|c| c["method"] == "Page.enable"));
     assert!(logged.iter().any(|c| c["method"] == "Page.addScriptToEvaluateOnNewDocument" && c["params"]["source"].as_str().is_some_and(|s| s.contains("__yhSelGuard"))));
     assert!(logged.iter().any(|c| c["method"] == "Runtime.evaluate" && c["params"]["expression"].as_str().is_some_and(|e| e.contains("window.__yhSel") && e.contains("s.blur()") && e.contains("(1)"))));
+}
+
+#[test]
+fn browser_handoff_auto_dismisses_js_dialogs_and_exposes_alert_header() {
+    let ws_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let ws_port = ws_l.local_addr().unwrap().port();
+    let handled: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let h2 = handled.clone();
+    thread::spawn(move || {
+        for stream in ws_l.incoming().flatten() {
+            let h2 = h2.clone();
+            thread::spawn(move || {
+                let Ok(mut ws) = tungstenite::accept(stream) else { return };
+                let mut sent_dialog = false;
+                while let Ok(Message::Text(txt)) = ws.read() {
+                    let req: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
+                    let id = req["id"].as_u64().unwrap_or(0);
+                    let m = req["method"].as_str().unwrap_or("");
+                    if m == "Page.handleJavaScriptDialog" {
+                        h2.lock().unwrap().push(req["params"].clone());
+                        let _ = ws.send(Message::Text(json!({"id": id, "result": {}}).to_string().into()));
+                        continue;
+                    }
+                    if m == "Page.captureScreenshot" && !sent_dialog {
+                        sent_dialog = true;
+                        let _ = ws.send(Message::Text(json!({"method": "Page.javascriptDialogOpening", "params": {"type": "alert", "message": "Invalid card\nnumber"}}).to_string().into()));
+                    }
+                    let mut reply = match m {
+                        "Page.getLayoutMetrics" => json!({"result": {"cssVisualViewport": {"pageX": 0.0, "pageY": 0.0, "clientWidth": 800.0, "clientHeight": 600.0}}}),
+                        "Page.captureScreenshot" => json!({"result": {"data": base64::engine::general_purpose::STANDARD.encode([0xff, 0xd8, 0xff, 0xd9])}}),
+                        _ => json!({"result": {}}),
+                    };
+                    reply["id"] = json!(id);
+                    let _ = ws.send(Message::Text(reply.to_string().into()));
+                }
+            });
+        }
+    });
+    let (http_port, _) = spawn_mock_cdp_http(json!([
+        {"id": "tab_pay", "type": "page", "title": "Checkout", "url": "https://pay.example/checkout", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/pay")}
+    ]));
+    let dir = TempDir::new("yh-balert");
+    let session = start(&dir, "browser", Some("checkout"), Some(&format!("http://127.0.0.1:{http_port}")), 30, true).unwrap();
+    let frame = http_fast().get(format!("{}/frame", session.url)).send().unwrap();
+    assert_eq!(frame.status(), 200);
+    assert_eq!(frame.headers().get("x-alert").unwrap(), "Invalid card number");
+    assert_eq!(handled.lock().unwrap().as_slice(), &[json!({"accept": true})]);
+    assert_eq!(http_fast().post(format!("{}/done", session.url)).json(&json!({})).send().unwrap().status(), 200);
+    assert_eq!(session.wait(), "done");
 }
 
 #[test]

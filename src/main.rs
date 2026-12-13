@@ -50,7 +50,16 @@ enum Command {
         url: Option<String>,
     },
     Secret { #[command(subcommand)] action: SecretAction },
-    Handoff { mode: String, name: Option<String>, #[arg(short, long, env = "YOHAKU_SESSION")] session: Option<String>, #[arg(long)] cdp: Option<String>, #[arg(long, default_value_t = 300)] ttl: u64, #[arg(long)] local_only: bool },
+    Handoff {
+        /// "browser" or "secret"
+        mode: String,
+        /// Secret name (secret mode) or tab URL/title/ID filter (browser mode)
+        name: Option<String>,
+        #[arg(short, long, env = "YOHAKU_SESSION")] session: Option<String>,
+        #[arg(long)] cdp: Option<String>,
+        #[arg(long, default_value_t = 300)] ttl: u64,
+        #[arg(long)] local_only: bool,
+    },
     Sessions,
     Skills,
     Memory { #[command(subcommand)] action: Option<MemoryAction> },

@@ -2,7 +2,7 @@ use crate::session::http_fast;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::{net::TcpStream, time::Duration};
+use std::{net::TcpStream, time::{Duration, Instant}};
 use tungstenite::{connect, Message};
 
 const SELECT_GUARD_JS: &str = "(()=>{if(window.__yhSelGuard)return;window.__yhSelGuard=1;const isSel=e=>e.target&&e.target.closest&&e.target.closest('select:not([multiple])');document.addEventListener('mousedown',e=>{const s=isSel(e);if(s&&s.size<=1)e.preventDefault();},true);document.addEventListener('keydown',e=>{const s=isSel(e);if(s&&s.size<=1&&[' ','ArrowDown','ArrowUp','Enter'].includes(e.key))e.preventDefault();},true);})();";
@@ -12,6 +12,7 @@ pub(super) struct CdpTab {
     target_id: String,
     ws: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
     seq: u64,
+    last_alert: Option<(Instant, String)>,
 }
 
 impl CdpTab {
@@ -29,12 +30,13 @@ impl CdpTab {
         if !target_id.is_empty() { let _ = http_fast().get(format!("{base}/json/activate/{target_id}")).send(); }
         let (mut ws, _) = connect(page["webSocketDebuggerUrl"].as_str().context("missing webSocketDebuggerUrl")?).context("connect CDP WebSocket")?;
         if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_mut() { let _ = s.set_read_timeout(Some(Duration::from_secs(4))); }
-        let mut tab = Self { http_base: base.to_owned(), target_id, ws, seq: 0 };
+        let mut tab = Self { http_base: base.to_owned(), target_id, ws, seq: 0, last_alert: None };
         let _ = tab.call("Page.bringToFront", &json!({}));
         let _ = tab.call("Emulation.setFocusEmulationEnabled", &json!({"enabled": true}));
         tab.call("Page.getLayoutMetrics", &json!({})).with_context(|| {
             format!("CDP tab '{}' renderer is unresponsive (hung/blocked) — reopen its URL in a new tab and close the hung tab", tab.target_id)
         })?;
+        let _ = tab.call("Page.enable", &json!({}));
         let _ = tab.call("Page.addScriptToEvaluateOnNewDocument", &json!({"source": SELECT_GUARD_JS}));
         let _ = tab.call("Runtime.evaluate", &json!({"expression": SELECT_GUARD_JS}));
         Ok(tab)
@@ -50,6 +52,11 @@ impl CdpTab {
         Ok(json!({"active": self.target_id, "tabs": tabs}))
     }
 
+    pub(super) fn active_alert(&mut self) -> Option<&str> {
+        if self.last_alert.as_ref().is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(8)) { self.last_alert = None; }
+        self.last_alert.as_ref().map(|(_, s)| s.as_str())
+    }
+
     pub(super) fn call(&mut self, method: &str, params: &Value) -> Result<Value> {
         self.seq += 1;
         let id = self.seq;
@@ -58,6 +65,15 @@ impl CdpTab {
             match self.ws.read()? {
                 Message::Text(txt) => {
                     let msg: Value = serde_json::from_str(&txt)?;
+                    if msg["method"].as_str() == Some("Page.javascriptDialogOpening") {
+                        let accept = msg["params"]["type"].as_str() == Some("alert");
+                        let _ = self.ws.send(Message::Text(json!({"id": 0, "method": "Page.handleJavaScriptDialog", "params": {"accept": accept}}).to_string().into()));
+                        if let Some(m) = msg["params"]["message"].as_str().filter(|s| !s.trim().is_empty()) {
+                            let clean: String = m.chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { ' ' }).take(160).collect();
+                            self.last_alert = Some((Instant::now(), clean.trim().to_owned()));
+                        }
+                        continue;
+                    }
                     if msg["id"].as_u64() == Some(id) { if !msg["error"].is_null() { bail!("CDP error: {}", msg["error"]); } return Ok(msg["result"].clone()); }
                 }
                 Message::Ping(p) => { let _ = self.ws.send(Message::Pong(p)); }
