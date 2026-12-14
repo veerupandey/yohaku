@@ -68,7 +68,7 @@ enum Command {
     Meter { #[arg(default_value = "default")] session: String },
     Cdp,
     React { emoji: String, #[arg(short, long, env = "YOHAKU_SESSION", default_value = "telegram")] session: String },
-    Notify { text: String, #[arg(short, long, env = "YOHAKU_SESSION", default_value = "telegram")] session: String },
+    Notify { text: Option<String>, #[arg(short = 'f', long = "file")] files: Vec<PathBuf>, #[arg(short, long, env = "YOHAKU_SESSION", default_value = "telegram")] session: String },
     Schedule { #[command(subcommand)] action: ScheduleAction },
 }
 
@@ -167,7 +167,17 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::React { emoji, session }) => { println!("{}", daemon::call(&state_dir, &json!({"action": "react", "session": session, "emoji": emoji}))?); Ok(()) }
-        Some(Command::Notify { text, session }) => { println!("{}", daemon::call(&state_dir, &json!({"action": "notify", "session": session, "text": text}))?); Ok(()) }
+        Some(Command::Notify { text, files, session }) => {
+            let (text, cwd) = (text.unwrap_or_default(), std::env::current_dir()?);
+            anyhow::ensure!(!text.trim().is_empty() || !files.is_empty(), "provide a message or at least one --file");
+            let resolved: Vec<String> = files.into_iter().map(|p| {
+                let f = cwd.join(p);
+                anyhow::ensure!(f.is_file() && std::fs::File::open(&f).is_ok(), "not a readable file: {}", f.display());
+                Ok(f.to_str().context("non-UTF-8 file path")?.to_owned())
+            }).collect::<Result<_>>()?;
+            println!("{}", daemon::call(&state_dir, &json!({"action": "notify", "session": session, "text": text, "files": resolved}))?);
+            Ok(())
+        }
         Some(Command::Schedule { action }) => match action {
             ScheduleAction::List => { println!("{}", schedule::format_summary(&schedule::load(&state_dir))); Ok(()) }
             ScheduleAction::Add { prompt, id, session, in_dur, every } => {

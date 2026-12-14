@@ -266,3 +266,37 @@ fn handoff_done_hook_resumes_idle_session_and_steers_active_session() {
     assert_eq!(msgs.len(), 1);
     assert!(msgs[0].text.contains("YOHAKU_SECRET_COMPANY_PW"));
 }
+
+#[test]
+fn notify_delivers_text_and_files_and_errors_without_telegram() {
+    use std::io::Read;
+    let dir = TempDir::new("yh-dnotify");
+    fs::create_dir_all(&*dir).unwrap();
+    let shared = Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1", "mock"), AgentOptions::default(), "tok".into());
+    assert!(dispatch(Request::Notify { session: "telegram".into(), text: "hi".into(), files: vec![] }, &shared).is_err());
+
+    let paths: Vec<String> = [("a.jpg", &b"\xff\xd8\xff\xd9"[..]), ("b.jpg", &b"\xff\xd8\xff\xd9"[..]), ("prep.pdf", b"%PDF"), ("clip.mp4", b"mp4")]
+        .into_iter().map(|(n, b)| { let p = dir.join(n); fs::write(&p, b).unwrap(); p.display().to_string() }).collect();
+    let (calls, l) = (Arc::new(Mutex::new(Vec::<String>::new())), TcpListener::bind(("127.0.0.1", 0)).unwrap());
+    let (c2, port) = (calls.clone(), l.local_addr().unwrap().port());
+    thread::spawn(move || for mut st in l.incoming().flatten() {
+        let mut r = BufReader::new(st.try_clone().unwrap());
+        let (mut first, mut line, mut cl) = (String::new(), String::new(), 0usize);
+        let _ = r.read_line(&mut first);
+        while r.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+            if let Some((k, v)) = line.trim().split_once(':') { if k.eq_ignore_ascii_case("content-length") { cl = v.trim().parse().unwrap_or(0); } }
+            line.clear();
+        }
+        let _ = r.read_exact(&mut vec![0u8; cl]);
+        if let Some(m) = first.split_whitespace().nth(1).and_then(|u| u.rsplit('/').next()) { c2.lock().unwrap().push(m.to_owned()); }
+        let _ = st.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"ok\":true,\"result\":{\"id\":1}}  ");
+    });
+    shared.set_telegram_auth(format!("http://127.0.0.1:{port}"), "T".into());
+    shared.set_telegram_target("telegram", 42, 1);
+
+    let r1 = dispatch(Request::Notify { session: "telegram".into(), text: "Here".into(), files: paths.clone() }, &shared).unwrap();
+    assert_eq!(r1, json!({"ok": true, "files": 4}));
+    let r2 = dispatch(Request::Notify { session: "telegram".into(), text: String::new(), files: vec![paths[2].clone()] }, &shared).unwrap();
+    assert_eq!(r2, json!({"ok": true, "files": 1}));
+    assert_eq!(*calls.lock().unwrap(), vec!["sendMessage", "sendMediaGroup", "sendDocument", "sendVideo", "sendDocument"]);
+}

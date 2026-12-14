@@ -40,7 +40,7 @@ pub enum Request {
     Reset { session: String },
     Consolidate { #[serde(default)] session: Option<String> },
     React { session: String, emoji: String },
-    Notify { session: String, text: String },
+    Notify { session: String, #[serde(default)] text: String, #[serde(default)] files: Vec<String> },
     Handoff { mode: String, #[serde(default)] name: Option<String>, #[serde(default)] cdp: Option<String>, #[serde(default)] ttl: Option<u64>, #[serde(default)] session: Option<String> },
     Ping,
 }
@@ -319,10 +319,11 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
                 _ => Ok(json!({ "ok": false, "reason": "no active Telegram message for this session" })),
             }
         }
-        Request::Notify { session, text } => match shared.resolve_telegram_chat(&session) {
-            Some((base, tok, cid)) => { telegram::send_proactive_text(&base, &tok, cid, &text)?; Ok(json!({ "ok": true })) }
-            None => Ok(json!({ "ok": false, "reason": "no Telegram chat configured" })),
-        },
+        Request::Notify { session, text, files } => {
+            let (base, tok, cid) = shared.resolve_telegram_chat(&session).context("no Telegram chat configured")?;
+            telegram::deliver_proactive(&base, &tok, cid, &text, &files)?;
+            Ok(json!({ "ok": true, "files": files.len() }))
+        }
         Request::Handoff { mode, name, cdp, ttl, .. } => shared.register_handoff(&mode, name.as_deref(), cdp.as_deref(), ttl, None),
         Request::Ping => Ok(json!({ "ok": true, "model": shared.provider.model })),
         Request::Consolidate { session } => {

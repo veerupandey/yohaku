@@ -40,7 +40,7 @@ pub(super) fn send_files_api(api_base: &str, token: &str, chat_id: i64, paths: &
                 media.push(json!({"type": "photo", "media": format!("attach://{f}")}));
             }
             let resp = http_client().post(format!("{base}/bot{token}/sendMediaGroup")).multipart(form.text("media", Value::Array(media).to_string())).send()?;
-            if !resp.status().is_success() { bail!("Telegram sendMediaGroup HTTP {}", resp.status()); }
+            if !resp.status().is_success() { bail!("Telegram sendMediaGroup HTTP {}: {}", resp.status(), resp.text().unwrap_or_default()); }
         } else if let Some(single) = batch.first() {
             send_single_file_api(base, token, chat_id, single, reply_to)?;
         }
@@ -55,7 +55,7 @@ fn send_single_file_api(base: &str, token: &str, chat_id: i64, path: &str, reply
     let mut form = multipart::Form::new().text("chat_id", chat_id.to_string()).part(field, multipart::Part::bytes(fs::read(path)?).file_name(name));
     if let Some(mid) = reply_to { form = form.text("reply_parameters", json!({"message_id": mid, "allow_sending_without_reply": true}).to_string()); }
     let resp = http_client().post(format!("{base}/bot{token}/{method}")).multipart(form).send()?;
-    if !resp.status().is_success() { bail!("Telegram {method} HTTP {}", resp.status()); }
+    if !resp.status().is_success() { bail!("Telegram {method} HTTP {}: {}", resp.status(), resp.text().unwrap_or_default()); }
     Ok(())
 }
 
