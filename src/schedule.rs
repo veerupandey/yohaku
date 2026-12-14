@@ -80,7 +80,7 @@ pub fn run_ticker(state_dir: &Path, shared: &Arc<Shared>) {
         for job in due {
             let sh = shared.clone();
             thread::spawn(move || {
-                let req = Request::Say { session: job.session.clone(), text: format!("[Scheduled task: {}]\n{}", job.id, job.prompt), images: Vec::new(), parent_session: None, model: None, max_rounds: None, fresh: false };
+                let req = Request::Say { session: job.session.clone(), text: format!("[Scheduled task: {} — reply NO_REPLY to stay silent]\n{}", job.id, job.prompt), images: Vec::new(), parent_session: None, model: None, max_rounds: None, fresh: false };
                 let res = daemon::dispatch(req, &sh);
                 sh.deliver_proactive_result(&job.session, None, res, &format!("Scheduled task `{}`", job.id));
             });

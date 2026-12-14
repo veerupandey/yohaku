@@ -108,3 +108,15 @@ fn telegram_dispatches_distinct_sessions_concurrently_without_blocking_commands(
     while sent.lock().unwrap().iter().filter(|m| m.as_str() == "ok").count() < 2 && std::time::Instant::now() < deadline { thread::sleep(Duration::from_millis(25)); }
     assert_eq!(sent.lock().unwrap().iter().filter(|m| m.as_str() == "ok").count(), 2);
 }
+
+#[test]
+fn deliver_proactive_suppresses_silent_sentinels_only() {
+    for s in ["", "  ", "[empty]", "NO_REPLY", " no_reply ", "[SILENT]", "[no_reply]"] {
+        assert!(api::is_silent_reply(s), "expected silent: {s:?}");
+        // Unreachable URL proves no HTTP call is attempted for silent replies without files.
+        deliver_proactive("http://127.0.0.1:1", "T", 42, s, &[]).unwrap();
+    }
+    for real in ["Done.", "None found", "NO_REPLY: actually found 1 item", "New order #123"] {
+        assert!(!api::is_silent_reply(real), "must not suppress real reply: {real:?}");
+    }
+}

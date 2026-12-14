@@ -73,8 +73,12 @@ pub fn start_typing(api_base: &str, token: &str, chat_id: i64) -> Arc<AtomicBool
     stop
 }
 
+pub(super) fn is_silent_reply(reply: &str) -> bool {
+    matches!(reply.trim().to_ascii_lowercase().as_str(), "" | "no_reply" | "[no_reply]" | "[silent]" | "[empty]")
+}
+
 pub fn deliver_proactive(api_base: &str, token: &str, chat_id: i64, reply: &str, files: &[String]) -> Result<()> {
-    send_proactive_text(api_base, token, chat_id, reply)?;
+    if !is_silent_reply(reply) { send_proactive_text(api_base, token, chat_id, reply)?; }
     if !files.is_empty() { send_files_api(api_base, token, chat_id, files, None)?; }
     Ok(())
 }
