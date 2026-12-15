@@ -93,3 +93,31 @@ fn assembles_responses_sse_stream() {
     let truncated = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
     assert!(assemble_responses_sse(std::io::Cursor::new(truncated)).is_err());
 }
+
+#[test]
+fn normalizes_non_object_tool_call_arguments_across_protocols() {
+    let msg = json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": "c1", "name": "bash", "arguments": "[pruned stale tool arguments]"},
+            {"id": "c2", "name": "bash", "arguments": "{\"command\":\"ls\"}"},
+            {"id": "c3", "name": "bash", "arguments": {"command": "pwd"}}
+        ]
+    });
+    let compat = to_compat_msg(&msg);
+    assert_eq!(compat["tool_calls"][0]["function"]["arguments"], "{}");
+    assert_eq!(compat["tool_calls"][1]["function"]["arguments"], "{\"command\":\"ls\"}");
+    assert_eq!(compat["tool_calls"][2]["function"]["arguments"], "{\"command\":\"pwd\"}");
+
+    let mut resp = Vec::new();
+    to_responses_items(&msg, &mut resp);
+    assert_eq!(resp[0]["arguments"], "{}");
+    assert_eq!(resp[1]["arguments"], "{\"command\":\"ls\"}");
+    assert_eq!(resp[2]["arguments"], "{\"command\":\"pwd\"}");
+
+    let anth = to_anthropic_msgs(&[msg]);
+    assert_eq!(anth[0]["content"][0]["input"], json!({}));
+    assert_eq!(anth[0]["content"][1]["input"], json!({"command": "ls"}));
+    assert_eq!(anth[0]["content"][2]["input"], json!({"command": "pwd"}));
+}

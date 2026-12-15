@@ -126,6 +126,11 @@ pub fn encode_image_bytes(bytes: &[u8], name: &str, mime_hint: &str) -> Option<S
     Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
+fn normalize_tool_args(v: &Value) -> Value {
+    if v.is_object() { return v.clone(); }
+    v.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
+}
+
 pub(super) fn to_compat_msg(msg: &Value) -> Value {
     match msg["role"].as_str() {
         Some("user") => match msg["images"].as_array().filter(|a| !a.is_empty()) {
@@ -144,7 +149,7 @@ pub(super) fn to_compat_msg(msg: &Value) -> Value {
             if let Some(calls) = msg["tool_calls"].as_array().filter(|a| !a.is_empty()) {
                 let sigs = msg["reasoning"].as_array();
                 out["tool_calls"] = json!(calls.iter().map(|c| {
-                    let mut w = json!({"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"].to_string()}});
+                    let mut w = json!({"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": normalize_tool_args(&c["arguments"]).to_string()}});
                     if let Some(sig) = sigs.and_then(|a| a.iter().find(|r| r["call_id"] == c["id"]).and_then(|r| r["thought_signature"].as_str())) {
                         w["extra_content"] = json!({"google": {"thought_signature": sig}});
                     }
@@ -168,7 +173,7 @@ pub(super) fn to_responses_items(msg: &Value, out: &mut Vec<Value>) {
         Some("assistant") => {
             out.extend(msg["reasoning"].as_array().into_iter().flatten().cloned());
             if let Some(t) = msg["content"].as_str().filter(|s| !s.is_empty()) { out.push(json!({"role": "assistant", "content": [{"type": "output_text", "text": t}]})); }
-            for c in msg["tool_calls"].as_array().into_iter().flatten() { out.push(json!({"type": "function_call", "call_id": c["id"], "name": c["name"], "arguments": c["arguments"].to_string()})); }
+            for c in msg["tool_calls"].as_array().into_iter().flatten() { out.push(json!({"type": "function_call", "call_id": c["id"], "name": c["name"], "arguments": normalize_tool_args(&c["arguments"]).to_string()})); }
         }
         Some("tool") => out.push(json!({"type": "function_call_output", "call_id": msg["tool_call_id"], "output": msg["content"].as_str().unwrap_or("")})),
         _ => {}
@@ -196,7 +201,7 @@ pub(super) fn to_anthropic_msgs(history: &[Value]) -> Vec<Value> {
             Some("assistant") => {
                 let mut blocks: Vec<Value> = msg["reasoning"].as_array().into_iter().flatten().cloned().collect();
                 if let Some(t) = msg["content"].as_str().filter(|s| !s.is_empty()) { blocks.push(json!({"type": "text", "text": t})); }
-                for c in msg["tool_calls"].as_array().into_iter().flatten() { blocks.push(json!({"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["arguments"]})); }
+                for c in msg["tool_calls"].as_array().into_iter().flatten() { blocks.push(json!({"type": "tool_use", "id": c["id"], "name": c["name"], "input": normalize_tool_args(&c["arguments"])})); }
                 if !blocks.is_empty() { push(&mut out, "assistant", blocks); }
             }
             Some("tool") => push(&mut out, "user", vec![json!({"type": "tool_result", "tool_use_id": msg["tool_call_id"], "content": msg["content"].as_str().unwrap_or("")})]),
