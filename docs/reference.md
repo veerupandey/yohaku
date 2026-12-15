@@ -72,6 +72,7 @@ yohaku schedule add --every 24h "Audit bareandfair.ca storefront pages and send 
 yohaku schedule list
 yohaku schedule remove <id>
 yohaku notify "Finished auditing kageha.ca, starting bareandfair.ca..."   # Mid-task Telegram progress ping
+yohaku notify -f report.pdf "Audit PDF attached"                          # Immediate file/media push (repeatable -f)
 yohaku react "🔥"                               # Native emoji reaction on latest message
 ```
 

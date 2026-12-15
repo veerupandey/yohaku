@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.9
+
+Headless JS dialog resilience in browser handoff, direct file/media push via `yohaku notify -f`, silent scheduled runs (`NO_REPLY`), and cross-provider `tool_call` argument normalization.
+
+- **Headless JS dialog auto-dismiss in browser handoff (`src/handoff/cdp.rs`, `src/handoff/mod.rs`, `src/main.rs`)**:
+  - Enabled `Page.enable` on CDP connect and auto-dismissed `window.alert`/`confirm`/`prompt` dialogs that otherwise permanently deadlock `--headless=new` tabs, surfacing the alert text via `X-Alert` in the handoff top bar; added `--help` docs for `yohaku handoff <MODE> [NAME]`.
+- **Direct file/media push (`src/main.rs`, `src/daemon/mod.rs`, `src/telegram/api.rs`, `src/prompt.rs`)**:
+  - Added repeatable `-f`/`--file <path>` to `yohaku notify` (text optional when `-f` is passed) with local readability validation, full Telegram HTTP error body reporting, and non-zero exit when no Telegram chat is configured; clarified `$YOHAKU_OUTBOX` (`top-level auto-sent`) vs `yohaku notify [-f <file>]... [msg]` (`immediate`) in the `<200`-word prompt.
+- **Silent scheduled runs (`src/telegram/api.rs`, `src/schedule.rs`)**:
+  - Honored explicit `NO_REPLY` / `[no_reply]` / `[silent]` / `[empty]` sentinels for proactive scheduled turns without affecting interactive chats, `yohaku notify`, or outbox file delivery.
+- **Cross-provider `tool_call` argument normalization (`src/model/wire.rs`)**:
+  - Normalized non-object historical `tool_calls[].arguments` (such as pruned string stubs in `history.json`) to valid JSON objects across OpenAI-compat/Gemini, OpenAI Responses/Codex, and Anthropic so switching models mid-session never fails with `400 INVALID_ARGUMENT`.
+
 ## 0.4.8
 
 Self-healing interception for accidental raw JSON image-inspection replies.
