@@ -4,6 +4,24 @@ Complete CLI, Telegram, browser, secrets, scheduling, and session reference.
 
 ---
 
+## Installer & Guided Setup
+
+The one-line installer downloads the latest prebuilt release binary (skipping re-downloads if already up to date), verifies SHA-256, updates `PATH`, and walks through model, Telegram (with live owner pairing), Chrome CDP, `cloudflared` remote handoff, and background service setup without overwriting existing `config.env` settings.
+
+```sh
+# Full install + guided setup (macOS & Linux)
+curl -fsSL https://raw.githubusercontent.com/veerupandey/yohaku/main/install.sh | sh
+
+# Re-run a single setup section without re-downloading
+curl -fsSL https://raw.githubusercontent.com/veerupandey/yohaku/main/install.sh | sh -s -- --only telegram
+curl -fsSL https://raw.githubusercontent.com/veerupandey/yohaku/main/install.sh | sh -s -- --only browser,handoff
+
+# Binary-only / scripted install
+curl -fsSL https://raw.githubusercontent.com/veerupandey/yohaku/main/install.sh | sh -s -- --no-setup
+```
+
+Supported flags: `--only <model|telegram|browser|handoff|service>` (PowerShell: `-Only`), `--no-download` (`-NoDownload`), `--force` (`-Force`), `--no-setup` (`-NoSetup`). Optional env overrides: `YOHAKU_INSTALL_DIR`, `YOHAKU_CONFIG_DIR`, `YOHAKU_STATE_DIR`, `YOHAKU_NO_MODIFY_PATH=1`, `YOHAKU_NO_SETUP=1`.
+
 ## Build from Source
 
 ```sh
