@@ -1,20 +1,29 @@
-use crate::session::{env_str, http_fast, sanitize_session_id};
+use crate::session::{env_str, http_fast, now_ms, read_json, sanitize_session_id, write_atomic};
 use anyhow::{bail, Context, Result};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
     fs,
     net::{TcpListener, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
+use tungstenite::Message;
 use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChromeEndpoints { pub ws_url: String, pub http_url: String }
 #[derive(Debug, Clone)]
 pub struct ChromeLaunch { pub endpoints: ChromeEndpoints, pub profile_dir: PathBuf, pub pid: Option<u32> }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedBrowser {
+    pub profile: String, pub profile_dir: PathBuf, #[serde(skip_serializing_if = "Option::is_none")] pub pid: Option<u32>,
+    pub ws_url: String, pub http_url: String, pub started_at_ms: u64,
+}
 
 fn active_port_if_reachable(dir: &Path) -> Option<ChromeEndpoints> {
     from_devtools_active_port(dir).filter(|ep| port_reachable(&ep.http_url))
@@ -45,7 +54,11 @@ pub fn launch_browser_with_profile(state_dir: &Path, profile: Option<&str>, port
         return Ok(ChromeLaunch { endpoints: ep, profile_dir, pid: None });
     }
     let actual_port = if port == 0 { pick_free_port()? } else { port };
-    let (http_base, chrome_bin) = (format!("http://127.0.0.1:{actual_port}"), find_chrome_binary()?);
+    let http_base = format!("http://127.0.0.1:{actual_port}");
+    if port_reachable(&http_base) {
+        bail!("CDP port {actual_port} is already in use by another process; pass --port 0 for an isolated port");
+    }
+    let chrome_bin = find_chrome_binary()?;
     let mut cmd = Command::new(&chrome_bin);
     cmd.args([&format!("--remote-debugging-port={actual_port}"), "--remote-debugging-address=127.0.0.1", &format!("--user-data-dir={}", profile_dir.display()), "--no-first-run", "--no-default-browser-check"]);
     #[cfg(unix)]
@@ -61,10 +74,76 @@ pub fn launch_browser_with_profile(state_dir: &Path, profile: Option<&str>, port
     let pid = Some(cmd.spawn().with_context(|| format!("launch Chrome at {}", chrome_bin.display()))?.id());
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if let Some(ep) = probe_http_cdp(&http_base).or_else(|| active_port_if_reachable(&profile_dir)) { return Ok(ChromeLaunch { endpoints: ep, profile_dir, pid }); }
+        if let Some(ep) = probe_http_cdp(&http_base).or_else(|| active_port_if_reachable(&profile_dir)) {
+            let label = profile.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("default").to_owned();
+            let _ = record_managed_browser(state_dir, ManagedBrowser {
+                profile: label, profile_dir: profile_dir.clone(), pid, ws_url: ep.ws_url.clone(),
+                http_url: ep.http_url.clone(), started_at_ms: now_ms(),
+            });
+            return Ok(ChromeLaunch { endpoints: ep, profile_dir, pid });
+        }
         thread::sleep(Duration::from_millis(80));
     }
     bail!("Chrome started but CDP did not become ready on {http_base}")
+}
+
+fn browsers_lock() -> &'static Mutex<()> { static L: OnceLock<Mutex<()>> = OnceLock::new(); L.get_or_init(|| Mutex::new(())) }
+fn browsers_path(state_dir: &Path) -> PathBuf { state_dir.join("browsers.json") }
+
+fn record_managed_browser(state_dir: &Path, entry: ManagedBrowser) -> Result<()> {
+    let _g = browsers_lock().lock().unwrap();
+    let mut list: Vec<ManagedBrowser> = read_json(&browsers_path(state_dir)).unwrap_or_default();
+    list.retain(|b| b.profile != entry.profile && b.profile_dir != entry.profile_dir && b.http_url != entry.http_url);
+    list.push(entry);
+    write_atomic(&browsers_path(state_dir), &serde_json::to_vec_pretty(&list)?, true)
+}
+
+pub fn list_managed_browsers(state_dir: &Path) -> Vec<ManagedBrowser> {
+    let _g = browsers_lock().lock().unwrap();
+    list_managed_browsers_unlocked(state_dir)
+}
+
+fn list_managed_browsers_unlocked(state_dir: &Path) -> Vec<ManagedBrowser> {
+    let raw: Vec<ManagedBrowser> = read_json(&browsers_path(state_dir)).unwrap_or_default();
+    let live: Vec<ManagedBrowser> = raw.iter().filter(|b| probe_http_cdp(&b.http_url).is_some_and(|ep| ep.ws_url == b.ws_url)).cloned().collect();
+    if live.len() != raw.len() {
+        let _ = write_atomic(&browsers_path(state_dir), &serde_json::to_vec_pretty(&live).unwrap_or_default(), true);
+    }
+    live
+}
+
+pub fn list_tabs(state_dir: &Path, profile: Option<&str>) -> Result<Vec<Value>> {
+    let ep = if let Some(prof) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+        list_managed_browsers(state_dir).into_iter().find(|b| b.profile == prof)
+            .map(|b| ChromeEndpoints { ws_url: b.ws_url, http_url: b.http_url })
+            .or_else(|| active_port_if_reachable(&resolve_profile_dir(state_dir, Some(prof))))
+            .with_context(|| format!("no running browser found for profile '{prof}'"))?
+    } else {
+        discover(Some(state_dir), None, None).context("no active Chrome CDP endpoint found")?
+    };
+    let tabs: Value = http_fast().get(format!("{}/json/list", ep.http_url.trim_end_matches('/'))).send()?.json()?;
+    Ok(tabs.as_array().into_iter().flatten()
+        .filter(|t| t["type"].as_str() == Some("page"))
+        .map(|t| json!({"id": t["id"], "title": t["title"], "url": t["url"]}))
+        .collect())
+}
+
+pub fn stop_managed_browsers(state_dir: &Path, profile: Option<&str>, all: bool) -> Result<Vec<String>> {
+    let _g = browsers_lock().lock().unwrap();
+    let (mut stopped, mut kept) = (Vec::new(), Vec::new());
+    for b in list_managed_browsers_unlocked(state_dir) {
+        let hit = all || profile.is_some_and(|p| b.profile == p || b.profile_dir.to_string_lossy() == p);
+        if hit && close_cdp_browser(&b.ws_url).is_ok() { stopped.push(b.profile); } else { kept.push(b); }
+    }
+    let _ = write_atomic(&browsers_path(state_dir), &serde_json::to_vec_pretty(&kept)?, true);
+    Ok(stopped)
+}
+
+fn close_cdp_browser(ws_url: &str) -> Result<()> {
+    let (mut ws, _) = tungstenite::connect(ws_url).with_context(|| format!("connect CDP {ws_url}"))?;
+    ws.send(Message::Text(json!({"id": 1, "method": "Browser.close", "params": {}}).to_string().into()))?;
+    let _ = ws.close(None);
+    Ok(())
 }
 
 fn extra_chrome_args(is_linux: bool, headless: bool, has_display: bool, is_root: bool) -> Vec<&'static str> {
@@ -179,5 +258,53 @@ mod tests {
         assert_eq!(extra_chrome_args(true, false, false, true), vec!["--disable-dev-shm-usage", "--headless=new", "--no-sandbox"]);
         assert!(extra_chrome_args(false, false, false, false).is_empty());
         assert_eq!(extra_chrome_args(false, true, false, false), vec!["--headless=new"]);
+    }
+
+    #[test]
+    fn managed_browser_registry_lists_tabs_and_closes_via_cdp() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+        let ws_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let ws_port = ws_l.local_addr().unwrap().port();
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed2 = closed.clone();
+        thread::spawn(move || {
+            if let Ok((st, _)) = ws_l.accept() {
+                if let Ok(mut ws) = tungstenite::accept(st) {
+                    if let Ok(Message::Text(txt)) = ws.read() {
+                        if txt.contains("Browser.close") { closed2.store(true, Ordering::SeqCst); }
+                    }
+                }
+            }
+        });
+        let http_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let http_port = http_l.local_addr().unwrap().port();
+        let ws_url = format!("ws://127.0.0.1:{ws_port}/devtools/browser/test");
+        let ws2 = ws_url.clone();
+        thread::spawn(move || for mut st in http_l.incoming().flatten() {
+            let mut r = BufReader::new(st.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = r.read_line(&mut first);
+            let body = if first.contains("/json/version") {
+                json!({"webSocketDebuggerUrl": ws2}).to_string()
+            } else {
+                json!([{"id": "t1", "type": "page", "title": "Home", "url": "https://example.com"}]).to_string()
+            };
+            let _ = st.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+        });
+
+        let dir = crate::test_util::TempDir::new("yh-breg");
+        fs::create_dir_all(&dir).unwrap();
+        record_managed_browser(&dir, ManagedBrowser {
+            profile: "research".into(), profile_dir: dir.join("p"), pid: Some(12345),
+            ws_url, http_url: format!("http://127.0.0.1:{http_port}"), started_at_ms: now_ms(),
+        }).unwrap();
+        assert_eq!(list_managed_browsers(&dir).len(), 1);
+        let tabs = list_tabs(&dir, Some("research")).unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0]["title"], "Home");
+        let stopped = stop_managed_browsers(&dir, Some("research"), false).unwrap();
+        assert_eq!(stopped, vec!["research"]);
+        assert!(closed.load(Ordering::SeqCst));
     }
 }

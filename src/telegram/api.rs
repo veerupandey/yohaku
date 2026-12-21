@@ -42,16 +42,16 @@ pub(super) fn send_files_api(api_base: &str, token: &str, chat_id: i64, paths: &
             let resp = http_client().post(format!("{base}/bot{token}/sendMediaGroup")).multipart(form.text("media", Value::Array(media).to_string())).send()?;
             if !resp.status().is_success() { bail!("Telegram sendMediaGroup HTTP {}: {}", resp.status(), resp.text().unwrap_or_default()); }
         } else if let Some(single) = batch.first() {
-            send_single_file_api(base, token, chat_id, single, reply_to)?;
+            send_single_file_api(base, token, chat_id, single, true, reply_to)?;
         }
     }
-    for path in others { send_single_file_api(base, token, chat_id, path, reply_to)?; }
+    for path in others { send_single_file_api(base, token, chat_id, path, false, reply_to)?; }
     Ok(())
 }
 
-fn send_single_file_api(base: &str, token: &str, chat_id: i64, path: &str, reply_to: Option<i64>) -> Result<()> {
+fn send_single_file_api(base: &str, token: &str, chat_id: i64, path: &str, as_photo: bool, reply_to: Option<i64>) -> Result<()> {
     let name = clean_filename(path);
-    let (method, field) = if is_sendable_photo(path) { ("sendPhoto", "photo") } else if name.to_ascii_lowercase().ends_with(".mp4") { ("sendVideo", "video") } else { ("sendDocument", "document") };
+    let (method, field) = if as_photo { ("sendPhoto", "photo") } else if name.to_ascii_lowercase().ends_with(".mp4") { ("sendVideo", "video") } else { ("sendDocument", "document") };
     let mut form = multipart::Form::new().text("chat_id", chat_id.to_string()).part(field, multipart::Part::bytes(fs::read(path)?).file_name(name));
     if let Some(mid) = reply_to { form = form.text("reply_parameters", json!({"message_id": mid, "allow_sending_without_reply": true}).to_string()); }
     let resp = http_client().post(format!("{base}/bot{token}/{method}")).multipart(form).send()?;
@@ -88,6 +88,33 @@ pub fn send_reaction(api_base: &str, token: &str, chat_id: i64, message_id: i64,
     let e = if e.is_empty() { "👍" } else { e };
     tg_json_api(api_base, token, "setMessageReaction", &json!({"chat_id": chat_id, "message_id": message_id, "reaction": [{"type": "emoji", "emoji": e}]}))?;
     Ok(e.to_owned())
+}
+
+pub fn send_inline_keyboard(api_base: &str, token: &str, chat_id: i64, question: &str, ask_id: &str, options: &[String]) -> Result<i64> {
+    let rows: Vec<Value> = options.iter().enumerate().map(|(i, label)| {
+        json!([{"text": label, "callback_data": format!("ask:{ask_id}:{i}")}])
+    }).collect();
+    let body = json!({
+        "chat_id": chat_id,
+        "text": markdown_to_telegram_html(question),
+        "parse_mode": "HTML",
+        "reply_markup": {"inline_keyboard": rows},
+    });
+    let res = tg_json_api(api_base, token, "sendMessage", &body).or_else(|_| {
+        tg_json_api(api_base, token, "sendMessage", &json!({"chat_id": chat_id, "text": question, "reply_markup": {"inline_keyboard": rows}}))
+    })?;
+    Ok(res["message_id"].as_i64().unwrap_or(0))
+}
+
+pub fn answer_callback_query(api_base: &str, token: &str, callback_id: &str, text: &str) -> Result<()> {
+    let _ = tg_json_api(api_base, token, "answerCallbackQuery", &json!({"callback_query_id": callback_id, "text": text}))?;
+    Ok(())
+}
+
+pub fn edit_message_text(api_base: &str, token: &str, chat_id: i64, message_id: i64, text: &str) -> Result<()> {
+    if message_id <= 0 { return Ok(()); }
+    let _ = tg_json_api(api_base, token, "editMessageText", &json!({"chat_id": chat_id, "message_id": message_id, "text": text}));
+    Ok(())
 }
 
 fn is_photo(path: &str) -> bool { let l = path.to_ascii_lowercase(); l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".png") || l.ends_with(".webp") }

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.1
+
+Freehand autonomy primitives, runtime hardening, and hot-path efficiency — staying single-tool (`bash`), `<200`-word prompt, zero new dependencies, and `<5,000` production LOC (`≤ 345` lines/file).
+
+- **Native image observation (`yohaku see`) & multimodal caching (`src/agent/history.rs`, `src/agent/mod.rs`, `src/model/wire.rs`)**:
+  - Replaced `parse_image_msg` / manual `$YOHAKU_HISTORY` edits with `yohaku see <img...> [-n note]`, snapshotting immutable content-addressed copies into `media/` and unique per-call observation manifests drained in call order; added `(path, size, mtime)`-keyed image encoding cache and selective latest-image stripping before full strip on vision errors.
+- **Per-call run logs, crash receipts, & provider-key isolation (`src/bash.rs`, `src/agent/mod.rs`, `src/secrets.rs`, `src/session.rs`)**:
+  - Replaced shared `.yohaku-last-output.log` and unbounded RAM buffering with bounded streaming `runs/<call-id>/{stdout,stderr,meta.json}` (chunk-boundary-safe redaction, closed-sink latch, completed-only pruning); stripped provider API keys and `TELEGRAM_BOT_TOKEN` from child bash environments (opt-in `YOHAKU_EXPOSE_PROVIDER_KEYS=1`).
+  - Added `turn-state.json` checkpoints, completed-run receipt recovery without blind replay, graceful `max_rounds` pause draining `$YOHAKU_OUTBOX`, private `0600` atomic file creation, macOS Keychain writes via `security -i -X <hex>` over stdin, fail-closed `op://` resolution, and URL-safe base64 + JSON-escaped secret redaction.
+- **Event spool, conditional schedules, & decision handoffs (`src/events.rs`, `src/schedule.rs`, `src/daemon/wake.rs`, `src/handoff/`, `src/telegram/`)**:
+  - Added durable `events/` spool with `yohaku emit` (always tagged `[External event ... untrusted data]`), serialized draining, and startup/periodic offline sweep; added zero-token `--when <cmd>` schedule probes (`0`=fire with `[Untrusted probe output]`, `1`=silent, other=fail) with non-overlapping job guards and workspace preservation.
+  - Added `yohaku handoff ask <question> --opt ...` delivering Telegram inline keyboards (owner-gated, message-bound, single-use) or escaped one-time web decision pages; persisted Telegram pairing/session/model state in `telegram.json` (fail-closed on corrupt state); made handoff tunnels lazy, serialized, and idle-reaped (`YOHAKU_NO_TUNNEL`, `YOHAKU_TAILSCALE_PORT`).
+- **Detached workers, observability, & managed browsers (`src/daemon/`, `src/chrome_cdp.rs`, `src/main.rs`)**:
+  - Added `yohaku chat --detach --workspace <dir>` (surviving client EOF while still cancelled by `yohaku stop`), `yohaku status [--json]` / `yohaku tail`, Unix `SIGTERM`/`SIGINT` clean shutdown, and `yohaku browser ls|tabs|stop` backed by serialized `browsers.json` and CDP `Browser.close`.
+- **Cache-stable prompt, profile pricing, & efficiency (`src/prompt.rs`, `src/model/`, `src/memory.rs`, `src/telegram/api.rs`)**:
+  - Moved volatile runtime lists (`memory`, `skills`, `secrets`, `CDP`) to the end of the system prompt for cross-turn KV cache hits; added per-profile `context_window` and optional `YOHAKU_PRICE_*` meter pricing + `Retry-After` clamping and consolidation exponential backoff.
+  - Added `Cow` zero-copy text-only model requests, single-pass `redact_cow` with turn-scoped needles, O(1) pending-event directory checks, `mtime`-first idle checks, and eliminated duplicate PNG reads/zlib decodes during Telegram photo uploads.
+
 ## 0.4.9
 
 Headless JS dialog resilience in browser handoff, direct file/media push via `yohaku notify -f`, silent scheduled runs (`NO_REPLY`), and cross-provider `tool_call` argument normalization.

@@ -4,15 +4,15 @@ mod wire;
 mod tests;
 
 pub use profiles::{codex_auth_path, list_provider_profiles};
-pub use wire::{encode_image_bytes, strip_images_from_history};
+pub use wire::{detect_image_mime_ext, encode_image_bytes, strip_images_from_history, strip_latest_images_from_history, MAX_INLINE_IMAGE_BYTES};
 
-use crate::session::{env_str, http_model, http_model_stream};
+use crate::session::{env_str, floor_char_boundary, http_model, http_model_stream, Pricing};
 use anyhow::{bail, ensure, Context, Result};
 use profiles::{codex_auth, is_codex_url, CODEX_URL};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fmt, io::BufReader, path::Path, thread, time::{Duration, Instant}};
+use std::{collections::HashMap, fmt, io::BufReader, path::Path, thread, time::{Duration, Instant}};
 use wire::{
     assemble_compat_sse, assemble_responses_sse, bash_schema, max_output_tokens, parse_json_str,
     resolve_images_for_request, str_or_uuid, to_anthropic_msgs, to_compat_msg, to_responses_items,
@@ -34,7 +34,10 @@ impl ModelApiError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Protocol { OpenAiResponses, OpenAiCompat, Anthropic }
 #[derive(Debug, Clone)]
-pub struct ProviderConfig { pub protocol: Protocol, pub url: String, pub api_key: String, pub model: String, pub effort: Option<String> }
+pub struct ProviderConfig {
+    pub protocol: Protocol, pub url: String, pub api_key: String, pub model: String, pub effort: Option<String>,
+    pub context_window: Option<u64>, pub pricing: Pricing,
+}
 
 impl ProviderConfig {
     pub fn from_env() -> Result<Self> { Self::from_lookup(env_str) }
@@ -91,7 +94,17 @@ impl ProviderConfig {
             }
         };
         let effort = env("YOHAKU_REASONING_EFFORT").filter(|e| !e.eq_ignore_ascii_case("default"));
-        Ok(Self { protocol, url, api_key, model, effort })
+        let parse_u64 = |k: &str| env(k).and_then(|s| s.trim().parse::<u64>().ok());
+        let parse_f64 = |k: &str| env(k).and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0);
+        let context_window = parse_u64("YOHAKU_CONTEXT_WINDOW").filter(|&n| n >= 4_000);
+        let pricing = Pricing {
+            input_per_m: parse_f64("YOHAKU_PRICE_IN"),
+            cached_per_m: parse_f64("YOHAKU_PRICE_CACHED"),
+            output_per_m: parse_f64("YOHAKU_PRICE_OUT"),
+            long_ctx_threshold: parse_u64("YOHAKU_LONG_CTX_THRESHOLD"),
+            long_ctx_mult: parse_f64("YOHAKU_LONG_CTX_MULT"),
+        };
+        Ok(Self { protocol, url, api_key, model, effort, context_window, pricing })
     }
 }
 
@@ -108,9 +121,14 @@ type SseAssembler = fn(BufReader<reqwest::blocking::Response>) -> Result<Value>;
 impl ModelClient {
     pub fn new(config: ProviderConfig) -> Result<Self> { Ok(Self { config, http: http_model() }) }
     pub fn model_name(&self) -> &str { &self.config.model }
+    pub fn config(&self) -> &ProviderConfig { &self.config }
 
     pub fn complete_with_workspace(&self, session_id: &str, system: &str, history: &[Value], workspace: Option<&Path>) -> Result<ModelReply> {
-        let resolved = resolve_images_for_request(history, workspace);
+        self.complete_with_cache(session_id, system, history, workspace, None)
+    }
+
+    pub fn complete_with_cache(&self, session_id: &str, system: &str, history: &[Value], workspace: Option<&Path>, image_cache: Option<&mut HashMap<String, String>>) -> Result<ModelReply> {
+        let resolved = resolve_images_for_request(history, workspace, image_cache);
         let start = Instant::now();
         let mut reply = match self.config.protocol {
             Protocol::OpenAiResponses => self.call_responses(session_id, system, &resolved)?,
@@ -130,9 +148,13 @@ impl ModelClient {
             if anthropic { req = req.header("x-api-key", &self.config.api_key).header("anthropic-version", "2023-06-01"); }
             else if is_codex_url(&self.config.url) { let (tok, acc) = codex_auth()?; req = req.bearer_auth(&tok).header("ChatGPT-Account-ID", &acc); }
             else if !self.config.api_key.is_empty() { req = req.bearer_auth(&self.config.api_key); }
+            let mut sleep_s = u64::from(attempt);
             match req.send() {
                 Ok(resp) => {
                     let status = resp.status();
+                    if let Some(ra) = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok()) {
+                        sleep_s = ra.clamp(1, 30);
+                    }
                     let is_sse = stream.is_some() && (is_codex_url(&self.config.url)
                         || resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream")));
                     if status.is_success() {
@@ -140,7 +162,7 @@ impl ModelClient {
                             assemble(BufReader::new(resp))
                         } else {
                             let text = resp.text().unwrap_or_default();
-                            serde_json::from_str(&text).with_context(|| format!("invalid model JSON: {}", &text[..text.len().min(300)]))
+                            serde_json::from_str(&text).with_context(|| format!("invalid model JSON: {}", &text[..floor_char_boundary(&text, 300)]))
                         };
                         match parsed {
                             Ok(val) => return Ok(val),
@@ -155,13 +177,14 @@ impl ModelClient {
                 }
                 Err(err) => { if attempt == 3 { return Err(err).context("model HTTP request failed"); } last_err = Some(err.into()); }
             }
-            thread::sleep(Duration::from_secs(u64::from(attempt)));
+            thread::sleep(Duration::from_secs(sleep_s));
         }
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("model HTTP request failed")))
     }
 
     fn call_compat(&self, system: &str, history: &[Value]) -> Result<ModelReply> {
-        let mut messages = vec![json!({"role": "system", "content": system})];
+        let mut messages = Vec::with_capacity(history.len() + 1);
+        messages.push(json!({"role": "system", "content": system}));
         messages.extend(history.iter().map(to_compat_msg));
         let use_stream = env_str("YOHAKU_NO_STREAM").as_deref() != Some("1");
         let mut body = json!({
@@ -197,7 +220,7 @@ impl ModelClient {
     }
 
     fn call_responses(&self, session_id: &str, system: &str, history: &[Value]) -> Result<ModelReply> {
-        let mut input = Vec::new();
+        let mut input = Vec::with_capacity(history.len());
         for msg in history { to_responses_items(msg, &mut input); }
         let mut body = json!({"model": self.config.model, "instructions": system, "prompt_cache_key": format!("yohaku-{session_id}"), "input": input, "tools": [{"type": "function", "name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}]});
         if let Some(effort) = &self.config.effort { body["reasoning"] = json!({"effort": effort}); }

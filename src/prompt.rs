@@ -1,6 +1,6 @@
 use crate::{chrome_cdp::ChromeEndpoints, secrets, session::SessionPaths};
 
-/// Lean runtime description (<200 words), frozen per turn for KV prompt cache hits.
+/// Lean runtime description (<200 words), static prefix first for cross-turn KV cache hits.
 #[allow(clippy::too_many_arguments)]
 pub fn system_prompt(
     paths: &SessionPaths,
@@ -28,8 +28,8 @@ fn system_prompt_for(
     is_windows: bool,
 ) -> String {
     let chrome_line = match chrome {
-        Some(ep) => format!("CDP: `YOHAKU_CHROME_CDP_URL` ({}) / `YOHAKU_CHROME_HTTP_URL` ({}).", ep.ws_url, ep.http_url),
-        None => "No pre-attached CDP; launch `yohaku browser` or Chromium/Playwright.".into(),
+        Some(ep) => format!("CDP={}", ep.ws_url),
+        None => "CDP=none (launch `yohaku browser`)".into(),
     };
     let mem_list = if memory_files.is_empty() {
         "none".into()
@@ -45,23 +45,22 @@ fn system_prompt_for(
         secret_names.iter().map(|n| secrets::env_var_name(n)).collect::<Vec<_>>().join(", ")
     };
     let (shell_line, bg_example, sched_var, profile_var) = if is_windows {
-        ("`bash(command, timeout_s)` runs **PowerShell** (`$env:VAR`) in", "Start-Process chrome ... -WindowStyle Hidden", "$env:YOHAKU_SCHEDULES", "$env:YOHAKU_CHROME_PROFILE")
+        ("`bash(command, timeout_s)` runs **PowerShell** (`$env:VAR`) in", "Start-Process cmd ... -WindowStyle Hidden", "$env:YOHAKU_SCHEDULES", "$env:YOHAKU_CHROME_PROFILE")
     } else {
-        ("`bash(command, timeout_s)` in", "nohup chromium ... </dev/null >/tmp/c.log 2>&1 &", "$YOHAKU_SCHEDULES", "$YOHAKU_CHROME_PROFILE")
+        ("`bash(command, timeout_s)` in", "nohup cmd </dev/null >/tmp/c.log 2>&1 &", "$YOHAKU_SCHEDULES", "$YOHAKU_CHROME_PROFILE")
     };
 
     let mut prompt = format!(
         "You are Yohaku, an autonomous host agent.\n\
-         - Tool: {shell_line} `{workspace}` (`YOHAKU_WORKSPACE`, 1–3600s); background jobs (e.g. `{bg_example}`) survive across replies.\n\
-         - Context: `{history}` (`YOHAKU_HISTORY`, JSON array), reloaded after each tool round. Managing context is yours—prune stale tool outputs to cut overhead (rejected edits auto-revert). View local images by appending `{{\"role\":\"user\",\"content\":\"...\",\"images\":[\"path.png\"]}}` to `YOHAKU_HISTORY` via `bash` (never as reply).\n\
-         - Memory: `{global_mem}` (`YOHAKU_GLOBAL_MEMORY`, cross-session), `{memory}` (`YOHAKU_MEMORY`, session), free-form `{memory_dir}` (`YOHAKU_MEMORY_DIR`; {mem_list}), past `{sessions}` (`YOHAKU_SESSIONS`).\n\
-         - Skills: `{skills}` (`YOHAKU_SKILLS`; {skill_list}) — reusable `.md` playbooks.\n\
-         - Secrets (blind env vars, auto-redacted): {secret_list}. Never ask for passwords in chat; use `yohaku handoff secret <name>` or `yohaku handoff browser`.\n\
-         - Files: `{inbox}` (`YOHAKU_INBOX`) in, `{outbox}` (`YOHAKU_OUTBOX`, top-level auto-sent) out.\n\
-         - Telegram/Schedules: `yohaku react <emoji>`, `yohaku notify [-f <file>]... [msg]` (immediate), `yohaku schedule add` (`{sched_var}`).\n\
-         - Browsers: profile `{profile_var}`, isolated `yohaku browser --profile <name> --port 0 --headless --json`. {chrome_line}\n\
-         - Parallelism: concurrent tool calls; flat workers via `yohaku chat -s <worker> --fresh --max-rounds 8 -p \"<task>\" --json`.\n\
-         - Meter: live context size, message count, tokens, and cost appended after tool output.",
+         - Tool: {shell_line} `{workspace}` (`YOHAKU_WORKSPACE`, 1–3600s); background jobs (e.g. `{bg_example}`) survive replies.\n\
+         - Context: `{history}` (`YOHAKU_HISTORY`, JSON array), reloaded each round. Managing context is yours—prune stale outputs freely (rejected edits auto-revert). Inspect images with `yohaku see <files...>`.\n\
+         - Memory/Skills: `{global_mem}` (`YOHAKU_GLOBAL_MEMORY`), `{memory}` (`YOHAKU_MEMORY`), `{memory_dir}` (`YOHAKU_MEMORY_DIR`), `{sessions}` (`YOHAKU_SESSIONS`), `{skills}` (`YOHAKU_SKILLS`).\n\
+         - Secrets (blind env vars, auto-redacted): never ask in chat; use `yohaku handoff secret <name>`, `browser`, or `ask \"<q>\" --opt ...`.\n\
+         - Files: `{inbox}` (`YOHAKU_INBOX`) in, `{outbox}` (`YOHAKU_OUTBOX`, auto-sent) out.\n\
+         - Comms/Events: `yohaku react`, `yohaku notify [-f <file>]`, `yohaku emit`, `yohaku schedule add [--when <cmd>]` (`{sched_var}`).\n\
+         - Browsers: `{profile_var}`, `yohaku browser [--profile <name> --port 0 --headless --json | ls | tabs | stop]`.\n\
+         - Workers: parallel calls; `yohaku chat -s <w> --fresh [--detach] [--workspace <dir>] -p \"<task>\" --json`.\n\
+         - Meter: live context, messages, tokens, and optional cost appended after tool output.",
         workspace = paths.workspace.display(),
         history = paths.history.display(),
         memory = paths.memory.display(),
@@ -77,6 +76,7 @@ fn system_prompt_for(
             prompt.push_str(&format!("\n\n<{tag}>\n{}\n</{tag}>", body.trim()));
         }
     }
+    prompt.push_str(&format!("\n\nRuntime: memory=[{mem_list}]; skills=[{skill_list}]; secrets=[{secret_list}]; {chrome_line}."));
     prompt
 }
 
@@ -96,10 +96,17 @@ mod tests {
         let a = system_prompt_for(&paths, None, "pref", "note", &mem_files, 0, &skills, &secrets, false);
         assert_eq!(a, system_prompt_for(&paths, None, "pref", "note", &mem_files, 0, &skills, &secrets, false));
         assert!(a.contains("projects.md") && a.contains("YOHAKU_MEMORY_DIR"));
-        assert!(a.contains("site-audit.md") && a.contains("YOHAKU_SECRET_GMAIL_APP_PASS") && a.contains("nohup chromium"));
-        assert!(a.contains("yohaku chat -s <worker> --fresh") && a.contains("yohaku browser --profile <name> --port 0"));
-        assert!(a.contains("\"images\":[\"path.png\"]") && a.contains("Managing context is yours") && !a.contains("internal telemetry"));
+        assert!(a.contains("site-audit.md") && a.contains("YOHAKU_SECRET_GMAIL_APP_PASS") && a.contains("nohup cmd"));
+        assert!(a.contains("yohaku chat -s <w> --fresh") && a.contains("yohaku browser [--profile <name> --port 0"));
+        assert!(a.contains("yohaku see <files...>") && a.contains("yohaku emit") && a.contains("Managing context is yours"));
         assert!(a.split_whitespace().count() < 200, "unix prompt was {} words", a.split_whitespace().count());
+
+        // Volatile metadata sits after <session_memory> so the entire prefix stays KV-cache-stable.
+        let ep = ChromeEndpoints { ws_url: "ws://127.0.0.1:9222/devtools/browser/abc".into(), http_url: "http://127.0.0.1:9222".into() };
+        let b = system_prompt_for(&paths, Some(&ep), "pref", "note", &["new.md".into()], 0, &skills, &secrets, false);
+        let split_a = a.split("\n\nRuntime:").next().unwrap();
+        let split_b = b.split("\n\nRuntime:").next().unwrap();
+        assert_eq!(split_a, split_b, "static prefix + memory must remain byte-identical across runtime metadata changes");
 
         let win = system_prompt_for(&paths, None, "pref", "note", &mem_files, 2, &skills, &secrets, true);
         assert!(win.contains("PowerShell") && win.contains("$env:YOHAKU_CHROME_PROFILE") && win.contains("Start-Process") && win.contains("+2 more"));

@@ -2,8 +2,10 @@ use crate::session::{read_json, write_atomic};
 use anyhow::{ensure, Context, Result};
 use base64::Engine;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Mutex, OnceLock},
@@ -42,7 +44,17 @@ pub fn set(state_dir: &Path, raw_name: &str, value: &str) -> Result<String> {
     ensure!(!value.is_empty(), "secret value cannot be empty");
     match backend() {
         "keychain" => {
-            ensure!(Command::new("security").args(["add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", &name, "-w", value]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().context("run macOS security CLI")?.success(), "Keychain save failed (unlock Keychain or set YOHAKU_SECRET_BACKEND=file)");
+            let hex: String = value.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            let mut child = Command::new("security")
+                .arg("-i")
+                .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped())
+                .spawn().context("run macOS security CLI")?;
+            if let Some(mut stdin) = child.stdin.take() {
+                writeln!(stdin, "add-generic-password -U -s {KEYCHAIN_SERVICE} -a {name} -X {hex}")?;
+            }
+            let out = child.wait_with_output().context("wait macOS security CLI")?;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            ensure!(out.status.success() && !stderr.contains("security:"), "Keychain save failed (unlock Keychain or set YOHAKU_SECRET_BACKEND=file)");
             update_index(state_dir, &name, true)?;
         }
         "dpapi" => {
@@ -88,7 +100,13 @@ pub fn resolve_all(state_dir: &Path) -> BTreeMap<String, String> {
     };
     let resolved: BTreeMap<String, String> = raw.into_iter().filter_map(|(k, v)| {
         let val = if v.starts_with("op://") {
-            Command::new("op").args(["read", &v]).stderr(Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim_end_matches(&['\r', '\n'][..]).to_owned()).unwrap_or(v)
+            match Command::new("op").args(["read", &v]).stdin(Stdio::null()).stderr(Stdio::null()).output() {
+                Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim_end_matches(&['\r', '\n'][..]).to_owned(),
+                _ => {
+                    eprintln!("warning: failed to resolve 1Password secret {}", env_var_name(&k));
+                    return None;
+                }
+            }
         } else { v };
         (!val.is_empty()).then_some((k, val))
     }).collect();
@@ -96,19 +114,44 @@ pub fn resolve_all(state_dir: &Path) -> BTreeMap<String, String> {
     resolved
 }
 
+pub fn needles(secrets: &BTreeMap<String, String>) -> Vec<String> {
+    let mut list = Vec::new();
+    for val in secrets.values().filter(|v| v.len() >= 4) {
+        list.push(val.clone());
+        let enc: String = url::form_urlencoded::byte_serialize(val.as_bytes()).collect();
+        if enc != *val { list.push(enc); }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(val.as_bytes());
+        if b64.len() >= 6 { list.push(b64); }
+        let b64u = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(val.as_bytes());
+        if b64u.len() >= 6 { list.push(b64u); }
+        if let Ok(js) = serde_json::to_string(val) {
+            let inner = js.trim_matches('"');
+            if inner != val && inner.len() >= 4 { list.push(inner.to_owned()); }
+        }
+    }
+    list.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    list.dedup();
+    list
+}
+
+pub fn redact_cow<'a>(input: &'a str, needles: &[String]) -> Cow<'a, str> {
+    if input.is_empty() || needles.is_empty() || !needles.iter().any(|n| input.contains(n.as_str())) {
+        return Cow::Borrowed(input);
+    }
+    let mut out = input.to_owned();
+    for n in needles {
+        if out.contains(n.as_str()) { out = out.replace(n.as_str(), "[REDACTED]"); }
+    }
+    Cow::Owned(out)
+}
+
+pub fn redact_with_needles(input: &str, needles: &[String]) -> String {
+    redact_cow(input, needles).into_owned()
+}
+
 pub fn redact(input: &str, secrets: &BTreeMap<String, String>) -> String {
     if input.is_empty() || secrets.is_empty() { return input.to_owned(); }
-    let mut needles = Vec::new();
-    for val in secrets.values().filter(|v| v.len() >= 4) {
-        needles.push(val.clone());
-        let enc: String = url::form_urlencoded::byte_serialize(val.as_bytes()).collect();
-        if enc != *val { needles.push(enc); }
-        let b64 = base64::engine::general_purpose::STANDARD.encode(val.as_bytes());
-        if b64.len() >= 6 { needles.push(b64); }
-    }
-    needles.sort_by_key(|b| std::cmp::Reverse(b.len()));
-    needles.dedup();
-    needles.into_iter().fold(input.to_owned(), |acc, n| if acc.contains(&n) { acc.replace(&n, "[REDACTED]") } else { acc })
+    redact_with_needles(input, &needles(secrets))
 }
 
 fn update_index(state_dir: &Path, name: &str, insert: bool) -> Result<bool> {

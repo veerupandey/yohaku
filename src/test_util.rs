@@ -19,7 +19,10 @@ impl AsRef<Path> for TempDir { fn as_ref(&self) -> &Path { &self.0 } }
 impl Drop for TempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
 pub(crate) fn mock_provider(url: impl Into<String>, model: &str) -> crate::model::ProviderConfig {
-    crate::model::ProviderConfig { protocol: crate::model::Protocol::OpenAiCompat, url: url.into(), api_key: String::new(), model: model.into(), effort: None }
+    crate::model::ProviderConfig {
+        protocol: crate::model::Protocol::OpenAiCompat, url: url.into(), api_key: String::new(),
+        model: model.into(), effort: None, context_window: None, pricing: crate::session::Pricing::default(),
+    }
 }
 
 pub(crate) fn spawn_mock_http(handler: impl Fn(usize, Value) -> (u16, Value) + Send + Sync + 'static) -> String {

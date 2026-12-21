@@ -120,3 +120,87 @@ fn deliver_proactive_suppresses_silent_sentinels_only() {
         assert!(!api::is_silent_reply(real), "must not suppress real reply: {real:?}");
     }
 }
+
+#[test]
+fn telegram_persists_owner_and_preferences_across_restart() {
+    let dir = TempDir::new("yh-tg-persist");
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1", "m"), AgentOptions::default(), "tok".into()));
+    let bot1 = TelegramBot::new("T".into(), None, dir.to_path_buf(), shared.clone()).unwrap();
+    assert_eq!(bot1.authorize(&json!({"from": {"id": 77, "is_bot": false}, "chat": {"id": 77, "type": "private"}})), Some(77));
+    *bot1.active_session.lock().unwrap() = "work".into();
+    *bot1.model_override.lock().unwrap() = Some("fast@low".into());
+    bot1.persist_state().unwrap();
+
+    let bot2 = TelegramBot::new("T".into(), None, dir.to_path_buf(), shared.clone()).unwrap();
+    assert_eq!(bot2.authorize(&json!({"from": {"id": 999, "is_bot": false}, "chat": {"id": 999, "type": "private"}})), None);
+    assert_eq!(bot2.authorize(&json!({"from": {"id": 77, "is_bot": false}, "chat": {"id": 77, "type": "private"}})), Some(77));
+    assert_eq!(bot2.active_session.lock().unwrap().as_str(), "work");
+    assert_eq!(bot2.model_override.lock().unwrap().as_deref(), Some("fast@low"));
+
+    // Corrupt telegram.json must fail closed instead of reverting to unpaired.
+    fs::write(dir.join("telegram.json"), "{corrupt json").unwrap();
+    assert!(TelegramBot::new("T".into(), None, dir.to_path_buf(), shared).is_err());
+}
+
+#[test]
+fn telegram_inline_ask_callback_is_owner_gated_and_single_use() {
+    use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener};
+
+    let llm_url = spawn_mock_http(|_, req| {
+        let ok = serde_json::to_string(&req).unwrap().contains("Choice: Ship");
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": if ok { "ASK_RESUMED" } else { "NO_CHOICE" }}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}))
+    });
+    let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+    let m2 = methods.clone();
+    let tg_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let tg_port = tg_l.local_addr().unwrap().port();
+    thread::spawn(move || for mut st in tg_l.incoming().flatten() {
+        let mut r = BufReader::new(st.try_clone().unwrap());
+        let (mut first, mut l, mut cl) = (String::new(), String::new(), 0usize);
+        let _ = r.read_line(&mut first);
+        while r.read_line(&mut l).unwrap_or(0) > 0 && !l.trim().is_empty() {
+            if let Some((k, v)) = l.trim().split_once(':') { if k.eq_ignore_ascii_case("content-length") { cl = v.trim().parse().unwrap_or(0); } }
+            l.clear();
+        }
+        let _ = r.read_exact(&mut vec![0u8; cl]);
+        if let Some(m) = first.split_whitespace().nth(1).and_then(|u| u.rsplit('/').next()) { m2.lock().unwrap().push(m.to_owned()); }
+        let ok = br#"{"ok":true,"result":{"message_id":55}}"#;
+        let _ = st.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", ok.len()).as_bytes());
+        let _ = st.write_all(ok);
+    });
+
+    let dir = TempDir::new("yh-tg-ask");
+    fs::create_dir_all(&dir).unwrap();
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(llm_url, "mock"), AgentOptions::default(), "tok".into()));
+    shared.set_telegram_auth(format!("http://127.0.0.1:{tg_port}"), "T".into());
+    shared.set_telegram_target("s-ask", 42, 1);
+
+    let bot = Arc::new(TelegramBot {
+        token: "T".into(), api_base: format!("http://127.0.0.1:{tg_port}"), state_dir: dir.to_path_buf(),
+        shared: shared.clone(), owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s-ask".into()),
+        model_override: Mutex::new(None), session_queues: Mutex::new(HashMap::new()),
+    });
+    let res = shared.start_ask("s-ask", "Publish release?".into(), vec!["Ship".into(), "Hold".into()], Some(60)).unwrap();
+    assert_eq!(res["status"], "pending");
+    assert_eq!(res["channel"], "telegram");
+    let ask_id = res["id"].as_str().unwrap().to_owned();
+
+    // Unauthorized user click, wrong message_id, and out-of-range index must NOT burn the pending ask.
+    bot.dispatch_callback(json!({"id": "cb0", "from": {"id": 999}, "message": {"chat": {"id": 42}, "message_id": 55}, "data": format!("ask:{ask_id}:0")}));
+    assert!(shared.resolve_pending_ask(&ask_id, 99, Some(42), Some(55)).is_err());
+    assert!(shared.resolve_pending_ask(&ask_id, 0, Some(42), Some(999)).is_err());
+    thread::sleep(Duration::from_millis(50));
+
+    // Owner click on matching message answers once, edits message, and wakes the session.
+    bot.dispatch_callback(json!({"id": "cb1", "from": {"id": 42}, "message": {"chat": {"id": 42}, "message_id": 55}, "data": format!("ask:{ask_id}:0")}));
+    let last = SessionPaths::from_root(&dir, "s-ask").last_turn_path();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !last.is_file() && std::time::Instant::now() < deadline { thread::sleep(Duration::from_millis(25)); }
+    let saved: Value = session::read_json(&last).unwrap();
+    assert_eq!(saved["reply"], "ASK_RESUMED");
+
+    // Second click must fail because ask is single-use.
+    assert!(shared.resolve_pending_ask(&ask_id, 0, Some(42), Some(55)).is_err());
+    let called = methods.lock().unwrap();
+    assert!(called.iter().any(|m| m == "answerCallbackQuery") && called.iter().any(|m| m == "editMessageText"));
+}

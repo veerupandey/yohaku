@@ -41,7 +41,7 @@ cp target/release/yohaku ~/.local/bin/yohaku
 | `gemini` | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), `GEMINI_MODEL` (or `YOHAKU_MODEL_NAME`) |
 | `openai_compat` | `OPENAI_BASE_URL`, `OPENAI_MODEL` (or `YOHAKU_MODEL_NAME`), optional `OPENAI_API_KEY` |
 
-Optional model env vars: `YOHAKU_REASONING_EFFORT` (`low`, `medium`, `high`, `max`, `default`), `YOHAKU_CONTEXT_WINDOW`, `YOHAKU_MAX_OUTPUT_TOKENS`, `YOHAKU_NO_STREAM=1`, `YOHAKU_ATIF_PATH`.
+Optional model env vars: `YOHAKU_REASONING_EFFORT` (`low`, `medium`, `high`, `max`, `default`), `YOHAKU_CONTEXT_WINDOW`, `YOHAKU_MAX_OUTPUT_TOKENS`, `YOHAKU_NO_STREAM=1`, `YOHAKU_ATIF_PATH`, and optional per-profile `[meter]` pricing (`YOHAKU_PRICE_IN`, `YOHAKU_PRICE_CACHED`, `YOHAKU_PRICE_OUT`, `YOHAKU_LONG_CTX_THRESHOLD`, `YOHAKU_LONG_CTX_MULT`).
 
 **Multi-provider profiles & live switching:** store additional `.env` files in `~/.config/yohaku/providers/<name>.env`, then switch per-run or live in Telegram:
 
@@ -57,11 +57,14 @@ In Telegram: `/model` (show active), `/model <provider[:model]> [effort]`, `/mod
 ```sh
 yohaku browser [url]                                        # Launch persistent signed-in Yohaku Chrome (CDP port 9222)
 yohaku browser --profile worker-1 --port 0 --headless --json # Isolated parallel browser instance
+yohaku browser ls [--json]                                  # List live Yohaku-managed browsers
+yohaku browser tabs [--profile worker-1] [--json]           # List open page tabs via CDP
+yohaku browser stop <profile> | --all                       # Gracefully close managed Chrome via CDP Browser.close
 ```
 
-## Blind Secrets & 1-Time Handoffs
+## Blind Secrets, 1-Time Handoffs & Human Decisions
 
-Passwords never touch Telegram or LLM APIs. Values live in macOS Keychain, Windows DPAPI, 1Password (`op://`), or a `chmod 600` vault, are injected as `YOHAKU_SECRET_*`, and are automatically redacted from tool outputs.
+Passwords never touch Telegram or LLM APIs. Values live in macOS Keychain (saved via stdin), Windows DPAPI, 1Password (`op://`, fail-closed), or a `chmod 600` vault, are injected as `YOHAKU_SECRET_*`, and are automatically redacted across chunk boundaries from tool outputs. Provider API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`) are stripped from spawned shells by default (set `YOHAKU_EXPOSE_PROVIDER_KEYS=1` to opt in). Handoff tunnels start lazily on demand and idle-reap automatically.
 
 ```sh
 yohaku secret set store_api_key     # Hidden prompt -> OS keychain / vault
@@ -69,6 +72,7 @@ yohaku secret list                  # Lists YOHAKU_SECRET_* names only (never va
 yohaku secret delete store_api_key  # Remove stored secret
 yohaku handoff secret store_api_key # 1-time mobile link (auto-resumes session on save)
 yohaku handoff browser [filter]     # 1-time live browser view (click/drag/scroll/select picker/tab switcher; auto-resumes on Done — Hand Back)
+yohaku handoff ask "Publish v0.5?" --opt Ship --opt Hold  # Non-blocking Telegram inline buttons (zero tunnel) or 1-time web link; wakes session via events/
 ```
 
 ## Always-On Background Service
@@ -82,25 +86,29 @@ yohaku service stop       # Stop the background service
 yohaku service uninstall  # Remove the background service
 ```
 
-## Proactive Schedules & Telegram Helpers
+## Proactive Schedules, Events & Telegram Helpers
 
 ```sh
 yohaku schedule add --in 2h "Check kageha.ca uptime and inbox alerts"
-yohaku schedule add --every 24h "Audit bareandfair.ca storefront pages and send a summary"
+yohaku schedule add --every 15m --when "./check-inbox.sh" "Process new messages"   # Zero-token gate (exit 0 wakes, exit 1 silent)
 yohaku schedule list
 yohaku schedule remove <id>
-yohaku notify "Finished auditing kageha.ca, starting bareandfair.ca..."   # Mid-task Telegram progress ping
-yohaku notify -f report.pdf "Audit PDF attached"                          # Immediate file/media push (repeatable -f)
-yohaku react "🔥"                               # Native emoji reaction on latest message
+yohaku emit -s research --from ci "Build #42 failed" [-f build.log]                # Durable event spool (steers active or wakes idle session)
+yohaku see screenshot.png [--note "Check header alignment"]                        # Snapshot & attach local image(s) at tool boundary
+yohaku notify "Finished auditing kageha.ca, starting bareandfair.ca..."            # Mid-task Telegram progress ping
+yohaku notify -f report.pdf "Audit PDF attached"                                   # Immediate file/media push (repeatable -f)
+yohaku react "🔥"                                                                  # Native emoji reaction on latest message
 ```
 
-## Parallel Subagents, Isolated Browsers & Stop Control
+## Parallel Detached Subagents, Observability & Stop Control
 
 ```sh
 yohaku chat -s worker-1 --fresh --max-rounds 8 -p "Audit kageha.ca" --json
-yohaku browser --profile worker-1 --port 0 --headless --json
-yohaku stop worker-1          # Stops session + any child subagents it spawned
-yohaku stop --all             # Stops all currently running sessions
+yohaku chat -s worker-1 --fresh --detach --workspace ./worktree-a -p "Run migration"
+yohaku status [-s worker-1] [--json]       # Live active turns, turn-state, and last-turn result
+yohaku tail [-s worker-1] [-n 30]          # Recent daemon round/tool/event log
+yohaku stop worker-1                       # Stops session + any child subagents it spawned (including detached)
+yohaku stop --all                          # Stops all currently running sessions
 ```
 
 ## Autonomous Memory & Self-Learning
@@ -136,3 +144,6 @@ Each session lives in `~/.local/share/yohaku/sessions/<session>/` (`%LOCALAPPDAT
 | `../chrome-profile/` | `YOHAKU_CHROME_PROFILE` | Persistent signed-in Chrome profile |
 | `inbox/` | `YOHAKU_INBOX` | Incoming Telegram/CLI attachments |
 | `outbox/` | `YOHAKU_OUTBOX` | Files placed here are delivered automatically with your reply (transparent PNGs send as lossless documents on Telegram to preserve alpha) |
+| `runs/<call-id>/` | `YOHAKU_RUN_DIR` | Immutable per-call redacted `stdout`, `stderr`, `meta.json`, and `observe.json` artifacts |
+| `media/` | — | Content-addressed immutable image snapshots recorded via `yohaku see` |
+| `events/` | — | Durable per-session wake event spool (`yohaku emit`, `handoff ask`, schedules) |

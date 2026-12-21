@@ -3,9 +3,10 @@ use crate::{
     daemon::Shared,
     model::{ModelClient, ProviderConfig},
     secrets,
-    session::{ceil_char_boundary, env_parse, env_str, floor_char_boundary, list_sessions, now_ms, read_json, sanitize_session_id, write_atomic, Meter, SessionPaths},
+    session::{ceil_char_boundary, env_parse, env_str, floor_char_boundary, list_sessions, now_ms, sanitize_session_id, write_atomic, Meter, SessionPaths},
 };
 use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -64,16 +65,20 @@ pub fn load_bounded_memory(path: &Path, max_bytes: usize, secret_map: &BTreeMap<
 }
 
 pub fn redact_history_value(messages: &mut [Value], secret_map: &BTreeMap<String, String>) {
-    if secret_map.is_empty() { return; }
-    fn walk(v: &mut Value, s: &BTreeMap<String, String>) {
+    if !secret_map.is_empty() { redact_history_with_needles(messages, &secrets::needles(secret_map)); }
+}
+
+pub fn redact_history_with_needles(messages: &mut [Value], needles: &[String]) {
+    if needles.is_empty() { return; }
+    fn walk(v: &mut Value, needles: &[String]) {
         match v {
-            Value::String(t) if !t.starts_with("data:image/") => { let r = secrets::redact(t, s); if r != *t { *t = r; } }
-            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, s)),
-            Value::Object(m) => for (k, x) in m.iter_mut() { if k != "images" { walk(x, s); } },
+            Value::String(t) if !t.starts_with("data:image/") => if let std::borrow::Cow::Owned(r) = secrets::redact_cow(t, needles) { *t = r; },
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, needles)),
+            Value::Object(m) => for (k, x) in m.iter_mut() { if k != "images" { walk(x, needles); } },
             _ => {}
         }
     }
-    messages.iter_mut().for_each(|m| walk(m, secret_map));
+    messages.iter_mut().for_each(|m| walk(m, needles));
 }
 
 /// Emergency overflow recovery: archives redacted raw history on disk and trims older turns
@@ -118,20 +123,31 @@ fn find_split(history: &[Value], keep_chars: usize) -> Option<usize> {
 
 // ---- Idle & manual autonomous consolidation ----
 
-fn load_cursors(state_dir: &Path) -> BTreeMap<String, u64> { read_json(&state_dir.join("memory-state.json")).unwrap_or_default() }
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ConsolidateState { #[serde(default)] cursors: BTreeMap<String, u64>, #[serde(default)] backoff: BTreeMap<String, (u32, u64)> }
+
+fn load_state(state_dir: &Path) -> ConsolidateState {
+    let Some(val) = fs::read_to_string(state_dir.join("memory-state.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return ConsolidateState::default(); };
+    if val.get("cursors").is_some() { serde_json::from_value(val).unwrap_or_default() }
+    else { ConsolidateState { cursors: serde_json::from_value(val).unwrap_or_default(), backoff: BTreeMap::new() } }
+}
+
+fn save_state(state_dir: &Path, state: &ConsolidateState) -> Result<()> { write_atomic(&state_dir.join("memory-state.json"), &serde_json::to_vec_pretty(state)?, false) }
 
 pub fn find_eligible_sessions(state_dir: &Path, active: &[String], idle_s: u64, min_turns: u64, current_ms: u64) -> Vec<String> {
     let busy: HashSet<&str> = active.iter().map(String::as_str).collect();
-    let cursors = load_cursors(state_dir);
+    let state = load_state(state_dir);
     list_sessions(state_dir).unwrap_or_default().into_iter().filter(|sid| {
         if busy.contains(sid.as_str()) { return false; }
+        if idle_s > 0 && state.backoff.get(sid).is_some_and(|&(_, next_ms)| current_ms < next_ms) { return false; }
         let p = SessionPaths::from_root(state_dir, sid);
+        if idle_s > 0 {
+            let mtime = fs::metadata(&p.history).and_then(|m| m.modified()).ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(current_ms, |d| d.as_millis() as u64);
+            if current_ms.saturating_sub(mtime) < idle_s * 1000 { return false; }
+        }
         let turns = p.load_meter().turns;
-        if turns == 0 || turns < cursors.get(sid).copied().unwrap_or(0).saturating_add(min_turns) { return false; }
-        if idle_s == 0 { return true; }
-        let mtime = fs::metadata(&p.history).and_then(|m| m.modified()).ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(current_ms, |d| d.as_millis() as u64);
-        current_ms.saturating_sub(mtime) >= idle_s * 1000
+        turns > 0 && turns >= state.cursors.get(sid).copied().unwrap_or(0).saturating_add(min_turns)
     }).collect()
 }
 
@@ -150,7 +166,7 @@ pub fn consolidate(state_dir: &Path, base_provider: &ProviderConfig, base_option
 
     // Capture pre-review turn counts so concurrent turns during consolidation are never skipped.
     let pre_turns: Vec<(String, u64)> = targets.iter().map(|s| (s.clone(), SessionPaths::from_root(state_dir, s).load_meter().turns.max(1))).collect();
-    let ctx_win = context_window_for_model(&base_provider.model);
+    let ctx_win = base_provider.context_window.unwrap_or_else(|| context_window_for_model(&base_provider.model));
     let mut provider = base_provider.clone();
     if let Some(m) = env_str("YOHAKU_MEMORY_MODEL") { provider.model = m; }
     let mut opts = base_options.clone();
@@ -186,8 +202,23 @@ pub fn consolidate(state_dir: &Path, base_provider: &ProviderConfig, base_option
         lines.join("\n")
     );
 
-    let out = agent::run_turn(&ModelClient::new(provider)?, &worker, &opts, &prompt, &[], &Arc::new(AtomicBool::new(false)), |_| {})?;
-    let secret_map = secrets::resolve_all(state_dir);
+    let out = match agent::run_turn(&ModelClient::new(provider)?, &worker, &opts, &prompt, &[], &Arc::new(AtomicBool::new(false)), |_| {}) {
+        Ok(o) => o,
+        Err(err) => {
+            if trigger == "idle" {
+                let mut st = load_state(state_dir);
+                let now = now_ms();
+                for (sid, _) in &pre_turns {
+                    let count = st.backoff.get(sid).map_or(0, |&(c, _)| c).saturating_add(1);
+                    let delay_ms = ((120u64 << count.min(5)).min(3600)) * 1000;
+                    st.backoff.insert(sid.clone(), (count, now.saturating_add(delay_ms)));
+                }
+                let _ = save_state(state_dir, &st);
+            }
+            return Err(err);
+        }
+    };
+    let secret_needles = secrets::needles(&secrets::resolve_all(state_dir));
     for (sid, staged, before_hash, before_bytes) in staged_prunes {
         let new_raw = fs::read(&staged).ok();
         let _ = fs::remove_file(&staged);
@@ -198,7 +229,7 @@ pub fn consolidate(state_dir: &Path, base_provider: &ProviderConfig, base_option
             .flat_map(|m| m["tool_calls"].as_array().into_iter().flatten()).filter_map(|c| c["id"].as_str().map(str::to_owned)).collect();
         msgs.retain(|m| m["role"].as_str() != Some("tool") || m["tool_call_id"].as_str().is_some_and(|id| valid_ids.contains(id)));
         let mut msgs = agent::repair_orphaned_tool_calls(msgs);
-        redact_history_value(&mut msgs, &secret_map);
+        redact_history_with_needles(&mut msgs, &secret_needles);
         let Ok(pruned_bytes) = serde_json::to_vec_pretty(&msgs) else { continue };
 
         let lock_arc = shared.map(|s| s.session_lock(&sid));
@@ -208,7 +239,7 @@ pub fn consolidate(state_dir: &Path, base_provider: &ProviderConfig, base_option
         if fnv1a_64(&cur_raw) != before_hash { continue; }
         let archive = p.session_dir.join(format!("history.archive.{}.json", now_ms()));
         if let Ok(mut orig) = serde_json::from_slice::<Vec<Value>>(&cur_raw) {
-            redact_history_value(&mut orig, &secret_map);
+            redact_history_with_needles(&mut orig, &secret_needles);
             let _ = write_atomic(&archive, &serde_json::to_vec_pretty(&orig).unwrap_or(cur_raw), false);
         }
         write_atomic(&p.history, &pruned_bytes, false)?;
@@ -220,9 +251,12 @@ pub fn consolidate(state_dir: &Path, base_provider: &ProviderConfig, base_option
         p.save_meter(&meter)?;
     }
 
-    let mut cursors = load_cursors(state_dir);
-    for (sid, turns) in pre_turns { cursors.insert(sid, turns); }
-    write_atomic(&state_dir.join("memory-state.json"), &serde_json::to_vec_pretty(&cursors)?, false)?;
+    let mut state = load_state(state_dir);
+    for (sid, turns) in pre_turns {
+        state.cursors.insert(sid.clone(), turns);
+        state.backoff.remove(&sid);
+    }
+    save_state(state_dir, &state)?;
     Ok(out.reply)
 }
 

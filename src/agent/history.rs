@@ -1,36 +1,51 @@
 use crate::{
-    memory,
-    session::{Meter, SessionPaths},
+    bash, memory, model, secrets,
+    session::{floor_char_boundary, now_ms, read_json, write_atomic, Meter, SessionPaths},
 };
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fs,
+    path::{Path, PathBuf},
 };
 
-pub fn repair_orphaned_tool_calls(history: Vec<Value>) -> Vec<Value> {
-    let answered: HashSet<String> = history
-        .iter()
-        .filter(|m| m["role"].as_str() == Some("tool"))
-        .filter_map(|m| m["tool_call_id"].as_str().map(str::to_owned))
-        .collect();
+pub fn repair_orphaned_tool_calls(history: Vec<Value>) -> Vec<Value> { repair_orphaned_tool_calls_inner(None, history) }
+pub fn repair_orphaned_tool_calls_with_runs(paths: &SessionPaths, history: Vec<Value>) -> Vec<Value> { repair_orphaned_tool_calls_inner(Some(paths), history) }
+
+fn repair_orphaned_tool_calls_inner(paths: Option<&SessionPaths>, history: Vec<Value>) -> Vec<Value> {
+    let answered: HashSet<String> = history.iter().filter(|m| m["role"].as_str() == Some("tool"))
+        .filter_map(|m| m["tool_call_id"].as_str().map(str::to_owned)).collect();
     let mut repaired = Vec::with_capacity(history.len());
     for msg in history {
         let missing: Vec<String> = if msg["role"].as_str() == Some("assistant") {
-            msg["tool_calls"].as_array().into_iter().flatten()
-                .filter_map(|c| c["id"].as_str())
-                .filter(|id| !answered.contains(*id))
-                .map(str::to_owned)
-                .collect()
-        } else {
-            Vec::new()
-        };
+            msg["tool_calls"].as_array().into_iter().flatten().filter_map(|c| c["id"].as_str())
+                .filter(|id| !answered.contains(*id)).map(str::to_owned).collect()
+        } else { Vec::new() };
         repaired.push(msg);
         for id in missing {
-            repaired.push(json!({"role": "tool", "tool_call_id": id, "content": "{\"error\":\"interrupted before tool completed (daemon restarted)\"}"}));
+            let content = paths.and_then(|p| recover_call_receipt(p, &id)).unwrap_or_else(|| {
+                "{\"error\":\"interrupted before tool completed (uncertain side effects; inspect workspace before retrying)\"}".into()
+            });
+            repaired.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
         }
     }
     repaired
+}
+
+fn recover_call_receipt(paths: &SessionPaths, call_id: &str) -> Option<String> {
+    let dir = bash::run_dir_for(paths, call_id);
+    let meta: Value = read_json(&dir.join("meta.json"))?;
+    meta.get("completed_at_ms")?.as_u64()?;
+    let read_head = |name: &str| fs::read_to_string(dir.join(name)).ok().map(|s| {
+        if s.len() > 4096 { format!("{}... [see {}]", &s[..floor_char_boundary(&s, 4096)], dir.join(name).display()) } else { s }
+    }).unwrap_or_default();
+    let output = match (read_head("stdout"), read_head("stderr")) {
+        (o, e) if !o.is_empty() && !e.is_empty() => format!("{o}\n[stderr]\n{e}"),
+        (_, e) if !e.is_empty() => format!("[stderr]\n{e}"),
+        (o, _) => o,
+    };
+    Some(json!({"recovered_from_run": true, "exit_code": meta["exit_code"], "timed_out": meta["timed_out"], "cancelled": meta["cancelled"], "duration_ms": meta["duration_ms"], "output": output, "stdout_path": meta["stdout_path"], "stderr_path": meta["stderr_path"]}).to_string())
 }
 
 pub(super) fn attach_in_turn_reasoning(history: &[Value], reasoning: &HashMap<String, Vec<Value>>) -> Option<Vec<Value>> {
@@ -47,7 +62,7 @@ pub(super) fn attach_in_turn_reasoning(history: &[Value], reasoning: &HashMap<St
 #[allow(clippy::too_many_arguments)]
 pub(super) fn adopt_history_edit(
     paths: &SessionPaths, history: &mut Vec<Value>, saved_hash: u64, before_bytes: usize, before_len: usize,
-    in_flight: Value, results: &[(String, String)], secret_map: &BTreeMap<String, String>,
+    in_flight: Value, results: &[(String, String)], secret_needles: &[String],
     edited_pending: &mut bool, meter: &mut Meter,
 ) -> (Option<String>, Vec<Value>) {
     let Ok(raw) = fs::read(&paths.history) else { return (None, Vec::new()); };
@@ -57,7 +72,7 @@ pub(super) fn adopt_history_edit(
         .and_then(|v| if v.iter().all(|m| m.is_object() && m["role"].as_str().is_some()) { Ok(v) } else { Err("expected JSON array of role objects".into()) });
     match parsed {
         Ok(mut reloaded) => {
-            memory::redact_history_value(&mut reloaded, secret_map);
+            memory::redact_history_with_needles(&mut reloaded, secret_needles);
             let after_bytes = serde_json::to_vec_pretty(&reloaded).map(|b| b.len()).unwrap_or(raw.len());
             let ids: HashSet<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
             let edited_len = reloaded.len();
@@ -81,4 +96,65 @@ pub(super) fn adopt_history_edit(
             (Some(format!("[harness] history.json edit was invalid ({err}); kept previous history.")), Vec::new())
         }
     }
+}
+
+pub fn record_observation(paths: &SessionPaths, files: &[PathBuf], note: Option<&str>, run_dir: Option<&Path>) -> Result<Value> {
+    ensure!(!files.is_empty(), "provide at least one image path");
+    paths.ensure_dirs()?;
+    let (mut media_paths, mut sources) = (Vec::with_capacity(files.len()), Vec::with_capacity(files.len()));
+    for p in files {
+        let meta = fs::metadata(p).with_context(|| format!("stat {}", p.display()))?;
+        ensure!(meta.is_file(), "not a file: {}", p.display());
+        ensure!(meta.len() as usize <= model::MAX_INLINE_IMAGE_BYTES, "{} exceeds {} MB limit", p.display(), model::MAX_INLINE_IMAGE_BYTES / (1024 * 1024));
+        let bytes = fs::read(p).with_context(|| format!("read {}", p.display()))?;
+        let (_, ext) = model::detect_image_mime_ext(&bytes, &p.to_string_lossy(), "").with_context(|| format!("unsupported image format: {}", p.display()))?;
+        let dest = paths.media.join(format!("{:016x}-{}.{ext}", memory::fnv1a_64(&bytes), bytes.len()));
+        if !dest.is_file() { write_atomic(&dest, &bytes, true)?; }
+        media_paths.push(dest.display().to_string());
+        sources.push(p.display().to_string());
+    }
+    let clean_note = note.map(str::trim).filter(|s| !s.is_empty())
+        .map(|s| secrets::redact(s, &secrets::resolve_all(&paths.root))).unwrap_or_default();
+    let manifest_name = format!("observe-{}-{}.json", now_ms(), &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let manifest_path = match run_dir {
+        Some(dir) => { fs::create_dir_all(dir)?; dir.join(manifest_name) }
+        None => paths.runs.join(manifest_name),
+    };
+    let entry = json!({"note": clean_note, "media": media_paths, "sources": sources});
+    write_atomic(&manifest_path, &serde_json::to_vec_pretty(&entry)?, true)?;
+    Ok(json!({"observed": sources, "media": media_paths}))
+}
+
+fn sorted_observe_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = rd.filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| (n == "observe.json" || n.starts_with("observe-")) && n.ends_with(".json")))
+        .collect();
+    files.sort();
+    files
+}
+
+pub(super) fn drain_observations(paths: &SessionPaths, call_ids: &[String]) -> Vec<Value> {
+    let mut manifests = Vec::new();
+    for id in call_ids {
+        manifests.extend(sorted_observe_files(&bash::run_dir_for(paths, id)));
+    }
+    manifests.extend(sorted_observe_files(&paths.runs));
+    let mut out = Vec::new();
+    for path in manifests {
+        let Some(val) = read_json::<Value>(&path) else { let _ = fs::remove_file(&path); continue; };
+        let _ = fs::remove_file(&path);
+        let entries: Vec<Value> = match val { Value::Array(a) => a, other => vec![other] };
+        for entry in entries {
+            let media: Vec<Value> = entry["media"].as_array().into_iter().flatten().cloned().collect();
+            if media.is_empty() { continue; }
+            let note = entry["note"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| {
+                let srcs: Vec<&str> = entry["sources"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                format!("[Observed image(s): {}]", srcs.join(", "))
+            });
+            out.push(json!({"role": "user", "content": note, "images": media}));
+        }
+    }
+    out
 }

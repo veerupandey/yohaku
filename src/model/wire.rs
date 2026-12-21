@@ -2,9 +2,9 @@ use crate::session::env_str;
 use anyhow::{bail, ensure, Context, Result};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, io::BufRead, path::Path};
+use std::{borrow::Cow, collections::{BTreeMap, HashMap}, fs, io::BufRead, path::Path};
 
-const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
     let (mut line, mut content, mut reasoning_content) = (String::new(), String::new(), String::new());
@@ -72,36 +72,55 @@ pub(super) fn bash_schema() -> Value { json!({"type": "object", "properties": {"
 pub(super) fn str_or_uuid(v: &Value) -> String { v.as_str().map_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple()), str::to_owned) }
 pub(super) fn parse_json_str(s: Option<&str>) -> Value { s.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_else(|| json!({})) }
 
-pub fn strip_images_from_history(history: &mut [Value]) -> usize {
+fn strip_images(history: &mut [Value], only_latest: bool) -> usize {
     let mut removed = 0;
-    for obj in history.iter_mut().filter_map(Value::as_object_mut) {
-        if let Some(n) = obj.get("images").and_then(Value::as_array).map(Vec::len).filter(|&n| n > 0) {
-            obj.remove("images");
-            removed += n;
-            append_msg_note(obj, "[harness: removed image attachment rejected by API]");
-        }
+    for idx in (0..history.len()).rev() {
+        let Some(obj) = history[idx].as_object_mut() else { continue };
+        let Some(n) = obj.get("images").and_then(Value::as_array).map(Vec::len).filter(|&n| n > 0) else { continue };
+        obj.remove("images");
+        append_msg_note(obj, "[harness: removed image attachment rejected by API]");
+        removed += n;
+        if only_latest { break; }
     }
     removed
 }
+
+pub fn strip_latest_images_from_history(history: &mut [Value]) -> usize { strip_images(history, true) }
+pub fn strip_images_from_history(history: &mut [Value]) -> usize { strip_images(history, false) }
 
 fn append_msg_note(obj: &mut serde_json::Map<String, Value>, note: &str) {
     let prev = obj.get("content").and_then(Value::as_str).unwrap_or("");
     obj.insert("content".into(), json!(if prev.is_empty() { note.to_owned() } else { format!("{prev}\n{note}") }));
 }
 
-pub(super) fn resolve_images_for_request(history: &[Value], workspace: Option<&Path>) -> Vec<Value> {
-    history.iter().map(|msg| {
+pub(super) fn resolve_images_for_request<'a>(history: &'a [Value], workspace: Option<&Path>, mut cache: Option<&mut HashMap<String, String>>) -> Cow<'a, [Value]> {
+    if !history.iter().any(|m| m.get("images").and_then(Value::as_array).is_some_and(|a| !a.is_empty())) {
+        return Cow::Borrowed(history);
+    }
+    Cow::Owned(history.iter().map(|msg| {
         let Some(imgs) = msg.get("images").and_then(Value::as_array).filter(|a| !a.is_empty()) else { return msg.clone(); };
         let (mut resolved, mut warns) = (Vec::with_capacity(imgs.len()), Vec::new());
         for raw in imgs.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             if raw.starts_with("data:") || raw.starts_with("http://") || raw.starts_with("https://") { resolved.push(json!(raw)); continue; }
             let p = Path::new(raw);
             let full = if p.is_absolute() { p.to_path_buf() } else { workspace.map_or_else(|| p.to_path_buf(), |ws| ws.join(p)) };
-            match fs::metadata(&full).map_err(|e| format!("not readable ({e})"))
+            let meta_res = fs::metadata(&full);
+            let cache_key = cache.is_some().then(|| meta_res.as_ref().ok().map(|m| {
+                let mt = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+                format!("{}|{}|{mt}", full.display(), m.len())
+            })).flatten();
+            if let Some(hit) = cache_key.as_deref().and_then(|k| cache.as_deref().and_then(|c| c.get(k))) {
+                resolved.push(json!(hit));
+                continue;
+            }
+            match meta_res.map_err(|e| format!("not readable ({e})"))
                 .and_then(|m| if m.len() as usize > MAX_INLINE_IMAGE_BYTES { Err(format!("exceeds {} MB", MAX_INLINE_IMAGE_BYTES / (1024 * 1024))) } else { fs::read(&full).map_err(|e| format!("read failed ({e})")) })
                 .and_then(|b| encode_image_bytes(&b, &full.to_string_lossy(), "").ok_or_else(|| "unsupported format".into()))
             {
-                Ok(url) => resolved.push(json!(url)),
+                Ok(url) => {
+                    if let (Some(c), Some(k)) = (cache.as_deref_mut(), cache_key) { c.insert(k, url.clone()); }
+                    resolved.push(json!(url));
+                }
                 Err(e) => warns.push(format!("[harness: skipped image '{raw}': {e}]")),
             }
         }
@@ -111,18 +130,22 @@ pub(super) fn resolve_images_for_request(history: &[Value], workspace: Option<&P
             if !warns.is_empty() { append_msg_note(obj, &warns.join("\n")); }
         }
         cloned
-    }).collect()
+    }).collect())
+}
+
+pub fn detect_image_mime_ext(bytes: &[u8], name: &str, mime_hint: &str) -> Option<(&'static str, &'static str)> {
+    let lower = name.to_ascii_lowercase();
+    if bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47]) { Some(("image/png", "png")) }
+    else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { Some(("image/jpeg", "jpg")) }
+    else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") || mime_hint.eq_ignore_ascii_case("image/gif") || lower.ends_with(".gif") { Some(("image/gif", "gif")) }
+    else if (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP") || mime_hint.eq_ignore_ascii_case("image/webp") || lower.ends_with(".webp") { Some(("image/webp", "webp")) }
+    else if lower.ends_with(".png") { Some(("image/png", "png")) }
+    else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { Some(("image/jpeg", "jpg")) }
+    else { None }
 }
 
 pub fn encode_image_bytes(bytes: &[u8], name: &str, mime_hint: &str) -> Option<String> {
-    let lower = name.to_ascii_lowercase();
-    let mime = if bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47]) { "image/png" }
-        else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { "image/jpeg" }
-        else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") || mime_hint.eq_ignore_ascii_case("image/gif") || lower.ends_with(".gif") { "image/gif" }
-        else if (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP") || mime_hint.eq_ignore_ascii_case("image/webp") || lower.ends_with(".webp") { "image/webp" }
-        else if lower.ends_with(".png") { "image/png" }
-        else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
-        else { return None };
+    let (mime, _) = detect_image_mime_ext(bytes, name, mime_hint)?;
     Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
@@ -181,7 +204,7 @@ pub(super) fn to_responses_items(msg: &Value, out: &mut Vec<Value>) {
 }
 
 pub(super) fn to_anthropic_msgs(history: &[Value]) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::new();
+    let mut out: Vec<Value> = Vec::with_capacity(history.len());
     let push = |out: &mut Vec<Value>, role: &str, mut blocks: Vec<Value>| {
         if let Some(arr) = out.last_mut().filter(|m| m["role"].as_str() == Some(role)).and_then(|m| m["content"].as_array_mut()) { arr.append(&mut blocks); }
         else { out.push(json!({"role": role, "content": blocks})); }

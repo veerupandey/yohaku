@@ -2,6 +2,7 @@ pub mod agent;
 pub mod bash;
 pub mod chrome_cdp;
 pub mod daemon;
+pub mod events;
 pub mod handoff;
 pub mod memory;
 pub mod model;

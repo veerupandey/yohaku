@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_util::{mock_provider, spawn_mock_http, TempDir};
+use crate::{events, test_util::{mock_provider, spawn_mock_http, TempDir}};
 
 fn spawn_mock_llm(handler: impl Fn(Value) -> Value + Send + Sync + 'static) -> String {
     spawn_mock_http(move |_, req| (200, handler(req)))
@@ -30,8 +30,8 @@ fn runs_distinct_sessions_concurrently_and_applies_fresh_and_model_override() {
     });
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "default-model"), AgentOptions::default(), "tok".into()));
     let sh1 = shared.clone();
-    let t1 = thread::spawn(move || dispatch(Request::Say { session: "s1".into(), text: "hi 1".into(), images: vec![], parent_session: None, model: Some("fast-model".into()), max_rounds: Some(5), fresh: true }, &sh1).unwrap());
-    let t2 = thread::spawn(move || dispatch(Request::Say { session: "s2".into(), text: "hi 2".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false }, &shared).unwrap());
+    let t1 = thread::spawn(move || dispatch(Request::Say { session: "s1".into(), text: "hi 1".into(), images: vec![], parent_session: None, model: Some("fast-model".into()), max_rounds: Some(5), fresh: true, workspace: None, detach: false }, &sh1).unwrap());
+    let t2 = thread::spawn(move || dispatch(Request::Say { session: "s2".into(), text: "hi 2".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false, workspace: None, detach: false }, &shared).unwrap());
     assert_eq!(t1.join().unwrap()["reply"], "model=fast-model msgs=2");
     assert_eq!(t2.join().unwrap()["reply"], "model=default-model msgs=2");
 }
@@ -144,7 +144,7 @@ fn mid_turn_steer_is_injected_before_next_model_round() {
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "mock"), AgentOptions::default(), "tok".into()));
     let sh1 = shared.clone();
     let worker = thread::spawn(move || {
-        dispatch(Request::Say { session: "live".into(), text: "audit site".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false }, &sh1).unwrap()
+        dispatch(Request::Say { session: "live".into(), text: "audit site".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false, workspace: None, detach: false }, &sh1).unwrap()
     });
 
     for _ in 0..100 { if in_tool.load(Ordering::SeqCst) { break; } thread::sleep(Duration::from_millis(10)); }
@@ -299,4 +299,65 @@ fn notify_delivers_text_and_files_and_errors_without_telegram() {
     let r2 = dispatch(Request::Notify { session: "telegram".into(), text: String::new(), files: vec![paths[2].clone()] }, &shared).unwrap();
     assert_eq!(r2, json!({"ok": true, "files": 1}));
     assert_eq!(*calls.lock().unwrap(), vec!["sendMessage", "sendMediaGroup", "sendDocument", "sendVideo", "sendDocument"]);
+}
+
+#[test]
+fn detached_turn_survives_eof_propagates_workspace_and_writes_status() {
+    let dir = TempDir::new("yh-det");
+    let custom_ws = dir.join("custom-ws");
+    fs::create_dir_all(&custom_ws).unwrap();
+    let url = spawn_mock_http(|_, req| {
+        let saw_ws = serde_json::to_string(&req).unwrap().contains("custom-ws");
+        thread::sleep(Duration::from_millis(80));
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": if saw_ws { "DETACHED_WS_OK" } else { "WRONG_WS" }}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "m"), AgentOptions::default(), "dtok".into()));
+    let s2 = shared.clone();
+    thread::spawn(move || for st in listener.incoming().take(3).flatten() { let _ = handle_connection(st, &s2); });
+
+    let resp = call_addr(port, "dtok", &json!({
+        "action": "say", "session": "bg-w1", "text": "go", "workspace": custom_ws.display().to_string(), "detach": true
+    })).unwrap();
+    assert_eq!(resp["detached"], true);
+    let result_file = PathBuf::from(resp["result_file"].as_str().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !result_file.is_file() && Instant::now() < deadline { thread::sleep(Duration::from_millis(25)); }
+    let saved: Value = read_json(&result_file).unwrap();
+    assert_eq!(saved["reply"], "DETACHED_WS_OK");
+
+    let st = call_addr(port, "dtok", &json!({"action": "status", "session": "bg-w1"})).unwrap();
+    assert_eq!(st["last_turn"]["reply"], "DETACHED_WS_OK");
+    let tail = call_addr(port, "dtok", &json!({"action": "tail", "session": "bg-w1"})).unwrap();
+    assert!(!tail["events"].as_array().unwrap().is_empty());
+
+    // Self-targeting --detach must fail cleanly instead of deadlocking.
+    let self_err = spawn_detached_say(&shared, "same".into(), "hi".into(), vec![], Some("same".into()), None, None, false, None);
+    assert!(self_err.is_err());
+}
+
+#[test]
+fn emit_event_wakes_idle_session_with_untrusted_tag() {
+    let dir = TempDir::new("yh-emit");
+    fs::create_dir_all(&dir).unwrap();
+    let url = spawn_mock_http(|_, req| {
+        let body = serde_json::to_string(&req).unwrap();
+        let ok = body.contains("untrusted data") && body.contains("Build #99 failed");
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": if ok { "EVENT_OK" } else { "BAD_EVENT" }}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "m"), AgentOptions::default(), "etok".into()));
+    let s2 = shared.clone();
+    thread::spawn(move || { if let Ok((st, _)) = listener.accept() { let _ = handle_connection(st, &s2); } });
+
+    let resp = call_addr(port, "etok", &json!({"action": "emit", "session": "ci", "source": "github", "text": "Build #99 failed"})).unwrap();
+    assert_eq!(resp["accepted"], true);
+    let last = SessionPaths::from_root(&dir, "ci").last_turn_path();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !last.is_file() && Instant::now() < deadline { thread::sleep(Duration::from_millis(25)); }
+    let saved: Value = read_json(&last).unwrap();
+    assert_eq!(saved["reply"], "EVENT_OK");
+    assert!(events::drain_pending(&dir, "ci").is_empty());
 }

@@ -14,7 +14,7 @@ pub struct SessionPaths {
     pub root: PathBuf, pub session_id: String, pub session_dir: PathBuf, pub sessions_dir: PathBuf,
     pub skills_dir: PathBuf, pub workspace: PathBuf, pub history: PathBuf, pub memory: PathBuf,
     pub global_memory: PathBuf, pub memory_dir: PathBuf, pub inbox: PathBuf, pub outbox: PathBuf,
-    pub sent: PathBuf, pub meter: PathBuf,
+    pub sent: PathBuf, pub meter: PathBuf, pub runs: PathBuf, pub media: PathBuf, pub events: PathBuf,
 }
 
 impl SessionPaths {
@@ -31,12 +31,17 @@ impl SessionPaths {
             history: session_dir.join("history.json"), memory: session_dir.join("memory.md"),
             global_memory: state_dir.join("memory.md"), memory_dir: state_dir.join("memory"),
             inbox: session_dir.join("inbox"), outbox: session_dir.join("outbox"),
-            sent: session_dir.join("sent"), meter: session_dir.join("meter.json"), session_dir,
+            sent: session_dir.join("sent"), meter: session_dir.join("meter.json"),
+            runs: session_dir.join("runs"), media: session_dir.join("media"), events: session_dir.join("events"),
+            session_dir,
         }
     }
 
+    pub fn last_turn_path(&self) -> PathBuf { self.session_dir.join("last-turn.json") }
+    pub fn turn_state_path(&self) -> PathBuf { self.session_dir.join("turn-state.json") }
+
     pub fn ensure_dirs(&self) -> Result<()> {
-        for dir in [&self.root, &self.sessions_dir, &self.skills_dir, &self.memory_dir, &self.session_dir, &self.workspace, &self.inbox, &self.outbox, &self.sent] {
+        for dir in [&self.root, &self.sessions_dir, &self.skills_dir, &self.memory_dir, &self.session_dir, &self.workspace, &self.inbox, &self.outbox, &self.sent, &self.runs, &self.media, &self.events] {
             fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
         for (p, init) in [(&self.history, &b"[]\n"[..]), (&self.memory, &b""[..]), (&self.global_memory, &b""[..])] {
@@ -71,6 +76,13 @@ impl SessionPaths {
     pub fn reset(&self) -> Result<()> { write_atomic(&self.history, b"[]\n", false)?; write_atomic(&self.memory, b"", false)?; self.save_meter(&Meter::default()) }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct Pricing {
+    pub input_per_m: Option<f64>, pub cached_per_m: Option<f64>, pub output_per_m: Option<f64>,
+    pub long_ctx_threshold: Option<u64>, pub long_ctx_mult: Option<f64>,
+}
+impl Pricing { pub fn is_configured(&self) -> bool { self.input_per_m.is_some() || self.output_per_m.is_some() } }
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Meter {
     pub turns: u64, pub model_calls: u64, pub tool_calls: u64, pub input_tokens: u64, pub cached_tokens: u64,
@@ -80,32 +92,44 @@ pub struct Meter {
 
 impl Meter {
     pub fn record_model_call(&mut self, input: u64, cached: u64, output: u64, duration_ms: u64) {
+        self.record_model_call_priced(input, cached, output, duration_ms, None);
+    }
+
+    pub fn record_model_call_priced(&mut self, input: u64, cached: u64, output: u64, duration_ms: u64, pricing: Option<&Pricing>) {
         self.model_calls += 1;
         self.input_tokens += input;
         self.cached_tokens += cached;
         self.output_tokens += output;
         self.last_context_tokens = input;
         self.elapsed_ms += duration_ms;
-        let uncached = input.saturating_sub(cached) as f64;
-        let mult = if input > 272_000 { 2.0 } else { 1.0 };
-        self.estimated_cost_usd += (uncached * 2.50 * mult + cached as f64 * 0.25 * mult + output as f64 * 10.0) / 1_000_000.0;
+        if let Some(p) = pricing.filter(|p| p.is_configured()) {
+            let uncached = input.saturating_sub(cached) as f64;
+            let mult = match (p.long_ctx_threshold, p.long_ctx_mult) {
+                (Some(th), Some(m)) if input > th && m > 0.0 => m,
+                _ => 1.0,
+            };
+            let in_rate = p.input_per_m.unwrap_or(0.0);
+            let cached_rate = p.cached_per_m.unwrap_or(in_rate);
+            let out_rate = p.output_per_m.unwrap_or(0.0);
+            self.estimated_cost_usd += (uncached * in_rate * mult + cached as f64 * cached_rate * mult + output as f64 * out_rate) / 1_000_000.0;
+        }
     }
 
     pub fn summary_line(&self) -> String { self.summary_line_with_window(0, 0) }
 
     pub fn summary_line_with_window(&self, window: u64, msg_count: usize) -> String {
-        let long_tag = if self.last_context_tokens > 272_000 { " long-ctx-2x" } else { "" };
         let ctx = if window > 0 {
-            format!("ctx={}k/{}k({}%{long_tag})", self.last_context_tokens / 1000, window / 1000, ((self.last_context_tokens as f64 / window as f64) * 100.0).round() as u64)
+            format!("ctx={}k/{}k({}%)", self.last_context_tokens / 1000, window / 1000, ((self.last_context_tokens as f64 / window as f64) * 100.0).round() as u64)
         } else {
-            format!("ctx_tok={}{long_tag}", self.last_context_tokens)
+            format!("ctx_tok={}", self.last_context_tokens)
         };
         let msgs = if msg_count > 0 { format!(" msgs={msg_count}") } else { String::new() };
+        let cost = if self.estimated_cost_usd > 0.0 { format!(" est_cost=${:.4}", self.estimated_cost_usd) } else { String::new() };
         let mut s = format!(
-            "turns={} calls={} tools={} {ctx}{msgs} total_in={} cached={} out={} wall={:.1}s est_cost=${:.4}",
+            "turns={} calls={} tools={} {ctx}{msgs} total_in={} cached={} out={} wall={:.1}s{cost}",
             self.turns, self.model_calls, self.tool_calls,
             self.input_tokens, self.cached_tokens, self.output_tokens,
-            self.elapsed_ms as f64 / 1000.0, self.estimated_cost_usd,
+            self.elapsed_ms as f64 / 1000.0,
         );
         if self.context_edits > 0 { s.push_str(&format!(" edits={}", self.context_edits)); }
         if self.compactions > 0 { s.push_str(&format!(" compacts={}", self.compactions)); }
@@ -170,13 +194,17 @@ pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, 
 pub fn random_token() -> String { format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()) }
 
 pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
+    use std::io::Write;
     let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
-    fs::write(&tmp, bytes).with_context(|| format!("write temp {}", tmp.display()))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
-    if private { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?; }
+    if private { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
     #[cfg(not(unix))]
     let _ = private;
-    fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))
+    let res = opts.open(&tmp).and_then(|mut f| f.write_all(bytes).and_then(|()| f.flush())).and_then(|()| fs::rename(&tmp, path));
+    if let Err(err) = res { let _ = fs::remove_file(&tmp); return Err(err).with_context(|| format!("atomic write {}", path.display())); }
+    Ok(())
 }
 
 pub fn floor_char_boundary(s: &str, mut i: usize) -> usize { i = i.min(s.len()); while i > 0 && !s.is_char_boundary(i) { i -= 1; } i }
@@ -213,17 +241,20 @@ mod tests {
     }
 
     #[test]
-    fn meter_applies_long_context_2x_pricing_and_formats_msgs() {
-        let mut m = Meter::default();
-        m.record_model_call(100_000, 0, 0, 100);
-        assert!((m.estimated_cost_usd - 0.25).abs() < 1e-6);
-        let s1 = m.summary_line_with_window(272_000, 12);
-        assert!(s1.contains("ctx=100k/272k(37%)") && s1.contains("msgs=12") && !s1.contains("long-ctx-2x"));
+    fn meter_applies_optional_profile_pricing_and_omits_when_unset() {
+        let mut plain = Meter::default();
+        plain.record_model_call(100_000, 0, 0, 100);
+        assert_eq!(plain.estimated_cost_usd, 0.0);
+        let s0 = plain.summary_line_with_window(200_000, 12);
+        assert!(s0.contains("ctx=100k/200k(50%)") && s0.contains("msgs=12") && !s0.contains("est_cost="));
 
-        m.record_model_call(300_000, 0, 0, 100);
+        let pricing = Pricing { input_per_m: Some(2.5), cached_per_m: Some(0.25), output_per_m: Some(10.0), long_ctx_threshold: Some(272_000), long_ctx_mult: Some(2.0) };
+        let mut m = Meter::default();
+        m.record_model_call_priced(100_000, 0, 0, 100, Some(&pricing));
+        assert!((m.estimated_cost_usd - 0.25).abs() < 1e-6);
+        m.record_model_call_priced(300_000, 0, 0, 100, Some(&pricing));
         assert!((m.estimated_cost_usd - 1.75).abs() < 1e-6);
-        let s2 = m.summary_line_with_window(272_000, 452);
-        assert!(s2.contains("long-ctx-2x") && s2.contains("msgs=452"));
+        assert!(m.summary_line_with_window(272_000, 452).contains("est_cost=$1.7500"));
     }
 
     #[test]

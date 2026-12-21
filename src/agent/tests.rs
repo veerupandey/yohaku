@@ -164,6 +164,8 @@ fn preserves_in_turn_reasoning_without_polluting_history_json() {
         api_key: String::new(),
         model: "test-model".into(),
         effort: None,
+        context_window: None,
+        pricing: session::Pricing::default(),
     }).unwrap();
     let out = run_turn(&model, &paths, &AgentOptions::default(), "think and run", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert_eq!(out.reply, "REASONING_KEPT");
@@ -300,80 +302,75 @@ fn writes_valid_atif_trajectory_with_redaction() {
 }
 
 #[test]
-fn intercepts_accidental_json_image_reply_and_loads_images() {
+fn yohaku_see_snapshots_media_survives_source_deletion_and_redacts_notes() {
     std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
-    let dir = TempDir::new("yh-img-redir");
-    let paths = SessionPaths::from_root(&dir, "img-redir");
+    let dir = TempDir::new("yh-see");
+    let paths = SessionPaths::from_root(&dir, "see-img");
     paths.ensure_dirs().unwrap();
     secrets::set(&dir, "frame_tok", "super_secret_frame_tok").unwrap();
-    fs::write(paths.workspace.join("shot.png"), [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).unwrap();
-    let abs_jpg = dir.join("abs.jpg");
-    fs::write(&abs_jpg, [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).unwrap();
-    let atif_file = dir.join("traj.json");
+    let src_png = paths.workspace.join("temp_shot.png");
+    fs::write(&src_png, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).unwrap();
+    let bad_txt = paths.workspace.join("notes.txt");
+    fs::write(&bad_txt, b"not an image").unwrap();
+    assert!(record_observation(&paths, &[bad_txt], None, None).is_err());
 
-    let bare = json!({"role": "user", "content": "Checking frames", "images": ["shot.png", abs_jpg.to_string_lossy()]}).to_string();
-    let fenced = "```JSON\r\n{\"role\":\"user\",\"content\":\"Check super_secret_frame_tok\",\"images\":[\"shot.png\"]}\r\n```";
-    let cmd = if cfg!(windows) { "Write-Output ok" } else { "echo ok" }.to_owned();
+    let run_dir = bash::run_dir_for(&paths, "c_see");
+    let rec = record_observation(&paths, std::slice::from_ref(&src_png), Some("Inspect super_secret_frame_tok"), Some(&run_dir)).unwrap();
+    assert_eq!(rec["media"].as_array().unwrap().len(), 1);
+    // Delete original file BEFORE the model turn inspects it; immutable media snapshot must survive.
+    fs::remove_file(&src_png).unwrap();
+
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let cap2 = captured.clone();
+    let cmd = if cfg!(windows) { "Write-Output ok" } else { "echo ok" }.to_owned();
     let url = spawn_mock_http(move |step, req| {
         cap2.lock().unwrap().push(req);
         let msg = match step {
-            0 => json!({"role": "assistant", "content": bare}),
-            1 => json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}}]}),
-            2 => json!({"role": "assistant", "content": fenced}),
-            _ => json!({"role": "assistant", "content": "IMAGES_VERIFIED"}),
+            0 => json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c_see", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}}]}),
+            _ => json!({"role": "assistant", "content": "SAW_IMMUTABLE_SNAPSHOT"}),
         };
         (200, json!({"choices": [{"message": msg}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}}))
     });
 
     let model = ModelClient::new(mock_provider(url, "mock")).unwrap();
-    let opts = AgentOptions { atif_path: Some(atif_file.clone()), ..AgentOptions::default() };
-    let out = run_turn(&model, &paths, &opts, "check frames", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
-    assert_eq!(out.reply, "IMAGES_VERIFIED");
-
-    let reqs = captured.lock().unwrap();
-    assert_eq!(reqs.len(), 4);
-    let r1 = serde_json::to_string(&reqs[1]).unwrap();
-    assert!(r1.contains("data:image/png;base64,") && r1.contains("data:image/jpeg;base64,"));
-    let r3 = serde_json::to_string(&reqs[3]).unwrap();
-    assert!(r3.contains("data:image/png;base64,") && !r3.contains("super_secret_frame_tok"));
-    assert!(!fs::read_to_string(&paths.history).unwrap().contains("super_secret_frame_tok"));
-    assert!(!fs::read_to_string(&atif_file).unwrap().contains("super_secret_frame_tok"));
+    let out = run_turn(&model, &paths, &AgentOptions::default(), "check screenshot", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(out.reply, "SAW_IMMUTABLE_SNAPSHOT");
+    let req2 = serde_json::to_string(&captured.lock().unwrap()[1]).unwrap();
+    assert!(req2.contains("data:image/png;base64,") && !req2.contains("super_secret_frame_tok") && req2.contains("[REDACTED]"));
+    assert_eq!(fs::read_dir(&run_dir).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().starts_with("observe")).count(), 0);
 }
 
 #[test]
-fn rejects_non_image_json_and_caps_redirect_loops() {
-    let empty = BTreeMap::new();
-    for bad in [
-        "Done.",
-        "Use:\n```json\n{\"role\":\"user\",\"images\":[\"a.png\"]}\n```",
-        "{\"role\":\"assistant\",\"images\":[\"a.png\"]}",
-        "{\"role\":\"user\",\"images\":[\"a.png\"],\"extra\":1}",
-        "{\"role\":\"user\",\"images\":[]}",
-        "{\"role\":\"user\",\"images\":[\"  \"]}",
-        "{\"role\":\"user\",\"images\":[123]}",
-        "{\"role\":\"user\",\"content\":42,\"images\":[\"a.png\"]}",
-        "```python\n{\"role\":\"user\",\"images\":[\"a.png\"]}\n```",
-        "```json\n{\"role\":\"user\",\"images\":[\"a.png\"]}\n```\n```json\n{\"role\":\"user\",\"images\":[\"b.png\"]}\n```",
-    ] {
-        assert!(parse_image_msg(bad, &empty).is_none(), "false positive: {bad}");
-    }
-    assert_eq!(parse_image_msg("```\n{\"role\":\"user\",\"images\":[\"a.png\"]}\n```", &empty).unwrap()["images"], json!(["a.png"]));
-
-    let dir = TempDir::new("yh-img-cap");
-    let paths = SessionPaths::from_root(&dir, "img-cap");
+fn recovers_completed_run_receipt_and_pauses_gracefully_on_max_rounds() {
+    let dir = TempDir::new("yh-rec");
+    let paths = SessionPaths::from_root(&dir, "rec");
     paths.ensure_dirs().unwrap();
-    let loop_json = r#"{"role":"user","content":"loop","images":["missing.png"]}"#;
-    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let cap2 = captured.clone();
-    let url = spawn_mock_http(move |_, req| {
-        cap2.lock().unwrap().push(req);
-        (200, json!({"choices": [{"message": {"role": "assistant", "content": loop_json}}], "usage": {"prompt_tokens": 30, "completion_tokens": 10}}))
+    let r = bash::run_call(&paths, None, "call_done", if cfg!(windows) { "Write-Output done-receipt" } else { "echo done-receipt" }, 10, &Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(r.exit_code, 0);
+
+    let broken = vec![
+        json!({"role": "user", "content": "run two"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_done", "name": "bash", "arguments": {"command": "echo done-receipt"}},
+            {"id": "call_lost", "name": "bash", "arguments": {"command": "sleep 99"}}
+        ]}),
+    ];
+    let fixed = repair_orphaned_tool_calls_with_runs(&paths, broken);
+    assert_eq!(fixed.len(), 4);
+    assert!(fixed[2]["content"].as_str().unwrap().contains("recovered_from_run") && fixed[2]["content"].as_str().unwrap().contains("done-receipt"));
+    assert!(fixed[3]["content"].as_str().unwrap().contains("uncertain side effects"));
+
+    // Graceful max_rounds pause drains outbox instead of bailing.
+    fs::write(paths.outbox.join("partial.txt"), b"partial").unwrap();
+    let cmd = if cfg!(windows) { "Write-Output step" } else { "echo step" }.to_owned();
+    let url = spawn_mock_http(move |_, _| {
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c_loop", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}}]}}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}}))
     });
     let model = ModelClient::new(mock_provider(url, "mock")).unwrap();
-    let out = run_turn(&model, &paths, &AgentOptions::default(), "go", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
-    assert_eq!(out.reply, loop_json);
-    assert_eq!(captured.lock().unwrap().len(), 4);
-    assert!(serde_json::to_string(&captured.lock().unwrap()[1]).unwrap().contains("[harness: skipped image 'missing.png'"));
+    let opts = AgentOptions { max_rounds: 1, ..AgentOptions::default() };
+    let out = run_turn(&model, &paths, &opts, "keep going", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(out.stopped_reason.as_deref(), Some("max_rounds"));
+    assert_eq!(out.files.len(), 1);
+    let ts: Value = session::read_json(&paths.turn_state_path()).unwrap();
+    assert_eq!(ts["state"], "paused");
 }

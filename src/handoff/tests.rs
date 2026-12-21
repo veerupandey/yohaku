@@ -1,6 +1,7 @@
 use super::*;
-use crate::test_util::TempDir;
+use crate::{session::http_fast, test_util::TempDir};
 use base64::Engine;
+use std::sync::mpsc;
 use tungstenite::Message;
 
 fn spawn_mock_ws(handler: impl Fn(&str, &Value) -> Value + Send + Sync + 'static) -> (u16, Arc<Mutex<Vec<Value>>>) {
@@ -218,6 +219,20 @@ fn handoff_hub_fires_done_hook_on_completion() {
     let hook: DoneHook = Arc::new(move |o| { let _ = tx.send(o.to_owned()); });
     let (url, _) = hub.register("secret", Some("demo_pw"), None, 30, Some(hook)).unwrap().unwrap();
     assert_eq!(http_fast().post(&url).json(&json!({"value": "s3cr3t"})).send().unwrap().status(), 200);
+    // Second POST must be rejected because token burned atomically.
+    assert_eq!(http_fast().post(&url).json(&json!({"value": "other"})).send().unwrap().status(), 404);
     assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), "saved");
     assert_eq!(secrets::resolve_all(&dir).get("DEMO_PW").map(String::as_str), Some("s3cr3t"));
+}
+
+#[test]
+fn one_time_ask_handoff_records_choice_and_burns_token() {
+    let dir = TempDir::new("yh-ask");
+    let tricky = "Ship \"v0.5\" <script>".to_owned();
+    let session = start_ask(&dir, "Publish release?", vec![tricky.clone(), "Hold".into()], 30, true).unwrap();
+    let page = http_fast().get(&session.url).send().unwrap().text().unwrap();
+    assert!(page.contains("Publish release?") && page.contains("data-idx=\"0\"") && !page.contains("onclick=") && !page.contains("<script>\""));
+    assert_eq!(http_fast().post(&session.url).json(&json!({"choice": "Invalid"})).send().unwrap().status(), 400);
+    assert_eq!(http_fast().post(&session.url).json(&json!({"choice": tricky})).send().unwrap().status(), 200);
+    assert_eq!(session.wait(), tricky);
 }
