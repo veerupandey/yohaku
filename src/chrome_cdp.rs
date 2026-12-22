@@ -256,19 +256,13 @@ mod tests {
     #[test]
     fn managed_browser_registry_lists_tabs_and_closes_via_cdp() {
         use std::io::{BufRead, BufReader, Write};
-        use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
         let ws_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let ws_port = ws_l.local_addr().unwrap().port();
-        let closed = Arc::new(AtomicBool::new(false));
-        let closed2 = closed.clone();
-        thread::spawn(move || {
-            if let Ok((st, _)) = ws_l.accept() {
-                if let Ok(mut ws) = tungstenite::accept(st) {
-                    if let Ok(Message::Text(txt)) = ws.read() {
-                        if txt.contains("Browser.close") { closed2.store(true, Ordering::SeqCst); }
-                    }
-                }
-            }
+        let ws_h = thread::spawn(move || {
+            let Ok((st, _)) = ws_l.accept() else { return false };
+            let _ = st.set_read_timeout(Some(Duration::from_secs(2)));
+            let Ok(mut ws) = tungstenite::accept(st) else { return false };
+            matches!(ws.read(), Ok(Message::Text(txt)) if txt.contains("Browser.close"))
         });
         let http_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let http_port = http_l.local_addr().unwrap().port();
@@ -298,6 +292,6 @@ mod tests {
         assert_eq!(tabs[0]["title"], "Home");
         let stopped = stop_managed_browsers(&dir, Some("research"), false).unwrap();
         assert_eq!(stopped, vec!["research"]);
-        assert!(closed.load(Ordering::SeqCst));
+        assert!(ws_h.join().unwrap());
     }
 }
