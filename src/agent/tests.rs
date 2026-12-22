@@ -374,3 +374,91 @@ fn recovers_completed_run_receipt_and_pauses_gracefully_on_max_rounds() {
     let ts: Value = session::read_json(&paths.turn_state_path()).unwrap();
     assert_eq!(ts["state"], "paused");
 }
+
+#[test]
+fn cancellation_during_inference_skips_tool_execution_and_long_call_ids_never_collide() {
+    let dir = TempDir::new("yh-cancel-id");
+    let paths = SessionPaths::from_root(&dir, "ci");
+    paths.ensure_dirs().unwrap();
+    let marker = paths.workspace.join("must-not-exist");
+    let cmd = if cfg!(windows) {
+        format!("Set-Content -Path '{}' -Value x", marker.display())
+    } else {
+        format!("touch '{}'", marker.display())
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c2 = cancel.clone();
+    let url = spawn_mock_http(move |_, _| {
+        // Cancel arrives while model inference is in-flight.
+        c2.store(true, Ordering::SeqCst);
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c_after_stop", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+    });
+    let model = ModelClient::new(mock_provider(url, "mock")).unwrap();
+    let out = run_turn(&model, &paths, &AgentOptions::default(), "run", &[], &cancel, |_| {}).unwrap();
+    assert!(out.cancelled && !marker.exists(), "cancelled inference must never launch shell command");
+
+    // Identical provider call IDs across turns OR across rounds within the same turn must stay isolated.
+    let prefix = "call_".to_owned() + &"a".repeat(65);
+    let (id1, id2) = (format!("{prefix}_one"), format!("{prefix}_two"));
+    assert_ne!(bash::run_dir_for(&paths, &id1), bash::run_dir_for(&paths, &id2));
+    assert_ne!(bash::run_dir_for_turn(&paths, Some("t-1-r1-i0"), "call_1"), bash::run_dir_for_turn(&paths, Some("t-1-r2-i0"), "call_1"));
+    let _ = bash::run_call_in_turn(&paths, None, Some("t-1-r1-i0"), "call_1", if cfg!(windows) { "Write-Output round1" } else { "echo round1" }, 10, &Arc::new(AtomicBool::new(false))).unwrap();
+    let orphan = vec![json!({"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "name": "bash", "arguments": {"command": "x"}}]})];
+    let repaired_r2 = history::repair_orphaned_tool_calls_for_turn(&paths, Some(("t-1", 2)), orphan);
+    assert!(repaired_r2[1]["content"].as_str().unwrap().contains("uncertain side effects"), "round 2 must not attach round 1 receipt");
+
+    // Conversation ID stays stable across reads and rotates on reset(), clearing turn-state.json & cursor too.
+    let cid_before = paths.conversation_id();
+    assert_eq!(paths.conversation_id(), cid_before);
+    fs::write(paths.turn_state_path(), r#"{"state":"running","turn_id":"t-old"}"#).unwrap();
+    paths.save_meter(&session::Meter { turns: 50, ..session::Meter::default() }).unwrap();
+    fs::write(dir.join("memory-state.json"), r#"{"cursors":{"ci":50},"backoff":{}}"#).unwrap();
+    paths.reset().unwrap();
+    assert!(!paths.turn_state_path().exists(), "reset() must clear stale turn-state.json");
+    assert_ne!(paths.conversation_id(), cid_before, "reset() must rotate conversation_id");
+    paths.save_history(&[json!({"role": "user", "content": "fresh"})]).unwrap();
+    paths.save_meter(&session::Meter { turns: 2, ..session::Meter::default() }).unwrap();
+    assert_eq!(memory::find_eligible_sessions(&dir, &[], 0, 2, session::now_ms()), vec!["ci"]);
+}
+
+#[test]
+fn recovers_out_of_order_parallel_observation_manifest_and_history_event_ids() {
+    let dir = TempDir::new("yh-ooo-obs");
+    let paths = SessionPaths::from_root(&dir, "ooo");
+    paths.ensure_dirs().unwrap();
+    let conv_id = paths.conversation_id();
+    let img = paths.workspace.join("frame.png");
+    fs::write(&img, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01").unwrap();
+
+    // Simulate interrupted round where call index 1 ("call_b") finished BEFORE call index 0 ("call_a")
+    // and wrote an observation manifest in call index 1's ordinal directory.
+    let run_dir_b = bash::run_dir_for_turn(&paths, Some("t-int-r1-i1"), "call_b");
+    record_observation(&paths, std::slice::from_ref(&img), Some("from call_b idx 1"), Some(&run_dir_b)).unwrap();
+    paths.save_history(&[
+        json!({"role": "user", "content": "check both", "event_ids": ["ev-atomic-1"]}),
+        json!({"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_a", "name": "bash", "arguments": {"command": "a"}},
+            {"id": "call_b", "name": "bash", "arguments": {"command": "b"}}
+        ]}),
+    ]).unwrap();
+    // Note completed=["call_b"] (completion order) vs calls=["call_a", "call_b"] (original ordinals).
+    fs::write(paths.turn_state_path(), serde_json::to_vec(&json!({
+        "conversation_id": conv_id, "turn_id": "t-int", "state": "running", "round": 1,
+        "calls": ["call_a", "call_b"], "completed": ["call_b"], "in_flight": ["call_a"]
+    })).unwrap()).unwrap();
+
+    // Atomic event_ids persisted inside history.json must be recognized even without adopted-events.json.
+    assert!(events::adopted_ids(&dir, "ooo").iter().any(|id| id == "ev-atomic-1"));
+
+    let seen: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let s2 = seen.clone();
+    let url = spawn_mock_http(move |_, req| {
+        *s2.lock().unwrap() = serde_json::to_string(&req).unwrap();
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": "RECOVERED_OBS"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+    });
+    let model = ModelClient::new(mock_provider(url, "mock")).unwrap();
+    let out = run_turn(&model, &paths, &AgentOptions::default(), "resume", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(out.reply, "RECOVERED_OBS");
+    let body = seen.lock().unwrap().clone();
+    assert!(body.contains("from call_b idx 1") && body.contains("data:image/png;base64,"), "missing recovered call_b observation: {body}");
+}

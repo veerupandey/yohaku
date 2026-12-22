@@ -283,7 +283,7 @@ fn run_chat(
             })?;
             if is_tty { eprint!("\r\x1b[2K"); let _ = io::stderr().flush(); }
             let val = serde_json::to_value(out)?;
-            let _ = session::write_atomic(&paths.last_turn_path(), &serde_json::to_vec_pretty(&val).unwrap_or_default(), true);
+            let _ = session::write_json(&paths.last_turn_path(), &val, true);
             Ok(val)
         }
     };

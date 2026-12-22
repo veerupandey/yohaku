@@ -4,25 +4,12 @@ mod tests;
 
 pub use api::{answer_callback_query, deliver_proactive, edit_message_text, markdown_to_telegram_html, png_has_transparency, send_inline_keyboard, send_proactive_text, send_reaction, start_typing};
 
-use crate::{
-    chrome_cdp,
-    daemon::{self, Request, Shared},
-    events::{Event, Origin},
-    handoff, memory, model, schedule, secrets,
-    session::{self, env_str, floor_char_boundary, http_client, now_ms, sanitize_session_id, str_array, write_atomic, SessionPaths},
-};
+use crate::{chrome_cdp, daemon::{self, Request, Shared}, events::{Event, Origin}, handoff, memory, model, schedule, secrets, session::{self, env_str, floor_char_boundary, http_client, now_ms, sanitize_session_id, str_array, write_atomic, write_json, SessionPaths}};
 use anyhow::{bail, Context, Result};
 use api::{send_files_api, send_text_api, tg_json_api};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    collections::{HashMap, HashSet},
-    fs,
-    path::PathBuf,
-    sync::{atomic::Ordering, mpsc, Arc, Mutex},
-    thread,
-    time::Duration,
-};
+use std::{collections::{HashMap, HashSet}, fs, path::PathBuf, sync::{atomic::Ordering, mpsc, Arc, Mutex}, thread, time::Duration};
 
 const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
 
@@ -55,7 +42,7 @@ impl TelegramBot {
     fn persist_state(&self) -> Result<()> {
         let data = PersistedTelegram { owner_id: self.owner_id.lock().unwrap().clone(), active_session: Some(self.active_session.lock().unwrap().clone()), model_override: self.model_override.lock().unwrap().clone() };
         fs::create_dir_all(&self.state_dir)?;
-        write_atomic(&self.state_dir.join("telegram.json"), &serde_json::to_vec_pretty(&data)?, true)
+        write_json(&self.state_dir.join("telegram.json"), &data, true)
     }
 
     fn send_text(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> { send_text_api(&self.api_base, &self.token, chat_id, text, reply_to) }
@@ -142,9 +129,10 @@ impl TelegramBot {
         let (mut saved, mut images) = (None, Vec::new());
         if let Some(att) = attachment.filter(|a| a.size.is_none_or(|s| s as usize <= MAX_FILE_BYTES)) {
             if let Some(file_path) = tg_json_api(&self.api_base, &self.token, "getFile", &json!({"file_id": att.id}))?["file_path"].as_str() {
-                let resp = http_client().get(format!("{}/file/bot{}/{file_path}", self.api_base, self.token)).send()?;
+                let resp = http_client().get(format!("{}/file/bot{}/{file_path}", self.api_base, self.token)).send()
+                    .map_err(|e| anyhow::anyhow!("Telegram file download failed: {}", e.without_url()))?;
                 if !resp.status().is_success() { bail!("Telegram file download HTTP {}", resp.status()); }
-                let bytes = resp.bytes()?;
+                let bytes = resp.bytes().map_err(|e| anyhow::anyhow!("Telegram file read failed: {}", e.without_url()))?;
                 let paths = SessionPaths::from_root(&self.shared.state_dir, session);
                 paths.ensure_dirs()?;
                 let ext = match att.kind { "photo" => ".jpg", "voice" => ".ogg", _ => "" };

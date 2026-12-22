@@ -5,32 +5,22 @@ mod tests;
 
 pub use history::{record_observation, repair_orphaned_tool_calls, repair_orphaned_tool_calls_with_runs};
 
-use crate::{
-    bash, chrome_cdp, memory,
-    model::{self, ModelApiError, ModelClient, ModelReply, ToolCall},
-    prompt, secrets,
-    session::{self, Meter, SessionPaths},
-};
+use crate::{bash, chrome_cdp, events, memory, model::{self, ModelApiError, ModelClient, ModelReply, ToolCall}, prompt, secrets, session::{self, Meter, SessionPaths}};
 use anyhow::{bail, Result};
 use atif::{extract_reasoning_text, AtifWriter};
-use history::{adopt_history_edit, attach_in_turn_reasoning, drain_observations};
+use history::{adopt_history_edit, attach_in_turn_reasoning, drain_observations, repair_orphaned_tool_calls_for_turn};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
-    fs,
-    path::PathBuf,
-    sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex},
-};
+use std::{collections::{BTreeMap, HashMap, VecDeque}, fs, path::PathBuf, sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex}};
 
 #[derive(Debug, Clone)]
-pub struct SteerMessage { pub text: String, pub images: Vec<String> }
+pub struct SteerMessage { pub text: String, pub images: Vec<String>, pub ack_items: Vec<(PathBuf, String)> }
 pub type SteerQueue = Arc<Mutex<VecDeque<SteerMessage>>>;
 
 #[derive(Debug, Clone)]
-pub struct AgentOptions { pub chrome_cdp: Option<String>, pub chrome_data_dir: Option<PathBuf>, pub max_rounds: usize, pub steer_queue: Option<SteerQueue>, pub atif_path: Option<PathBuf> }
+pub struct AgentOptions { pub chrome_cdp: Option<String>, pub chrome_data_dir: Option<PathBuf>, pub max_rounds: usize, pub steer_queue: Option<SteerQueue>, pub atif_path: Option<PathBuf>, pub ack_items: Vec<(PathBuf, String)> }
 impl Default for AgentOptions {
-    fn default() -> Self { Self { chrome_cdp: None, chrome_data_dir: None, max_rounds: 100, steer_queue: None, atif_path: None } }
+    fn default() -> Self { Self { chrome_cdp: None, chrome_data_dir: None, max_rounds: 100, steer_queue: None, atif_path: None, ack_items: Vec::new() } }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,22 +34,38 @@ struct TurnState {
     image_cache: HashMap<String, String>, edited_pending: bool, atif: Option<AtifWriter>,
 }
 
-fn write_turn_state(paths: &SessionPaths, turn_id: &str, state: &str, round: usize, completed: &[String], in_flight: &[String]) {
-    let payload = json!({"turn_id": turn_id, "state": state, "round": round, "updated_at_ms": session::now_ms(), "completed": completed, "in_flight": in_flight});
-    let _ = session::write_atomic(&paths.turn_state_path(), &serde_json::to_vec_pretty(&payload).unwrap_or_default(), true);
+#[allow(clippy::too_many_arguments)]
+fn write_turn_state(paths: &SessionPaths, conv_id: &str, turn_id: &str, state: &str, round: usize, calls: &[String], completed: &[String], in_flight: &[String]) {
+    let _ = session::write_json(&paths.turn_state_path(), &json!({"conversation_id": conv_id, "turn_id": turn_id, "state": state, "round": round, "updated_at_ms": session::now_ms(), "calls": calls, "completed": completed, "in_flight": in_flight}), true);
 }
 
-pub fn run_turn(
-    model: &ModelClient, paths: &SessionPaths, options: &AgentOptions, user_text: &str,
-    images: &[String], cancelled: &Arc<AtomicBool>, mut on_event: impl FnMut(&str),
-) -> Result<TurnOutput> {
-    paths.ensure_dirs()?;
+fn finish_cancelled(paths: &SessionPaths, conv_id: &str, turn_id: &str, round: usize, meter: Meter) -> TurnOutput {
+    let _ = paths.save_meter(&meter);
+    write_turn_state(paths, conv_id, turn_id, "cancelled", round, &[], &[], &[]);
+    TurnOutput { session: paths.session_id.clone(), reply: "Stopped.".into(), files: Vec::new(), meter, cancelled: true, stopped_reason: Some("cancelled".into()) }
+}
 
-    let turn_id = format!("t-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+fn commit_event_acks(paths: &SessionPaths, items: &[(PathBuf, String)]) {
+    if items.is_empty() { return; }
+    let ids: Vec<String> = items.iter().map(|(_, id)| id.clone()).collect();
+    if let Err(e) = events::record_adopted(&paths.root, &paths.session_id, &ids) { eprintln!("adopted event record failed (preserving spool files): {e:#}"); return; }
+    for (p, _) in items { if let Err(e) = events::ack(p) { eprintln!("event ack failed {}: {e}", p.display()); } }
+}
+
+pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOptions, user_text: &str, images: &[String], cancelled: &Arc<AtomicBool>, mut on_event: impl FnMut(&str)) -> Result<TurnOutput> {
+    paths.ensure_dirs()?;
+    let (turn_id, conv_id) = (format!("t-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]), paths.conversation_id());
     let secret_map = secrets::resolve_all(&paths.root);
     let secret_needles = secrets::needles(&secret_map);
+    let prior_ts = session::read_json::<Value>(&paths.turn_state_path()).filter(|v| v["state"].as_str() == Some("running") && v["conversation_id"].as_str() == Some(conv_id.as_str()));
+    let prior_tid = prior_ts.as_ref().and_then(|v| v["turn_id"].as_str()).map(str::to_owned);
+    let prior_tr = prior_tid.as_deref().map(|t| (t, prior_ts.as_ref().and_then(|v| v["round"].as_u64()).unwrap_or(1) as usize));
+    let prior_calls: Vec<String> = prior_ts.as_ref().map(|v| {
+        let ord = session::str_array(&v["calls"]);
+        if !ord.is_empty() { ord } else { session::str_array(&v["completed"]).into_iter().chain(session::str_array(&v["in_flight"])).collect() }
+    }).unwrap_or_default();
     let (mut history, corrupt_note) = match paths.load_history() {
-        Ok(h) => (repair_orphaned_tool_calls_with_runs(paths, h), None),
+        Ok(h) => (repair_orphaned_tool_calls_for_turn(paths, prior_tr, h), None),
         Err(err) => {
             let backup = paths.session_dir.join(format!("history.corrupt.{}.json", session::now_ms()));
             let _ = fs::rename(&paths.history, &backup);
@@ -67,65 +73,52 @@ pub fn run_turn(
             (Vec::new(), Some(format!("[note] Previous history.json was corrupted ({err}); backed up to {} and reset.\n\n", backup.display())))
         }
     };
+    let (recovered_obs, recovered_obs_paths) = if prior_tr.is_some() && !prior_calls.is_empty() { drain_observations(paths, prior_tr, &prior_calls) } else { (Vec::new(), Vec::new()) };
+    history.extend(recovered_obs);
     let mut user_msg = json!({"role": "user", "content": match corrupt_note { Some(n) => format!("{n}{user_text}"), None => user_text.to_owned() }});
     if !images.is_empty() { user_msg["images"] = json!(images); }
+    if !options.ack_items.is_empty() { user_msg["event_ids"] = json!(options.ack_items.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>()); }
     history.push(user_msg);
     memory::redact_history_with_needles(&mut history, &secret_needles);
     paths.save_history(&history)?;
+    for p in recovered_obs_paths { let _ = fs::remove_file(p); }
+    commit_event_acks(paths, &options.ack_items);
 
     let mut meter = paths.load_meter();
     meter.turns += 1;
-
-    let global_mem = memory::load_bounded_memory(&paths.global_memory, memory::MEMORY_MAX_BYTES, &secret_map);
-    let session_mem = memory::load_bounded_memory(&paths.memory, memory::MEMORY_MAX_BYTES, &secret_map);
+    let (global_mem, session_mem) = (memory::load_bounded_memory(&paths.global_memory, memory::MEMORY_MAX_BYTES, &secret_map), memory::load_bounded_memory(&paths.memory, memory::MEMORY_MAX_BYTES, &secret_map));
     let (memory_files, memory_omitted) = memory::list_memory_files(&paths.root, 30);
-    let skills = session::list_skills(&paths.root);
-    let secret_names = secrets::list_names(&paths.root);
+    let (skills, secret_names) = (session::list_skills(&paths.root), secrets::list_names(&paths.root));
     let mut chrome = chrome_cdp::discover(Some(&paths.root), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref());
     let sys = prompt::system_prompt(paths, chrome.as_ref(), &global_mem, &session_mem, &memory_files, memory_omitted, &skills, &secret_names);
-
     let ctx_window = model.config().context_window.unwrap_or_else(|| memory::context_window_for_model(model.model_name()));
-    let atif_user = history.last().and_then(|m| m["content"].as_str()).unwrap_or("");
-    let atif = AtifWriter::new(
-        options.atif_path.clone().or_else(|| session::env_str("YOHAKU_ATIF_PATH").map(PathBuf::from)),
-        &paths.session_id, model.model_name(), &sys, atif_user, &meter,
-    );
+    let atif = AtifWriter::new(options.atif_path.clone().or_else(|| session::env_str("YOHAKU_ATIF_PATH").map(PathBuf::from)), &paths.session_id, model.model_name(), &sys, history.last().and_then(|m| m["content"].as_str()).unwrap_or(""), &meter);
     let mut state = TurnState { last_good: history.clone(), history, meter, reasoning: HashMap::new(), image_cache: HashMap::new(), edited_pending: false, atif };
     let mut no_tool_retries = 0u8;
 
     for round in 0..options.max_rounds {
-        if cancelled.load(Ordering::Relaxed) {
-            let _ = paths.save_meter(&state.meter);
-            write_turn_state(paths, &turn_id, "cancelled", round + 1, &[], &[]);
-            return Ok(TurnOutput { session: paths.session_id.clone(), reply: "Stopped.".into(), files: Vec::new(), meter: state.meter, cancelled: true, stopped_reason: Some("cancelled".into()) });
-        }
+        let round_no = round + 1;
+        if cancelled.load(Ordering::Relaxed) { return Ok(finish_cancelled(paths, &conv_id, &turn_id, round_no, state.meter)); }
         drain_steer_queue(options, paths, &secret_needles, &mut state)?;
-        write_turn_state(paths, &turn_id, "running", round + 1, &[], &[]);
-        on_event(&format!("thinking (round {})", round + 1));
+        write_turn_state(paths, &conv_id, &turn_id, "running", round_no, &[], &[], &[]);
+        on_event(&format!("thinking (round {round_no})"));
 
-        let reply = match call_with_recovery(model, paths, &sys, ctx_window, &secret_map, &secret_needles, &mut state) {
+        let reply = match call_with_recovery(model, paths, &conv_id, &sys, ctx_window, &secret_map, &secret_needles, &mut state) {
             Ok(r) => r,
-            Err(err) => {
-                write_turn_state(paths, &turn_id, "failed", round + 1, &[], &[]);
-                return Err(err);
-            }
+            Err(err) => { write_turn_state(paths, &conv_id, &turn_id, "failed", round_no, &[], &[], &[]); return Err(err); }
         };
         state.meter.record_model_call_priced(reply.usage.input_tokens, reply.usage.cached_tokens, reply.usage.output_tokens, reply.usage.duration_ms, Some(&model.config().pricing));
         let _ = paths.save_meter(&state.meter);
+        if cancelled.load(Ordering::Relaxed) { return Ok(finish_cancelled(paths, &conv_id, &turn_id, round_no, state.meter)); }
         let reason_txt = extract_reasoning_text(&reply.reasoning);
 
         if reply.tool_calls.is_empty() {
             let redacted = if reply.text.trim().is_empty() { String::new() } else { secrets::redact_with_needles(&reply.text, &secret_needles) };
             if reply.truncated && no_tool_retries < 3 {
                 no_tool_retries += 1;
-                let nudge = json!({"role": "user", "content": "[truncated: max_tokens]"});
-                if let Some(w) = &mut state.atif {
-                    w.record_agent(&reply, reason_txt.as_deref(), &redacted, None, &secret_map, &state.meter);
-                    w.push_user("[truncated: max_tokens]", &state.meter);
-                }
-                for msg in [(!redacted.is_empty()).then(|| json!({"role": "assistant", "content": redacted})), Some(nudge)].into_iter().flatten() {
-                    state.history.push(msg.clone());
-                    state.last_good.push(msg);
+                if let Some(w) = &mut state.atif { w.record_agent(&reply, reason_txt.as_deref(), &redacted, None, &secret_map, &state.meter); w.push_user("[truncated: max_tokens]", &state.meter); }
+                for msg in [(!redacted.is_empty()).then(|| json!({"role": "assistant", "content": redacted})), Some(json!({"role": "user", "content": "[truncated: max_tokens]"}))].into_iter().flatten() {
+                    state.history.push(msg.clone()); state.last_good.push(msg);
                 }
                 paths.save_history(&state.history)?;
                 continue;
@@ -134,12 +127,9 @@ pub fn run_turn(
             if let Some(w) = &mut state.atif { w.record_agent(&reply, reason_txt.as_deref(), &final_text, None, &secret_map, &state.meter); }
             state.history.push(json!({"role": "assistant", "content": final_text}));
             paths.save_history(&state.history)?;
-            if options.steer_queue.as_ref().is_some_and(|q| q.lock().ok().is_some_and(|g| !g.is_empty())) {
-                state.last_good = state.history.clone();
-                continue;
-            }
+            if options.steer_queue.as_ref().is_some_and(|q| q.lock().ok().is_some_and(|g| !g.is_empty())) { state.last_good = state.history.clone(); continue; }
             paths.save_meter(&state.meter)?;
-            write_turn_state(paths, &turn_id, "completed", round + 1, &[], &[]);
+            write_turn_state(paths, &conv_id, &turn_id, "completed", round_no, &[], &[], &[]);
             on_event("done");
             let files = paths.drain_outbox()?.into_iter().map(|p| p.display().to_string()).collect();
             return Ok(TurnOutput { session: paths.session_id.clone(), reply: final_text, files, meter: state.meter, cancelled: false, stopped_reason: None });
@@ -151,22 +141,21 @@ pub fn run_turn(
         memory::redact_history_with_needles(std::slice::from_mut(&mut in_flight), &secret_needles);
         state.history.push(in_flight.clone());
         state.last_good.push(in_flight.clone());
-        let saved_bytes = serde_json::to_vec_pretty(&state.history)?;
+        let (saved_bytes, before_len) = (serde_json::to_vec_pretty(&state.history)?, state.history.len());
         let saved_hash = memory::fnv1a_64(&saved_bytes);
-        let before_len = state.history.len();
         session::write_atomic(&paths.history, &saved_bytes, false)?;
 
         let call_ids: Vec<String> = reply.tool_calls.iter().map(|c| c.id.clone()).collect();
-        write_turn_state(paths, &turn_id, "running", round + 1, &[], &call_ids);
-        on_event(&format!("running {} tool call(s) (round {})", call_ids.len(), round + 1));
+        write_turn_state(paths, &conv_id, &turn_id, "running", round_no, &call_ids, &[], &call_ids);
+        on_event(&format!("running {} tool call(s) (round {round_no})", call_ids.len()));
 
         if chrome.is_none() { chrome = chrome_cdp::discover(Some(&paths.root), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref()); }
         let results: Vec<(String, String)> = std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel::<(usize, String, String)>();
             for (idx, call) in reply.tool_calls.iter().enumerate() {
-                let (c, tx) = (chrome.clone(), tx.clone());
+                let (c, tx, exec_scope) = (chrome.clone(), tx.clone(), format!("{turn_id}-r{round_no}-i{idx}"));
                 scope.spawn(move || {
-                    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_call(paths, c.as_ref(), call, cancelled)))
+                    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_call(paths, c.as_ref(), &exec_scope, call, cancelled)))
                         .unwrap_or_else(|_| json!({"error": "tool thread panicked"}).to_string());
                     let _ = tx.send((idx, call.id.clone(), out));
                 });
@@ -175,44 +164,37 @@ pub fn run_turn(
             let mut ordered: Vec<Option<(String, String)>> = vec![None; reply.tool_calls.len()];
             let (mut done_ids, mut pending_ids) = (Vec::new(), call_ids.clone());
             for (idx, id, out) in rx {
-                done_ids.push(id.clone());
-                pending_ids.retain(|x| x != &id);
-                write_turn_state(paths, &turn_id, "running", round + 1, &done_ids, &pending_ids);
+                done_ids.push(id.clone()); pending_ids.retain(|x| x != &id);
+                write_turn_state(paths, &conv_id, &turn_id, "running", round_no, &call_ids, &done_ids, &pending_ids);
                 ordered[idx] = Some((id, out));
             }
-            ordered.into_iter().zip(&reply.tool_calls).map(|(opt, call)| {
-                opt.unwrap_or_else(|| (call.id.clone(), json!({"error": "tool thread panicked"}).to_string()))
-            }).collect()
+            ordered.into_iter().zip(&reply.tool_calls).map(|(opt, call)| opt.unwrap_or_else(|| (call.id.clone(), json!({"error": "tool thread panicked"}).to_string()))).collect()
         });
 
         state.meter.tool_calls += reply.tool_calls.len() as u64;
-        if let Some(w) = &mut state.atif {
-            w.record_agent(&reply, reason_txt.as_deref(), &secrets::redact_with_needles(&reply.text, &secret_needles), Some(&results), &secret_map, &state.meter);
-        }
+        if let Some(w) = &mut state.atif { w.record_agent(&reply, reason_txt.as_deref(), &secrets::redact_with_needles(&reply.text, &secret_needles), Some(&results), &secret_map, &state.meter); }
 
         let (edit_note, extra_after) = adopt_history_edit(paths, &mut state.history, saved_hash, saved_bytes.len(), before_len, in_flight, &results, &secret_needles, &mut state.edited_pending, &mut state.meter);
-        let observed = drain_observations(paths, &call_ids);
+        let (observed, obs_paths) = drain_observations(paths, Some((&turn_id, round_no)), &call_ids);
         paths.save_meter(&state.meter)?;
         let meter_line = state.meter.summary_line_with_window(ctx_window, state.history.len() + results.len() + extra_after.len() + observed.len());
         for (idx, (call_id, content)) in results.into_iter().enumerate() {
-            let base_body = format!("{content}\n[meter] {meter_line}");
-            state.last_good.push(json!({"role": "tool", "tool_call_id": call_id, "content": base_body}));
-            let body = if idx == 0 { match &edit_note { Some(n) => format!("{base_body}\n{n}"), None => base_body } } else { base_body };
+            let base = format!("{content}\n[meter] {meter_line}");
+            state.last_good.push(json!({"role": "tool", "tool_call_id": call_id, "content": base}));
+            let body = if idx == 0 { match &edit_note { Some(n) => format!("{base}\n{n}"), None => base } } else { base };
             state.history.push(json!({"role": "tool", "tool_call_id": call_id, "content": body}));
         }
         state.history.extend(extra_after);
-        for obs in observed {
-            state.last_good.push(obs.clone());
-            state.history.push(obs);
-        }
+        for obs in observed { state.last_good.push(obs.clone()); state.history.push(obs); }
         paths.save_history(&state.history)?;
+        for p in obs_paths { let _ = fs::remove_file(p); }
     }
 
     let msg = format!("Paused: reached max tool rounds ({}) in one turn.", options.max_rounds);
     state.history.push(json!({"role": "assistant", "content": msg}));
     let _ = paths.save_history(&state.history);
     let _ = paths.save_meter(&state.meter);
-    write_turn_state(paths, &turn_id, "paused", options.max_rounds, &[], &[]);
+    write_turn_state(paths, &conv_id, &turn_id, "paused", options.max_rounds, &[], &[], &[]);
     on_event("paused (max_rounds)");
     let files = paths.drain_outbox()?.into_iter().map(|p| p.display().to_string()).collect();
     Ok(TurnOutput { session: paths.session_id.clone(), reply: msg, files, meter: state.meter, cancelled: false, stopped_reason: Some("max_rounds".into()) })
@@ -222,25 +204,30 @@ fn drain_steer_queue(options: &AgentOptions, paths: &SessionPaths, secret_needle
     let Some(q) = &options.steer_queue else { return Ok(()); };
     let drained: Vec<SteerMessage> = q.lock().map(|mut g| g.drain(..).collect()).unwrap_or_default();
     if drained.is_empty() { return Ok(()); }
+    let mut to_ack = Vec::new();
     for item in drained {
         let text = secrets::redact_with_needles(&item.text, secret_needles);
         if let Some(w) = &mut state.atif { w.push_user(&text, &state.meter); }
         let mut m = json!({"role": "user", "content": text});
         if !item.images.is_empty() { m["images"] = json!(item.images); }
-        state.history.push(m.clone());
-        state.last_good.push(m);
+        if !item.ack_items.is_empty() { m["event_ids"] = json!(item.ack_items.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>()); }
+        state.history.push(m.clone()); state.last_good.push(m);
+        to_ack.extend(item.ack_items);
     }
-    paths.save_history(&state.history)
+    paths.save_history(&state.history)?;
+    commit_event_acks(paths, &to_ack);
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_with_recovery(
-    model: &ModelClient, paths: &SessionPaths, sys: &str, ctx_window: u64,
+    model: &ModelClient, paths: &SessionPaths, conv_id: &str, sys: &str, ctx_window: u64,
     secret_map: &BTreeMap<String, String>, secret_needles: &[String], state: &mut TurnState,
 ) -> Result<ModelReply> {
     let (mut overflow_trims, mut reverted, mut stripped_imgs) = (0u8, false, 0u8);
     for _attempt in 0..6 {
         let outbound = attach_in_turn_reasoning(&state.history, &state.reasoning);
-        match model.complete_with_cache(&paths.session_id, sys, outbound.as_deref().unwrap_or(&state.history), Some(&paths.workspace), Some(&mut state.image_cache)) {
+        match model.complete_with_cache(conv_id, sys, outbound.as_deref().unwrap_or(&state.history), Some(&paths.workspace), Some(&mut state.image_cache)) {
             Ok(r) => {
                 state.edited_pending = false;
                 state.last_good = state.history.clone();
@@ -272,10 +259,10 @@ fn call_with_recovery(
     bail!("model call failed after recovery attempts")
 }
 
-fn execute_call(paths: &SessionPaths, chrome: Option<&chrome_cdp::ChromeEndpoints>, call: &ToolCall, cancelled: &Arc<AtomicBool>) -> String {
+fn execute_call(paths: &SessionPaths, chrome: Option<&chrome_cdp::ChromeEndpoints>, turn_id: &str, call: &ToolCall, cancelled: &Arc<AtomicBool>) -> String {
     if call.name != "bash" { return json!({"error": format!("unknown tool '{}'; only 'bash' is available", call.name)}).to_string(); }
     let Some(command) = call.arguments["command"].as_str() else { return json!({"error": "missing required string argument 'command'"}).to_string(); };
-    match bash::run_call(paths, chrome, &call.id, command, call.arguments["timeout_s"].as_u64().unwrap_or(120), cancelled) {
+    match bash::run_call_in_turn(paths, chrome, Some(turn_id), &call.id, command, call.arguments["timeout_s"].as_u64().unwrap_or(120), cancelled) {
         Ok(res) => serde_json::to_string(&res).unwrap_or(res.output),
         Err(err) => json!({"error": format!("{err:#}")}).to_string(),
     }

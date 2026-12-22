@@ -1,11 +1,12 @@
 use crate::session::{floor_char_boundary, http_client, http_fast};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use reqwest::blocking::multipart;
 use serde_json::{json, Value};
 use std::{fs, io::Read, path::Path, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread, time::Duration};
 
 pub(super) fn tg_json_api(api_base: &str, token: &str, method: &str, body: &Value) -> Result<Value> {
-    let resp = http_client().post(format!("{}/bot{token}/{method}", api_base.trim_end_matches('/'))).json(body).send().with_context(|| format!("Telegram {method} failed"))?;
+    let resp = http_client().post(format!("{}/bot{token}/{method}", api_base.trim_end_matches('/'))).json(body).send()
+        .map_err(|e| anyhow!("Telegram {method} failed: {}", e.without_url()))?;
     let (status, data) = (resp.status(), resp.json::<Value>().unwrap_or(Value::Null));
     if !status.is_success() || data["ok"].as_bool() != Some(true) { bail!("Telegram {method} HTTP {status}: {}", data["description"].as_str().unwrap_or("failed")); }
     Ok(data["result"].clone())
@@ -26,37 +27,46 @@ pub(super) fn send_text_api(api_base: &str, token: &str, chat_id: i64, text: &st
     Ok(())
 }
 
-pub(super) fn send_files_api(api_base: &str, token: &str, chat_id: i64, paths: &[String], reply_to: Option<i64>) -> Result<()> {
-    let base = api_base.trim_end_matches('/');
-    let (photos, others): (Vec<&str>, Vec<&str>) = paths.iter().map(String::as_str).partition(|p| is_sendable_photo(p));
-    for (idx, batch) in photos.chunks(10).enumerate() {
-        if batch.len() >= 2 {
-            let mut form = multipart::Form::new().text("chat_id", chat_id.to_string());
-            if idx == 0 { if let Some(mid) = reply_to { form = form.text("reply_parameters", json!({"message_id": mid, "allow_sending_without_reply": true}).to_string()); } }
-            let mut media = Vec::new();
-            for (i, path) in batch.iter().enumerate() {
-                let f = format!("photo{i}");
-                form = form.part(f.clone(), multipart::Part::bytes(fs::read(path)?).file_name(clean_filename(path)));
-                media.push(json!({"type": "photo", "media": format!("attach://{f}")}));
-            }
-            let resp = http_client().post(format!("{base}/bot{token}/sendMediaGroup")).multipart(form.text("media", Value::Array(media).to_string())).send()?;
-            if !resp.status().is_success() { bail!("Telegram sendMediaGroup HTTP {}: {}", resp.status(), resp.text().unwrap_or_default()); }
-        } else if let Some(single) = batch.first() {
-            send_single_file_api(base, token, chat_id, single, true, reply_to)?;
-        }
-    }
-    for path in others { send_single_file_api(base, token, chat_id, path, false, reply_to)?; }
+fn post_multipart(base: &str, token: &str, method: &str, mut form: multipart::Form, reply_to: Option<i64>) -> Result<()> {
+    if let Some(mid) = reply_to { form = form.text("reply_parameters", json!({"message_id": mid, "allow_sending_without_reply": true}).to_string()); }
+    let resp = http_client().post(format!("{base}/bot{token}/{method}")).multipart(form).send().map_err(|e| anyhow!("Telegram {method} failed: {}", e.without_url()))?;
+    if !resp.status().is_success() { bail!("Telegram {method} HTTP {}: {}", resp.status(), resp.text().unwrap_or_default()); }
     Ok(())
 }
 
-fn send_single_file_api(base: &str, token: &str, chat_id: i64, path: &str, as_photo: bool, reply_to: Option<i64>) -> Result<()> {
-    let name = clean_filename(path);
+pub(super) fn send_files_api(api_base: &str, token: &str, chat_id: i64, paths: &[String], reply_to: Option<i64>) -> Result<()> {
+    let base = api_base.trim_end_matches('/');
+    let (mut photo_batch, mut sent_reply): (Vec<(String, Vec<u8>)>, bool) = (Vec::new(), false);
+    let flush_photos = |batch: &mut Vec<(String, Vec<u8>)>, sent: &mut bool| -> Result<()> {
+        if batch.is_empty() { return Ok(()); }
+        let rt = (!std::mem::replace(sent, true)).then_some(reply_to).flatten();
+        if batch.len() == 1 { let (name, bytes) = batch.remove(0); return send_single_file_api(base, token, chat_id, &name, bytes, true, rt); }
+        let (mut form, mut media) = (multipart::Form::new().text("chat_id", chat_id.to_string()), Vec::with_capacity(batch.len()));
+        for (i, (name, bytes)) in batch.drain(..).enumerate() {
+            let f = format!("photo{i}");
+            form = form.part(f.clone(), multipart::Part::bytes(bytes).file_name(name));
+            media.push(json!({"type": "photo", "media": format!("attach://{f}")}));
+        }
+        post_multipart(base, token, "sendMediaGroup", form.text("media", Value::Array(media).to_string()), rt)
+    };
+    for path in paths {
+        let bytes = fs::read(path)?;
+        if is_sendable_photo_bytes(path, &bytes) {
+            photo_batch.push((clean_filename(path), bytes));
+            if photo_batch.len() == 10 { flush_photos(&mut photo_batch, &mut sent_reply)?; }
+        } else {
+            flush_photos(&mut photo_batch, &mut sent_reply)?;
+            let rt = (!std::mem::replace(&mut sent_reply, true)).then_some(reply_to).flatten();
+            send_single_file_api(base, token, chat_id, &clean_filename(path), bytes, false, rt)?;
+        }
+    }
+    flush_photos(&mut photo_batch, &mut sent_reply)
+}
+
+fn send_single_file_api(base: &str, token: &str, chat_id: i64, name: &str, bytes: Vec<u8>, as_photo: bool, reply_to: Option<i64>) -> Result<()> {
     let (method, field) = if as_photo { ("sendPhoto", "photo") } else if name.to_ascii_lowercase().ends_with(".mp4") { ("sendVideo", "video") } else { ("sendDocument", "document") };
-    let mut form = multipart::Form::new().text("chat_id", chat_id.to_string()).part(field, multipart::Part::bytes(fs::read(path)?).file_name(name));
-    if let Some(mid) = reply_to { form = form.text("reply_parameters", json!({"message_id": mid, "allow_sending_without_reply": true}).to_string()); }
-    let resp = http_client().post(format!("{base}/bot{token}/{method}")).multipart(form).send()?;
-    if !resp.status().is_success() { bail!("Telegram {method} HTTP {}: {}", resp.status(), resp.text().unwrap_or_default()); }
-    Ok(())
+    let form = multipart::Form::new().text("chat_id", chat_id.to_string()).part(field, multipart::Part::bytes(bytes).file_name(name.to_owned()));
+    post_multipart(base, token, method, form, reply_to)
 }
 
 pub fn send_proactive_text(api_base: &str, token: &str, chat_id: i64, text: &str) -> Result<()> {
@@ -73,9 +83,7 @@ pub fn start_typing(api_base: &str, token: &str, chat_id: i64) -> Arc<AtomicBool
     stop
 }
 
-pub(super) fn is_silent_reply(reply: &str) -> bool {
-    matches!(reply.trim().to_ascii_lowercase().as_str(), "" | "no_reply" | "[no_reply]" | "[silent]" | "[empty]")
-}
+pub(super) fn is_silent_reply(reply: &str) -> bool { matches!(reply.trim().to_ascii_lowercase().as_str(), "" | "no_reply" | "[no_reply]" | "[silent]" | "[empty]") }
 
 pub fn deliver_proactive(api_base: &str, token: &str, chat_id: i64, reply: &str, files: &[String]) -> Result<()> {
     if !is_silent_reply(reply) { send_proactive_text(api_base, token, chat_id, reply)?; }
@@ -84,44 +92,31 @@ pub fn deliver_proactive(api_base: &str, token: &str, chat_id: i64, reply: &str,
 }
 
 pub fn send_reaction(api_base: &str, token: &str, chat_id: i64, message_id: i64, emoji: &str) -> Result<String> {
-    let e = emoji.trim();
-    let e = if e.is_empty() { "👍" } else { e };
+    let e = match emoji.trim() { "" => "👍", s => s };
     tg_json_api(api_base, token, "setMessageReaction", &json!({"chat_id": chat_id, "message_id": message_id, "reaction": [{"type": "emoji", "emoji": e}]}))?;
     Ok(e.to_owned())
 }
 
 pub fn send_inline_keyboard(api_base: &str, token: &str, chat_id: i64, question: &str, ask_id: &str, options: &[String]) -> Result<i64> {
-    let rows: Vec<Value> = options.iter().enumerate().map(|(i, label)| {
-        json!([{"text": label, "callback_data": format!("ask:{ask_id}:{i}")}])
-    }).collect();
-    let body = json!({
-        "chat_id": chat_id,
-        "text": markdown_to_telegram_html(question),
-        "parse_mode": "HTML",
-        "reply_markup": {"inline_keyboard": rows},
-    });
-    let res = tg_json_api(api_base, token, "sendMessage", &body).or_else(|_| {
-        tg_json_api(api_base, token, "sendMessage", &json!({"chat_id": chat_id, "text": question, "reply_markup": {"inline_keyboard": rows}}))
-    })?;
+    let rows: Vec<Value> = options.iter().enumerate().map(|(i, label)| json!([{"text": label, "callback_data": format!("ask:{ask_id}:{i}")}])).collect();
+    let res = tg_json_api(api_base, token, "sendMessage", &json!({"chat_id": chat_id, "text": markdown_to_telegram_html(question), "parse_mode": "HTML", "reply_markup": {"inline_keyboard": rows}}))
+        .or_else(|_| tg_json_api(api_base, token, "sendMessage", &json!({"chat_id": chat_id, "text": question, "reply_markup": {"inline_keyboard": rows}})))?;
     Ok(res["message_id"].as_i64().unwrap_or(0))
 }
 
 pub fn answer_callback_query(api_base: &str, token: &str, callback_id: &str, text: &str) -> Result<()> {
-    let _ = tg_json_api(api_base, token, "answerCallbackQuery", &json!({"callback_query_id": callback_id, "text": text}))?;
-    Ok(())
+    tg_json_api(api_base, token, "answerCallbackQuery", &json!({"callback_query_id": callback_id, "text": text})).map(|_| ())
 }
 
 pub fn edit_message_text(api_base: &str, token: &str, chat_id: i64, message_id: i64, text: &str) -> Result<()> {
-    if message_id <= 0 { return Ok(()); }
-    let _ = tg_json_api(api_base, token, "editMessageText", &json!({"chat_id": chat_id, "message_id": message_id, "text": text}));
+    if message_id > 0 { let _ = tg_json_api(api_base, token, "editMessageText", &json!({"chat_id": chat_id, "message_id": message_id, "text": text})); }
     Ok(())
 }
 
 fn is_photo(path: &str) -> bool { let l = path.to_ascii_lowercase(); l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".png") || l.ends_with(".webp") }
-
-pub(super) fn is_sendable_photo(path: &str) -> bool {
-    is_photo(path) && !(path.to_ascii_lowercase().ends_with(".png") && fs::read(path).is_ok_and(|b| png_has_transparency(&b)))
-}
+fn is_sendable_photo_bytes(path: &str, bytes: &[u8]) -> bool { is_photo(path) && !(path.to_ascii_lowercase().ends_with(".png") && png_has_transparency(bytes)) }
+#[cfg(test)]
+pub(super) fn is_sendable_photo(path: &str) -> bool { fs::read(path).is_ok_and(|b| is_sendable_photo_bytes(path, &b)) }
 
 /// Streaming O(width) PNG alpha check: opaque RGBA screenshots stay photo albums while transparent PNGs send via `sendDocument`.
 pub fn png_has_transparency(bytes: &[u8]) -> bool {

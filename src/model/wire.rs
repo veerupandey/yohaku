@@ -104,8 +104,9 @@ pub(super) fn resolve_images_for_request<'a>(history: &'a [Value], workspace: Op
             if raw.starts_with("data:") || raw.starts_with("http://") || raw.starts_with("https://") { resolved.push(json!(raw)); continue; }
             let p = Path::new(raw);
             let full = if p.is_absolute() { p.to_path_buf() } else { workspace.map_or_else(|| p.to_path_buf(), |ws| ws.join(p)) };
+            let is_immutable = full.parent().and_then(|d| d.file_name()) == Some(std::ffi::OsStr::new("media"));
             let meta_res = fs::metadata(&full);
-            let cache_key = cache.is_some().then(|| meta_res.as_ref().ok().map(|m| {
+            let cache_key = (cache.is_some() && is_immutable).then(|| meta_res.as_ref().ok().map(|m| {
                 let mt = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
                 format!("{}|{}|{mt}", full.display(), m.len())
             })).flatten();

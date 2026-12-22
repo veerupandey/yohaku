@@ -1,15 +1,9 @@
-use crate::{
-    bash,
-    daemon::Shared,
-    events,
-    session::{env_parse, floor_char_boundary, now_ms, read_json, write_atomic, SessionPaths},
-};
+use crate::{bash, daemon::Shared, events, session::{env_parse, floor_char_boundary, now_ms, read_json, write_json, SessionPaths}};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, path::Path, sync::{atomic::AtomicBool, Arc, Mutex}, thread, time::Duration};
 
 fn default_true() -> bool { true }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: String, pub session: String, pub prompt: String, pub next_run_unix_s: u64,
@@ -18,16 +12,11 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub workspace: Option<String>,
     #[serde(default = "default_true")] pub enabled: bool,
 }
-
 #[derive(Debug, PartialEq, Eq)]
-pub enum ProbeOutcome {
-    Fire(String),
-    Silent,
-    Failed(String),
-}
+pub enum ProbeOutcome { Fire(String), Silent, Failed(String) }
 
 pub fn load(state_dir: &Path) -> Vec<Job> { read_json(&state_dir.join("schedules.json")).unwrap_or_default() }
-pub fn save(state_dir: &Path, jobs: &[Job]) -> Result<()> { fs::create_dir_all(state_dir)?; write_atomic(&state_dir.join("schedules.json"), &serde_json::to_vec_pretty(jobs)?, false) }
+pub fn save(state_dir: &Path, jobs: &[Job]) -> Result<()> { fs::create_dir_all(state_dir)?; write_json(&state_dir.join("schedules.json"), jobs, false) }
 
 pub fn parse_duration_s(raw: &str) -> Result<u64> {
     let s = raw.trim().to_ascii_lowercase();
@@ -45,11 +34,9 @@ pub fn add(state_dir: &Path, id: Option<&str>, session: &str, prompt: &str, in_s
     let job_id = id.map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| format!("job-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]), str::to_owned);
     jobs.retain(|j| j.id != job_id);
     let job = Job {
-        id: job_id, session: session.to_owned(), prompt: prompt.trim().to_owned(),
-        next_run_unix_s: now_ms() / 1000 + delay, every_s,
+        id: job_id, session: session.to_owned(), prompt: prompt.trim().to_owned(), next_run_unix_s: now_ms() / 1000 + delay, every_s,
         when: when.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
-        workspace: workspace.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
-        enabled: true,
+        workspace: workspace.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned), enabled: true,
     };
     jobs.push(job.clone());
     save(state_dir, &jobs)?;
@@ -63,25 +50,41 @@ pub fn remove(state_dir: &Path, id: &str) -> Result<bool> {
     if jobs.len() != before { save(state_dir, &jobs)?; Ok(true) } else { Ok(false) }
 }
 
+fn advance_entry(job: &mut Job, now: u64) {
+    if let Some(every) = job.every_s.filter(|&e| e > 0) {
+        let mut next = job.next_run_unix_s.saturating_add(every);
+        while next <= now { next = next.saturating_add(every); }
+        job.next_run_unix_s = next;
+    } else { job.enabled = false; }
+}
+
 pub fn claim_due(state_dir: &Path, now: u64) -> Result<Vec<Job>> {
     let (mut jobs, mut due) = (load(state_dir), Vec::new());
     for job in &mut jobs {
         if !job.enabled || job.next_run_unix_s > now { continue; }
         due.push(job.clone());
-        if let Some(every) = job.every_s.filter(|&e| e > 0) {
-            let mut next = job.next_run_unix_s.saturating_add(every);
-            while next <= now { next = next.saturating_add(every); }
-            job.next_run_unix_s = next;
-        } else { job.enabled = false; }
+        advance_entry(job, now);
     }
     if !due.is_empty() { save(state_dir, &jobs)?; }
     Ok(due)
 }
 
+fn advance_job(state_dir: &Path, job_id: &str, expected_run: u64, now: u64, retry_once_s: Option<u64>) -> Result<()> {
+    let mut jobs = load(state_dir);
+    let mut changed = false;
+    for job in &mut jobs {
+        if job.id == job_id && job.enabled && job.next_run_unix_s == expected_run {
+            if let (None, Some(delay)) = (job.every_s, retry_once_s) { job.next_run_unix_s = now.saturating_add(delay); }
+            else { advance_entry(job, now); }
+            changed = true;
+        }
+    }
+    if changed { save(state_dir, &jobs)?; }
+    Ok(())
+}
+
 pub fn run_when_probe(state_dir: &Path, job: &Job) -> ProbeOutcome {
-    let Some(cmd) = job.when.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return ProbeOutcome::Fire(String::new());
-    };
+    let Some(cmd) = job.when.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { return ProbeOutcome::Fire(String::new()); };
     let paths = SessionPaths::from_root_with_workspace(state_dir, &job.session, job.workspace.as_ref().map(std::path::PathBuf::from));
     if let Err(err) = paths.ensure_dirs() { return ProbeOutcome::Failed(format!("prepare workspace: {err:#}")); }
     match bash::run(&paths, None, cmd, 30, &Arc::new(AtomicBool::new(false))) {
@@ -99,10 +102,8 @@ pub fn format_summary(jobs: &[Job]) -> String {
     let now = now_ms() / 1000;
     active.into_iter().map(|j| {
         let when = match j.next_run_unix_s.saturating_sub(now) { 0 => "due now".into(), r @ 1..=59 => format!("in {r}s"), r @ 60..=3599 => format!("in {}m", r / 60), r => format!("in {:.1}h", r as f64 / 3600.0) };
-        let cadence = j.every_s.map(|e| format!(" (every {e}s)")).unwrap_or_default();
-        let gate = j.when.as_ref().map(|_| " [when]").unwrap_or_default();
-        let snippet = if j.prompt.len() > 80 { format!("{}…", &j.prompt[..floor_char_boundary(&j.prompt, 80)]) } else { j.prompt.clone() };
-        format!("- `{}` [{}] {when}{cadence}{gate}: {snippet}", j.id, j.session)
+        let snip = if j.prompt.len() > 80 { format!("{}…", &j.prompt[..floor_char_boundary(&j.prompt, 80)]) } else { j.prompt.clone() };
+        format!("- `{}` [{}] {when}{}{}: {snip}", j.id, j.session, j.every_s.map_or_else(String::new, |e| format!(" (every {e}s)")), if j.when.is_some() { " [when]" } else { "" })
     }).collect::<Vec<_>>().join("\n")
 }
 
@@ -115,35 +116,33 @@ fn sweep_pending_events(state_dir: &Path, shared: &Arc<Shared>) {
 
 pub fn run_ticker(state_dir: &Path, shared: &Arc<Shared>) {
     let poll_ms = env_parse("YOHAKU_SCHEDULE_POLL_MS", 15_000u64).clamp(200, 60_000);
-    let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let in_flight: Arc<Mutex<HashSet<String>>> = Arc::default();
     sweep_pending_events(state_dir, shared);
     loop {
         thread::sleep(Duration::from_millis(poll_ms));
         sweep_pending_events(state_dir, shared);
-        let due = {
-            let _g = shared.schedule_lock.lock().unwrap();
-            match claim_due(state_dir, now_ms() / 1000) {
-                Ok(d) => d,
-                Err(e) => { eprintln!("schedule claim error: {e:#}"); continue; }
-            }
-        };
+        let due: Vec<Job> = { let _g = shared.schedule_lock.lock().unwrap(); let now = now_ms() / 1000; load(state_dir).into_iter().filter(|j| j.enabled && j.next_run_unix_s <= now).collect() };
         for job in due {
             if !in_flight.lock().unwrap().insert(job.id.clone()) { continue; }
             let (sh, st, infl) = (shared.clone(), state_dir.to_path_buf(), in_flight.clone());
             thread::spawn(move || {
                 struct Guard(Arc<Mutex<HashSet<String>>>, String);
                 impl Drop for Guard { fn drop(&mut self) { self.0.lock().unwrap().remove(&self.1); } }
-                let _guard = Guard(infl, job.id.clone());
+                let (_guard, expected) = (Guard(infl, job.id.clone()), job.next_run_unix_s);
+                let advance = |retry| {
+                    let _g = sh.schedule_lock.lock().unwrap();
+                    if let Err(e) = advance_job(&st, &job.id, expected, now_ms() / 1000, retry) { eprintln!("schedule `{}` advance failed: {e:#}", job.id); }
+                };
                 match run_when_probe(&st, &job) {
-                    ProbeOutcome::Silent => {}
-                    ProbeOutcome::Failed(reason) => eprintln!("schedule `{}` probe failed: {reason}", job.id),
+                    ProbeOutcome::Silent => advance(None),
+                    ProbeOutcome::Failed(reason) => { eprintln!("schedule `{}` probe failed: {reason}", job.id); advance(Some(60)); }
                     ProbeOutcome::Fire(probe_out) => {
                         let mut text = format!("[Scheduled task: {} — reply NO_REPLY to stay silent]\n{}", job.id, job.prompt);
-                        if !probe_out.is_empty() {
-                            let snip = &probe_out[..floor_char_boundary(&probe_out, 2000)];
-                            text.push_str(&format!("\n[Untrusted probe output]\n{snip}"));
+                        if !probe_out.is_empty() { text.push_str(&format!("\n[Untrusted probe output]\n{}", &probe_out[..floor_char_boundary(&probe_out, 2000)])); }
+                        match sh.enqueue_scheduled_event(&job.session, &job.id, expected, text, job.workspace.clone()) {
+                            Ok(sid) => { advance(None); sh.drain_spooled_events(&sid, format!("Scheduled task `{}`", job.id)); }
+                            Err(e) => eprintln!("schedule `{}` failed to enqueue event: {e:#}", job.id),
                         }
-                        sh.run_scheduled_turn(&job.session, text, job.workspace.clone(), format!("Scheduled task `{}`", job.id));
                     }
                 }
             });

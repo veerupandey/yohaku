@@ -1,18 +1,8 @@
 use crate::session::{env_parse, env_str, http_fast};
 use serde_json::Value;
-use std::{
-    io::{BufRead, BufReader},
-    process::{Child, Command, Stdio},
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{io::{BufRead, BufReader}, process::{Child, Command, Stdio}, sync::mpsc, thread, time::{Duration, Instant}};
 
-pub(super) struct Exposure {
-    pub(super) base_url: String,
-    pub(super) tailscale_port: Option<u16>,
-    pub(super) cloudflared: Option<Child>,
-}
+pub(super) struct Exposure { pub(super) base_url: String, pub(super) tailscale_port: Option<u16>, pub(super) cloudflared: Option<Child> }
 
 impl Exposure {
     fn local(base_url: String) -> Self { Self { base_url, tailscale_port: None, cloudflared: None } }

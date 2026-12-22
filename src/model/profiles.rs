@@ -23,67 +23,41 @@ fn split_spec(spec: &str) -> (&str, Option<&str>) {
     spec.trim().split_once('@').map_or((spec.trim(), None), |(t, e)| (t.trim(), Some(e.trim()).filter(|s| !s.is_empty())))
 }
 
-fn apply_effort(cfg: &mut ProviderConfig, effort_ov: Option<&str>) {
+fn apply_override(spec: &str, dir: &Path, fallback: &impl Fn(&str) -> Option<String>, make_base: impl FnOnce(Option<&str>) -> Result<ProviderConfig>) -> Result<ProviderConfig> {
+    let (target, effort_ov) = split_spec(spec);
+    ensure!(!target.is_empty() || effort_ov.is_some(), "model cannot be empty");
+    let mut cfg = if !target.is_empty() {
+        match load_profile_cfg(target, dir, fallback) { Some(res) => res?, None => make_base(Some(target))? }
+    } else { make_base(None)? };
     if let Some(e) = effort_ov { cfg.effort = (!e.eq_ignore_ascii_case("default")).then(|| e.to_owned()); }
+    Ok(cfg)
 }
 
-fn load_profile_cfg(
-    target: &str,
-    dir: &Path,
-    fallback: &impl Fn(&str) -> Option<String>,
-) -> Option<Result<ProviderConfig>> {
+fn load_profile_cfg(target: &str, dir: &Path, fallback: &impl Fn(&str) -> Option<String>) -> Option<Result<ProviderConfig>> {
     let (prof, model_ov) = target.split_once(':').map_or((target, None), |(p, m)| (p.trim(), Some(m.trim()).filter(|s| !s.is_empty())));
     let path = dir.join(format!("{prof}.env"));
-    if prof.is_empty() || !prof.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) || !path.is_file() {
-        return None;
-    }
+    if prof.is_empty() || !prof.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) || !path.is_file() { return None; }
     Some((|| {
         let raw = fs::read_to_string(&path)?;
         let map: BTreeMap<&str, &str> = parse_env_file(&raw).collect();
-        ProviderConfig::from_lookup(|k| {
-            if k == "YOHAKU_MODEL_NAME" {
-                model_ov.map(str::to_owned).or_else(|| map.get(k).map(|&v| v.to_owned()))
-            } else {
-                map.get(k).map(|&v| v.to_owned()).or_else(|| k.ends_with("_API_KEY").then(|| fallback(k)).flatten())
-            }
-        })
+        ProviderConfig::from_lookup(|k| if k == "YOHAKU_MODEL_NAME" {
+            model_ov.map(str::to_owned).or_else(|| map.get(k).map(|&v| v.to_owned()))
+        } else { map.get(k).map(|&v| v.to_owned()).or_else(|| k.ends_with("_API_KEY").then(|| fallback(k)).flatten()) })
     })())
 }
 
 impl ProviderConfig {
-    pub fn from_env_with_override(spec: Option<&str>) -> Result<Self> {
-        Self::from_lookup_with_override(env_str, &default_config_dir().join("providers"), spec)
-    }
+    pub fn from_env_with_override(spec: Option<&str>) -> Result<Self> { Self::from_lookup_with_override(env_str, &default_config_dir().join("providers"), spec) }
 
     pub fn from_lookup_with_override(env: impl Fn(&str) -> Option<String>, dir: &Path, spec: Option<&str>) -> Result<Self> {
         let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else { return Self::from_lookup(env); };
-        let (target, effort_ov) = split_spec(raw);
-        ensure!(!target.is_empty() || effort_ov.is_some(), "model cannot be empty");
-        let mut cfg = if target.is_empty() {
-            Self::from_lookup(&env)?
-        } else if let Some(res) = load_profile_cfg(target, dir, &env) {
-            res?
-        } else {
-            Self::from_lookup(|k| if k == "YOHAKU_MODEL_NAME" { Some(target.to_owned()) } else { env(k) })?
-        };
-        apply_effort(&mut cfg, effort_ov);
-        Ok(cfg)
+        apply_override(raw, dir, &env, |t| Self::from_lookup(|k| if k == "YOHAKU_MODEL_NAME" { t.map(str::to_owned).or_else(|| env(k)) } else { env(k) }))
     }
 
     pub fn resolve_override(&self, spec: &str) -> Result<Self> { self.resolve_override_in(spec, &default_config_dir().join("providers"), env_str) }
 
     pub fn resolve_override_in(&self, spec: &str, dir: &Path, fallback: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let (target, effort_ov) = split_spec(spec);
-        ensure!(!target.is_empty() || effort_ov.is_some(), "model cannot be empty");
-        let mut cfg = if target.is_empty() {
-            self.clone()
-        } else if let Some(res) = load_profile_cfg(target, dir, &fallback) {
-            res?
-        } else {
-            Self { model: target.into(), ..self.clone() }
-        };
-        apply_effort(&mut cfg, effort_ov);
-        Ok(cfg)
+        apply_override(spec, dir, &fallback, |t| Ok(match t { Some(m) => Self { model: m.into(), ..self.clone() }, None => self.clone() }))
     }
 }
 

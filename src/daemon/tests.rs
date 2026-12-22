@@ -361,3 +361,124 @@ fn emit_event_wakes_idle_session_with_untrusted_tag() {
     assert_eq!(saved["reply"], "EVENT_OK");
     assert!(events::drain_pending(&dir, "ci").is_empty());
 }
+
+#[test]
+fn proactive_event_sweep_never_duplicates_and_cancel_preserves_uncommitted_steer() {
+    let dir = TempDir::new("yh-ev-dur");
+    let e1 = events::Event::new(events::Origin::External, "ci", "EVENT_ONE", vec![]);
+    let p1 = events::enqueue(&dir, "dur", &e1).unwrap();
+
+    let (entered, release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (e_flag, r_flag) = (entered.clone(), release.clone());
+    let seen_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sb = seen_bodies.clone();
+    let url = spawn_mock_http(move |step, req| {
+        sb.lock().unwrap().push(serde_json::to_string(&req).unwrap());
+        if step == 0 {
+            e_flag.store(true, Ordering::SeqCst);
+            while !r_flag.load(Ordering::SeqCst) { thread::sleep(Duration::from_millis(10)); }
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": "FIRST_DONE"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+        } else {
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": "RECOVERED_OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+        }
+    });
+
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "m"), AgentOptions::default(), "tok".into()));
+    let sh1 = shared.clone();
+    let t1 = thread::spawn(move || sh1.drain_spooled_events("dur", "E1".into()));
+
+    for _ in 0..100 { if entered.load(Ordering::SeqCst) { break; } thread::sleep(Duration::from_millis(10)); }
+    assert!(entered.load(Ordering::SeqCst) && shared.is_steerable("dur"));
+
+    // Two periodic sweeps while E1 is in-flight must NOT duplicate E1 into steer queue.
+    shared.drain_spooled_events("dur", "sweep1".into());
+    shared.drain_spooled_events("dur", "sweep2".into());
+    assert!(shared.steer_queues.lock().unwrap().get("dur").unwrap().lock().unwrap().is_empty());
+
+    // A brand-new event E2 arriving mid-turn steers into the active turn WITHOUT prematurely deleting its spool file.
+    let e2 = events::Event::new(events::Origin::External, "ci", "EVENT_TWO", vec![]);
+    let p2 = events::enqueue(&dir, "dur", &e2).unwrap();
+    shared.drain_spooled_events("dur", "sweep3".into());
+    assert_eq!(shared.steer_queues.lock().unwrap().get("dur").unwrap().lock().unwrap().len(), 1);
+    assert!(p2.is_file(), "E2 spool file must remain on disk until durably committed to history.json");
+
+    // Cancel the turn BEFORE E2 is committed to history; release mock server so turn exits cancelled.
+    shared.cancel("dur");
+    release.store(true, Ordering::SeqCst);
+    t1.join().unwrap();
+
+    // E1 was already durably adopted into history.json (and acked), while uncommitted E2 stays on disk.
+    assert!(!p1.is_file(), "adopted E1 should be acked on history commit");
+    assert!(p2.is_file(), "uncommitted steered E2 must remain on disk");
+    assert_eq!(events::drain_pending(&dir, "dur").len(), 1);
+
+    // Next drain adopts E2 once without duplicating E1.
+    shared.drain_spooled_events("dur", "recovery".into());
+    assert!(events::drain_pending(&dir, "dur").is_empty());
+    let last_req = seen_bodies.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last_req.matches("EVENT_ONE").count(), 1, "E1 must appear exactly once: {last_req}");
+    assert_eq!(last_req.matches("EVENT_TWO").count(), 1, "E2 must appear exactly once: {last_req}");
+}
+
+#[test]
+fn explicit_stop_suppresses_proactive_replay_on_subsequent_sweeps() {
+    let dir = TempDir::new("yh-stop-noreplay");
+    events::enqueue(&dir, "stop-s", &events::Event::new(events::Origin::External, "ci", "STOP_ME_ONCE", vec![])).unwrap();
+    let (entered, release, calls) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let (ef, rf, cf) = (entered.clone(), release.clone(), calls.clone());
+    let url = spawn_mock_http(move |_, _| {
+        cf.fetch_add(1, Ordering::SeqCst);
+        ef.store(true, Ordering::SeqCst);
+        while !rf.load(Ordering::SeqCst) { thread::sleep(Duration::from_millis(10)); }
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": "OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}))
+    });
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "m"), AgentOptions::default(), "tok".into()));
+    let sh1 = shared.clone();
+    let t = thread::spawn(move || sh1.drain_spooled_events("stop-s", "stop".into()));
+    for _ in 0..100 { if entered.load(Ordering::SeqCst) { break; } thread::sleep(Duration::from_millis(10)); }
+    shared.cancel("stop-s");
+    release.store(true, Ordering::SeqCst);
+    t.join().unwrap();
+
+    // Two subsequent periodic sweeps must NOT automatically replay the explicitly stopped event.
+    shared.drain_spooled_events("stop-s", "sweep1".into());
+    shared.drain_spooled_events("stop-s", "sweep2".into());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(events::drain_pending(&dir, "stop-s").is_empty());
+}
+
+#[test]
+fn concurrent_detached_registration_rejects_duplicate_and_proactive_non_tg_ignores_tg_model() {
+    let dir = TempDir::new("yh-det-race");
+    let hold = Arc::new(AtomicBool::new(true));
+    let h2 = hold.clone();
+    let seen_models: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sm = seen_models.clone();
+    let url = spawn_mock_http(move |_, req| {
+        if let Some(m) = req["model"].as_str() { sm.lock().unwrap().push(m.to_owned()); }
+        while h2.load(Ordering::SeqCst) { thread::sleep(Duration::from_millis(10)); }
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": "OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+    });
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "base-model"), AgentOptions::default(), "tok".into()));
+    shared.set_telegram_model_override(Some("tg-only-model".into()));
+
+    // Two concurrent detached launches for the same session: exactly one must succeed.
+    let (sh1, sh2) = (shared.clone(), shared.clone());
+    let b = Arc::new(std::sync::Barrier::new(2));
+    let (b1, b2) = (b.clone(), b.clone());
+    let r1 = thread::spawn(move || { b1.wait(); spawn_detached_say(&sh1, "dup".into(), "a".into(), vec![], None, None, None, false, None) });
+    let r2 = thread::spawn(move || { b2.wait(); spawn_detached_say(&sh2, "dup".into(), "b".into(), vec![], None, None, None, false, None) });
+    let oks = [r1.join().unwrap().is_ok(), r2.join().unwrap().is_ok()].into_iter().filter(|&x| x).count();
+    assert_eq!(oks, 1);
+
+    hold.store(false, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !shared.active_sessions().is_empty() && Instant::now() < deadline { thread::sleep(Duration::from_millis(15)); }
+
+    // Proactive event on non-Telegram CLI session must NOT inherit Telegram's model override.
+    shared.wake_session("cli-work", events::Event::new(events::Origin::External, "hook", "ping", vec![]), "cli".into());
+    assert_eq!(seen_models.lock().unwrap().last().map(String::as_str), Some("base-model"));
+    // Proactive event on Telegram session DOES use Telegram's model override.
+    shared.wake_session("telegram", events::Event::new(events::Origin::External, "hook", "ping", vec![]), "tg".into());
+    assert_eq!(seen_models.lock().unwrap().last().map(String::as_str), Some("tg-only-model"));
+}

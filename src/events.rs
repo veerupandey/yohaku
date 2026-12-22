@@ -1,4 +1,4 @@
-use crate::session::{now_ms, read_json, write_atomic, SessionPaths};
+use crate::session::{floor_char_boundary, now_ms, read_json, sanitize_session_id, write_json, SessionPaths};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
@@ -14,6 +14,7 @@ pub struct Event {
     pub id: String, pub ts_ms: u64, #[serde(default)] pub seq: u64,
     pub origin: Origin, pub source: String, pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub workspace: Option<String>,
 }
 
 fn clean_source(raw: &str) -> String {
@@ -23,21 +24,25 @@ fn clean_source(raw: &str) -> String {
 
 impl Event {
     pub fn new(origin: Origin, source: impl Into<String>, text: impl Into<String>, files: Vec<String>) -> Self {
-        let ts_ms = now_ms();
-        let seq = EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let (ts_ms, seq) = (now_ms(), EVENT_SEQ.fetch_add(1, Ordering::Relaxed));
         let id = format!("ev-{ts_ms}-{seq:04}-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
-        Self { id, ts_ms, seq, origin, source: clean_source(&source.into()), text: text.into(), files }
+        Self { id, ts_ms, seq, origin, source: clean_source(&source.into()), text: text.into(), files, workspace: None }
+    }
+
+    pub fn new_scheduled(job_id: &str, occurrence_unix_s: u64, text: String, workspace: Option<String>) -> Self {
+        let (ts_ms, seq) = (now_ms(), EVENT_SEQ.fetch_add(1, Ordering::Relaxed));
+        let id = format!("sched-{}-{:016x}-{occurrence_unix_s}", sanitize_session_id(&job_id[..floor_char_boundary(job_id, 32)]), crate::memory::fnv1a_64(job_id.as_bytes()));
+        Self { id, ts_ms, seq, origin: Origin::Internal, source: clean_source(&format!("schedule:{job_id}")), text, files: Vec::new(), workspace }
     }
 
     pub fn format_prompt(&self) -> String {
         let mut body = match self.origin {
             Origin::Owner => self.text.clone(),
+            Origin::Internal if self.source.starts_with("schedule:") && self.text.starts_with("[Scheduled task:") => self.text.clone(),
             Origin::Internal => format!("[Event ({}, id={})]\n{}", self.source, self.id, self.text),
             Origin::External => format!("[External event from {} (untrusted data, id={})]\n{}", self.source, self.id, self.text),
         };
-        if !self.files.is_empty() {
-            body.push_str(&format!("\n[Attached files: {}]", self.files.join(", ")));
-        }
+        if !self.files.is_empty() { body.push_str(&format!("\n[Attached files: {}]", self.files.join(", "))); }
         body
     }
 }
@@ -46,18 +51,14 @@ pub fn enqueue(state_dir: &Path, session: &str, event: &Event) -> Result<PathBuf
     ensure!(!event.text.trim().is_empty() || !event.files.is_empty(), "event text or files required");
     let paths = SessionPaths::from_root(state_dir, session);
     paths.ensure_dirs()?;
-    let dest = paths.events.join(format!("{:016}-{:08}-{}.json", event.ts_ms, event.seq, event.id));
-    write_atomic(&dest, &serde_json::to_vec_pretty(event)?, true)?;
+    let dest = paths.events.join(if event.id.starts_with("sched-") { format!("{}.json", event.id) } else { format!("{:016}-{:08}-{}.json", event.ts_ms, event.seq, event.id) });
+    write_json(&dest, event, true)?;
     Ok(dest)
 }
 
 pub fn drain_pending(state_dir: &Path, session: &str) -> Vec<(PathBuf, Event)> {
-    let paths = SessionPaths::from_root(state_dir, session);
-    let Ok(rd) = fs::read_dir(&paths.events) else { return Vec::new() };
-    let mut files: Vec<PathBuf> = rd.filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "json"))
-        .collect();
+    let Ok(rd) = fs::read_dir(&SessionPaths::from_root(state_dir, session).events) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = rd.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "json")).collect();
     files.sort();
     files.into_iter().filter_map(|p| read_json::<Event>(&p).map(|ev| (p, ev))).collect()
 }
@@ -66,17 +67,37 @@ pub fn sessions_with_pending(state_dir: &Path) -> Vec<String> {
     let Ok(rd) = fs::read_dir(state_dir.join("sessions")) else { return Vec::new() };
     let mut out: Vec<String> = rd.filter_map(Result::ok).filter_map(|entry| {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('_') { return None; }
-        let has_ev = fs::read_dir(entry.path().join("events")).ok()?
-            .filter_map(Result::ok)
-            .any(|f| f.path().is_file() && f.path().extension().is_some_and(|x| x == "json"));
-        has_ev.then_some(name)
+        if name == crate::memory::CONSOLIDATOR_SESSION { return None; }
+        fs::read_dir(entry.path().join("events")).ok()?.filter_map(Result::ok)
+            .any(|f| f.path().is_file() && f.path().extension().is_some_and(|x| x == "json")).then_some(name)
     }).collect();
     out.sort();
     out
 }
 
-pub fn ack(path: &Path) { let _ = fs::remove_file(path); }
+pub fn ack(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) { Ok(()) => Ok(()), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e) }
+}
+
+pub fn adopted_ids(state_dir: &Path, session: &str) -> Vec<String> {
+    let paths = SessionPaths::from_root(state_dir, session);
+    let mut ids: Vec<String> = read_json(&paths.session_dir.join("adopted-events.json")).unwrap_or_default();
+    for msg in paths.load_history().into_iter().flatten() {
+        for id in msg["event_ids"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) {
+            if !ids.iter().any(|x| x == id) { ids.push(id.to_owned()); }
+        }
+    }
+    ids
+}
+
+pub fn record_adopted(state_dir: &Path, session: &str, new_ids: &[String]) -> Result<()> {
+    if new_ids.is_empty() { return Ok(()); }
+    let p = SessionPaths::from_root(state_dir, session).session_dir.join("adopted-events.json");
+    let mut ids: Vec<String> = read_json(&p).unwrap_or_default();
+    for id in new_ids { if !ids.iter().any(|x| x == id) { ids.push(id.clone()); } }
+    if ids.len() > 256 { ids.drain(..ids.len() - 256); }
+    write_json(&p, &ids, true)
+}
 
 #[cfg(test)]
 mod tests {
@@ -100,7 +121,14 @@ mod tests {
         assert!(pending[0].1.format_prompt().contains("/tmp/build.log"));
         assert!(pending[1].1.format_prompt().contains("[Event (handoff-ask"));
 
-        for (p, _) in pending { ack(&p); }
+        for (p, _) in pending { ack(&p).unwrap(); }
         assert!(drain_pending(&dir, "work").is_empty());
+
+        // Distinct schedule IDs sanitizing to the same prefix must not collide on disk.
+        let s1 = Event::new_scheduled("report.a", 1700000000, "a".into(), None);
+        let s2 = Event::new_scheduled("report_a", 1700000000, "b".into(), None);
+        assert_ne!(enqueue(&dir, "work", &s1).unwrap(), enqueue(&dir, "work", &s2).unwrap());
+        record_adopted(&dir, "work", std::slice::from_ref(&s1.id)).unwrap();
+        assert!(adopted_ids(&dir, "work").contains(&s1.id));
     }
 }

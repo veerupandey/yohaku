@@ -1,52 +1,74 @@
-use super::{dispatch, PendingAsk, Request, Shared};
-use crate::{
-    agent,
-    events::{self, Event, Origin},
-    handoff,
-    model::ModelClient,
-    secrets,
-    session::{self, write_atomic, SessionPaths},
-    telegram,
-};
-use anyhow::{bail, Context, Result};
+use super::{PendingAsk, Shared};
+use crate::{agent, events::{self, Event, Origin}, handoff, model::ModelClient, secrets, session::{self, write_json, SessionPaths}, telegram};
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
-use std::{
-    io::{ErrorKind, Read}, net::TcpStream, path::PathBuf,
-    sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc},
-    thread, time::{Duration, Instant},
-};
+use std::{io::{ErrorKind, Read}, net::TcpStream, path::PathBuf, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread, time::{Duration, Instant}};
+
+struct ClaimGuard<'a>(&'a Shared, Vec<PathBuf>);
+impl Drop for ClaimGuard<'_> { fn drop(&mut self) { if !self.1.is_empty() { let mut c = self.0.claimed_events.lock().unwrap(); for p in &self.1 { c.remove(p); } } } }
 
 impl Shared {
-    pub fn deliver_proactive_result(&self, session: &str, tg: Option<(String, String, i64)>, res: Result<Value>, err_label: &str) {
-        let target = tg.or_else(|| self.resolve_telegram_chat(session));
-        match res {
-            Ok(res) => if let Some((base, tok, cid)) = target {
-                let _ = telegram::deliver_proactive(&base, &tok, cid, res["reply"].as_str().unwrap_or("").trim(), &session::str_array(&res["files"]));
-            },
-            Err(err) => {
-                eprintln!("{err_label} failed: {err:#}");
-                if let Some((base, tok, cid)) = target {
-                    let _ = telegram::send_proactive_text(&base, &tok, cid, &format!("{err_label} error: {err:#}"));
-                }
-            }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn reserve_turn_slot(&self, session: &str, parent: Option<&str>, flag: Arc<AtomicBool>, max_depth: usize, max_children: usize, detached: bool) -> Result<Option<String>> {
+        let clean_parent = parent.filter(|p| *p != session).map(str::to_owned);
+        let mut cancels = self.active_cancels.lock().unwrap();
+        if cancels.contains_key(session) { bail!("session '{session}' is already running"); }
+        if detached && clean_parent.as_deref().is_some_and(|p| cancels.get(p).is_some_and(|f| f.load(Ordering::Relaxed))) { bail!("parent session is stopping"); }
+        let depth = if let Some(ref p) = clean_parent {
+            let next = self.session_depths.lock().unwrap().get(p).copied().unwrap_or(0) + 1;
+            if next > max_depth { bail!("Subagent recursion limit reached (max depth {max_depth}); execute directly in bash."); }
+            let mut graph = self.child_sessions.lock().unwrap();
+            let entry = graph.entry(p.clone()).or_default();
+            if !entry.contains(session) && entry.len() >= max_children { bail!("Active subagent limit ({max_children}) reached for parent '{p}'."); }
+            entry.insert(session.to_owned());
+            next
+        } else { 0 };
+        self.session_depths.lock().unwrap().insert(session.to_owned(), depth);
+        if detached { self.detached_sessions.lock().unwrap().insert(session.to_owned()); }
+        cancels.insert(session.to_owned(), flag);
+        Ok(clean_parent)
+    }
+
+    pub(super) fn unregister_turn(&self, session: &str, parent: Option<&str>, flag: &Arc<AtomicBool>) {
+        let mut cancels = self.active_cancels.lock().unwrap();
+        if !cancels.get(session).is_some_and(|cur| Arc::ptr_eq(cur, flag)) { return; }
+        cancels.remove(session);
+        self.session_depths.lock().unwrap().remove(session);
+        if let Some(p) = parent {
+            let mut g = self.child_sessions.lock().unwrap();
+            if let Some(set) = g.get_mut(p) { set.remove(session); if set.is_empty() { g.remove(p); } }
+        }
+        self.detached_sessions.lock().unwrap().remove(session);
+        self.steer_queues.lock().unwrap().remove(session);
+        if let Some(paths) = self.steer_claims.lock().unwrap().remove(session) {
+            let mut claimed = self.claimed_events.lock().unwrap();
+            for p in paths { claimed.remove(&p); }
         }
     }
 
-    fn dispatch_proactive_say(self: &Arc<Self>, sid: &str, text: String, workspace: Option<String>, err_label: &str) -> bool {
+    pub fn deliver_proactive_result(&self, session: &str, tg: Option<(String, String, i64)>, res: Result<Value>, err_label: &str) {
+        let target = tg.or_else(|| self.resolve_telegram_chat(session));
+        match res {
+            Ok(res) => if let Some((b, t, c)) = target { let _ = telegram::deliver_proactive(&b, &t, c, res["reply"].as_str().unwrap_or("").trim(), &session::str_array(&res["files"])); }
+            Err(err) => { eprintln!("{err_label} failed: {err:#}"); if let Some((b, t, c)) = target { let _ = telegram::send_proactive_text(&b, &t, c, &format!("{err_label} error: {err:#}")); } }
+        }
+    }
+
+    fn dispatch_proactive_say(self: &Arc<Self>, sid: &str, text: String, workspace: Option<String>, ack_items: Vec<(PathBuf, String)>, err_label: &str) -> bool {
         let tg = self.resolve_telegram_chat(sid);
-        let model = self.telegram_model_override.lock().unwrap().clone();
+        let model = self.is_telegram_session(sid).then(|| self.telegram_model_override.lock().unwrap().clone()).flatten();
         let stop_typing = tg.as_ref().map(|(base, tok, cid)| telegram::start_typing(base, tok, *cid));
-        let req = Request::Say { session: sid.to_owned(), text, images: Vec::new(), parent_session: None, model, max_rounds: None, fresh: false, workspace, detach: false };
-        let res = dispatch(req, self);
+        let res = run_say_with_acks(self, sid.to_owned(), text, Vec::new(), None, model, None, false, workspace, None, ack_items);
         if let Some(flag) = stop_typing { flag.store(true, Ordering::Relaxed); }
-        let ok = res.is_ok();
+        let ok = res.as_ref().is_ok_and(|v| v["cancelled"].as_bool() != Some(true));
         self.deliver_proactive_result(sid, tg, res, err_label);
         ok
     }
 
-    pub fn run_scheduled_turn(self: &Arc<Self>, session: &str, text: String, workspace: Option<String>, err_label: String) {
+    pub fn enqueue_scheduled_event(self: &Arc<Self>, session: &str, job_id: &str, occurrence_unix_s: u64, text: String, workspace: Option<String>) -> Result<String> {
         let sid = session::sanitize_session_id(session);
-        self.dispatch_proactive_say(&sid, text, workspace, &err_label);
+        self.enqueue_event(&sid, &Event::new_scheduled(job_id, occurrence_unix_s, text, workspace))?;
+        Ok(sid)
     }
 
     fn enqueue_event(&self, sid: &str, event: &Event) -> Result<()> {
@@ -70,17 +92,37 @@ impl Shared {
         self.drain_spooled_events(&sid, err_label);
     }
 
+    fn claim_next_batch(&self, sid: &str, steerable_only: bool) -> Vec<(PathBuf, Event)> {
+        let mut claimed = self.claimed_events.lock().unwrap();
+        claimed.retain(|p| p.exists());
+        let adopted: std::collections::HashSet<String> = events::adopted_ids(&self.state_dir, sid).into_iter().collect();
+        let all: Vec<_> = events::drain_pending(&self.state_dir, sid).into_iter().filter(|(p, ev)| {
+            if claimed.contains(p) { return false; }
+            if adopted.contains(&ev.id) { if let Err(e) = events::ack(p) { eprintln!("retry ack failed {}: {e}", p.display()); } return false; }
+            true
+        }).collect();
+        let Some((_, first)) = all.first() else { return Vec::new(); };
+        let key = (first.workspace.clone(), first.source.starts_with("schedule:"));
+        let batch: Vec<_> = if steerable_only {
+            all.into_iter().filter(|(_, ev)| ev.workspace.is_none() && !ev.source.starts_with("schedule:")).collect()
+        } else {
+            all.into_iter().take_while(|(_, ev)| ev.workspace == key.0 && ev.source.starts_with("schedule:") == key.1).collect()
+        };
+        for (p, _) in &batch { claimed.insert(p.clone()); }
+        batch
+    }
+
     pub fn drain_spooled_events(self: &Arc<Self>, session: &str, err_label: String) {
         let sid = session::sanitize_session_id(session);
         {
             let _eg = self.events_lock.lock().unwrap();
-            let pending = events::drain_pending(&self.state_dir, &sid);
-            if pending.is_empty() { return; }
             if self.is_steerable(&sid) {
-                let text = pending.iter().map(|(_, ev)| ev.format_prompt()).collect::<Vec<_>>().join("\n\n");
-                if self.try_steer(&sid, text, Vec::new()) {
-                    for (p, _) in pending { events::ack(&p); }
-                    return;
+                let batch = self.claim_next_batch(&sid, true);
+                if !batch.is_empty() {
+                    let text = batch.iter().map(|(_, ev)| ev.format_prompt()).collect::<Vec<_>>().join("\n\n");
+                    let items: Vec<(PathBuf, String)> = batch.into_iter().map(|(p, ev)| (p, ev.id)).collect();
+                    let mut cg = ClaimGuard(self, items.iter().map(|(p, _)| p.clone()).collect());
+                    if self.try_steer_with_acks(&sid, text, Vec::new(), items) { cg.1.clear(); return; }
                 }
             }
             if !self.draining_events.lock().unwrap().insert(sid.clone()) { return; }
@@ -90,13 +132,14 @@ impl Shared {
         let _dg = DrainGuard(self, sid.clone());
 
         loop {
-            let pending = { let _eg = self.events_lock.lock().unwrap(); events::drain_pending(&self.state_dir, &sid) };
+            let pending = { let _eg = self.events_lock.lock().unwrap(); self.claim_next_batch(&sid, false) };
             if pending.is_empty() { break; }
+            let workspace = pending[0].1.workspace.clone();
             let prompt = pending.iter().map(|(_, ev)| ev.format_prompt()).collect::<Vec<_>>().join("\n\n");
-            let paths_to_ack: Vec<PathBuf> = pending.into_iter().map(|(p, _)| p).collect();
-            if self.dispatch_proactive_say(&sid, prompt, None, &err_label) {
-                for p in paths_to_ack { events::ack(&p); }
-            } else { break; }
+            let ack_items: Vec<(PathBuf, String)> = pending.into_iter().map(|(p, ev)| (p, ev.id)).collect();
+            let claim_paths: Vec<PathBuf> = ack_items.iter().map(|(p, _)| p.clone()).collect();
+            let _cg = ClaimGuard(self, claim_paths.clone());
+            if !self.dispatch_proactive_say(&sid, prompt, workspace, ack_items, &err_label) || claim_paths.iter().any(|p| p.exists()) { break; }
         }
     }
 
@@ -167,9 +210,7 @@ pub(super) fn spawn_disconnect_watcher(stream: &TcpStream, shared: &Arc<Shared>,
             while !d.load(Ordering::Relaxed) {
                 match probe.read(&mut buf) {
                     Ok(0) => { c.store(true, Ordering::Relaxed); sh.cancel_tree(&sid, false, false); break; }
-                    Err(e) if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
-                        c.store(true, Ordering::Relaxed); sh.cancel_tree(&sid, false, false); break;
-                    }
+                    Err(e) if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => { c.store(true, Ordering::Relaxed); sh.cancel_tree(&sid, false, false); break; }
                     _ => {}
                 }
             }
@@ -179,10 +220,12 @@ pub(super) fn spawn_disconnect_watcher(stream: &TcpStream, shared: &Arc<Shared>,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_say(
-    shared: &Shared, session: String, text: String, images: Vec<String>, parent_session: Option<String>,
-    model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, workspace: Option<String>, external_cancel: Option<Arc<AtomicBool>>,
-) -> Result<Value> {
+pub(super) fn run_say(shared: &Shared, session: String, text: String, images: Vec<String>, parent_session: Option<String>, model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, workspace: Option<String>, external_cancel: Option<Arc<AtomicBool>>) -> Result<Value> {
+    run_say_with_acks(shared, session, text, images, parent_session, model_ov, max_rounds, fresh, workspace, external_cancel, Vec::new())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_say_with_acks(shared: &Shared, session: String, text: String, images: Vec<String>, parent_session: Option<String>, model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, workspace: Option<String>, external_cancel: Option<Arc<AtomicBool>>, ack_items: Vec<(PathBuf, String)>) -> Result<Value> {
     let paths = SessionPaths::from_root_with_workspace(&shared.state_dir, &session, workspace.map(PathBuf::from));
     let lock = shared.session_lock(&paths.session_id);
     let _g = lock.lock().unwrap();
@@ -190,36 +233,33 @@ pub(super) fn run_say(
     let clean_parent = parent_session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(session::sanitize_session_id);
     if clean_parent.as_deref().is_some_and(|p| shared.active_cancels.lock().unwrap().get(p).is_some_and(|f| f.load(Ordering::Relaxed))) { cancel.store(true, Ordering::Relaxed); }
     if cancel.load(Ordering::Relaxed) {
-        let meter = paths.load_meter();
-        return Ok(serde_json::to_value(agent::TurnOutput { session: paths.session_id, reply: "Stopped.".into(), files: Vec::new(), meter, cancelled: true, stopped_reason: Some("cancelled".into()) })?);
+        return Ok(serde_json::to_value(agent::TurnOutput { session: paths.session_id.clone(), reply: "Stopped.".into(), files: Vec::new(), meter: paths.load_meter(), cancelled: true, stopped_reason: Some("cancelled".into()) })?);
     }
     let _turn_guard = shared.register_turn(&paths.session_id, clean_parent.as_deref(), cancel.clone())?;
-    let val = run_say_registered(shared, &paths, text, images, clean_parent, model_ov, max_rounds, fresh, cancel)?;
-    let _ = write_atomic(&paths.last_turn_path(), &serde_json::to_vec_pretty(&val).unwrap_or_default(), true);
+    let val = run_say_registered(shared, &paths, text, images, clean_parent, model_ov, max_rounds, fresh, cancel, ack_items)?;
+    let _ = write_json(&paths.last_turn_path(), &val, true);
     Ok(val)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_say_registered(
-    shared: &Shared, paths: &SessionPaths, text: String, images: Vec<String>, clean_parent: Option<String>,
-    model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, cancel: Arc<AtomicBool>,
-) -> Result<Value> {
+fn run_say_registered(shared: &Shared, paths: &SessionPaths, text: String, images: Vec<String>, clean_parent: Option<String>, model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, cancel: Arc<AtomicBool>, initial_acks: Vec<(PathBuf, String)>) -> Result<Value> {
     if fresh { paths.ensure_dirs()?; paths.reset()?; }
     let mut provider = shared.provider.clone();
     if let Some(m) = model_ov.as_deref().map(str::trim).filter(|s| !s.is_empty()) { provider = provider.resolve_override(m)?; }
     let mut opts = shared.options.clone();
     if let Some(cap) = max_rounds { opts.max_rounds = cap.clamp(1, 1000); }
-    let effective_text = if clean_parent.is_some() {
-        format!("[Subagent worker: complete your task directly in bash; do NOT spawn nested `yohaku chat` subagents, and do NOT modify `$YOHAKU_GLOBAL_MEMORY`, `$YOHAKU_MEMORY_DIR`, or `$YOHAKU_SKILLS`—return findings to your parent.]\n{text}")
-    } else { text };
+    let effective_text = if clean_parent.is_some() { format!("[Subagent worker: complete your task directly in bash; do NOT spawn nested `yohaku chat` subagents, and do NOT modify `$YOHAKU_GLOBAL_MEMORY`, `$YOHAKU_MEMORY_DIR`, or `$YOHAKU_SKILLS`—return findings to your parent.]\n{text}") } else { text };
     let allow_steer = clean_parent.is_none() && !effective_text.starts_with("[Scheduled task:");
     let (client, sid) = (ModelClient::new(provider)?, paths.session_id.clone());
+    opts.ack_items = initial_acks;
     if allow_steer { opts.steer_queue = Some(shared.attach_steer_queue(&sid)); }
     let mut result = agent::run_turn(&client, paths, &opts, &effective_text, &images, &cancel, |ev| shared.log_event(&sid, ev));
+    opts.ack_items.clear();
     if !allow_steer { return Ok(serde_json::to_value(result?)?); }
     let mut merged: Option<agent::TurnOutput> = None;
     loop {
-        let (leftovers, stop) = (shared.detach_steer_queue(&sid), cancel.load(Ordering::Relaxed));
+        let ((leftovers, held_claims), stop) = (shared.detach_steer_queue_keeping_claims(&sid), cancel.load(Ordering::Relaxed));
+        let _cg = ClaimGuard(shared, held_claims);
         match result {
             Ok(o) => {
                 let cancelled = o.cancelled;
@@ -233,39 +273,30 @@ fn run_say_registered(
             Err(_) => {}
         }
         let text = leftovers.iter().map(|m| m.text.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
+        opts.ack_items = leftovers.iter().flat_map(|m| m.ack_items.iter().cloned()).collect();
         let imgs: Vec<String> = leftovers.into_iter().flat_map(|m| m.images).collect();
         opts.steer_queue = Some(shared.attach_steer_queue(&sid));
         result = agent::run_turn(&client, paths, &opts, &text, &imgs, &cancel, |ev| shared.log_event(&sid, ev));
+        opts.ack_items.clear();
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_detached_say(
-    shared: &Arc<Shared>, session: String, text: String, images: Vec<String>, parent_session: Option<String>,
-    model: Option<String>, max_rounds: Option<usize>, fresh: bool, workspace: Option<String>,
-) -> Result<Value> {
+pub(super) fn spawn_detached_say(shared: &Arc<Shared>, session: String, text: String, images: Vec<String>, parent_session: Option<String>, model: Option<String>, max_rounds: Option<usize>, fresh: bool, workspace: Option<String>) -> Result<Value> {
     let paths = SessionPaths::from_root_with_workspace(&shared.state_dir, &session, workspace.map(PathBuf::from));
     let sid = paths.session_id.clone();
     let clean_parent = parent_session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(session::sanitize_session_id);
     anyhow::ensure!(clean_parent.as_deref() != Some(sid.as_str()), "cannot --detach into the current session '{sid}'; specify a distinct -s <worker>");
-    anyhow::ensure!(!shared.active_cancels.lock().unwrap().contains_key(&sid), "session '{sid}' is already running");
-    if clean_parent.as_deref().is_some_and(|p| shared.active_cancels.lock().unwrap().get(p).is_some_and(|f| f.load(Ordering::Relaxed))) {
-        bail!("parent session is stopping");
-    }
-    let (result_file, (tx, rx), sh) = (paths.last_turn_path(), mpsc::sync_channel::<Result<()>>(1), shared.clone());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = shared.register_detached_turn(&sid, clean_parent.as_deref(), cancel.clone())?;
+    let (result_file, sh) = (paths.last_turn_path(), shared.clone());
     thread::spawn(move || {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let guard = match sh.register_turn(&paths.session_id, clean_parent.as_deref(), cancel.clone()) {
-            Ok(g) => { sh.detached_sessions.lock().unwrap().insert(paths.session_id.clone()); let _ = tx.send(Ok(())); g }
-            Err(e) => { let _ = tx.send(Err(e)); return; }
-        };
         let lock = sh.session_lock(&paths.session_id);
         let _g = lock.lock().unwrap();
-        let res = run_say_registered(&sh, &paths, text, images, clean_parent, model, max_rounds, fresh, cancel);
+        let payload = run_say_registered(&sh, &paths, text, images, clean_parent, model, max_rounds, fresh, cancel, Vec::new())
+            .unwrap_or_else(|e| json!({"session": paths.session_id, "error": format!("{e:#}"), "completed_at_ms": session::now_ms()}));
+        let _ = write_json(&paths.last_turn_path(), &payload, true);
         drop(guard);
-        let payload = res.unwrap_or_else(|e| json!({"session": paths.session_id, "error": format!("{e:#}"), "completed_at_ms": session::now_ms()}));
-        let _ = write_atomic(&paths.last_turn_path(), &serde_json::to_vec_pretty(&payload).unwrap_or_default(), true);
     });
-    rx.recv().context("detached worker startup failed")??;
     Ok(json!({"session": sid, "status": "running", "detached": true, "result_file": result_file}))
 }

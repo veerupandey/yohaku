@@ -1,17 +1,7 @@
-use crate::{
-    chrome_cdp, daemon,
-    model::ProviderConfig,
-    secrets,
-    session::{self, env_str, http_fast, write_atomic},
-};
+use crate::{chrome_cdp, daemon, model::ProviderConfig, secrets, session::{self, env_str, http_fast, write_atomic}};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::{
-    fs,
-    io::{self, BufRead, Write},
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-};
+use std::{fs, io::{self, BufRead, Write}, path::{Path, PathBuf}, process::{Command, Stdio}};
 
 pub fn run_setup(state_dir: &Path) -> Result<()> {
     let config_dir = session::default_config_dir();
@@ -216,7 +206,9 @@ fn windows_service_script(exe: &Path, state_dir: &Path, log_path: &Path) -> Stri
 }
 
 fn verify_telegram_token(token: &str) -> Result<String> {
-    let data: Value = http_fast().get(format!("https://api.telegram.org/bot{token}/getMe")).send()?.json()?;
+    let data: Value = http_fast().get(format!("https://api.telegram.org/bot{token}/getMe")).send()
+        .map_err(|e| anyhow::anyhow!("Telegram getMe failed: {}", e.without_url()))?.json()
+        .map_err(|e| anyhow::anyhow!("Telegram getMe decode failed: {}", e.without_url()))?;
     if data["ok"].as_bool() != Some(true) { bail!("getMe failed"); }
     Ok(data["result"]["username"].as_str().unwrap_or("bot").to_owned())
 }

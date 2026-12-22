@@ -41,6 +41,8 @@ cp target/release/yohaku ~/.local/bin/yohaku
 | `gemini` | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), `GEMINI_MODEL` (or `YOHAKU_MODEL_NAME`) |
 | `openai_compat` | `OPENAI_BASE_URL`, `OPENAI_MODEL` (or `YOHAKU_MODEL_NAME`), optional `OPENAI_API_KEY` |
 
+Every model request carries a stable per-conversation `CommandCode-Session-Id: yohaku-<session>-<id>` header (persisted in `conversation-id.txt`, rotated on `/reset` and `--fresh`, and shared with the Responses `prompt_cache_key`), satisfying the Command Code Provider API session requirement (`/provider/v1`, enforced from 2026-12-23 00:00 UTC) and improving prompt-cache hits on MOAT (`/inference/v1`); other providers ignore it.
+
 Optional model env vars: `YOHAKU_REASONING_EFFORT` (`low`, `medium`, `high`, `max`, `default`), `YOHAKU_CONTEXT_WINDOW`, `YOHAKU_MAX_OUTPUT_TOKENS`, `YOHAKU_NO_STREAM=1`, `YOHAKU_ATIF_PATH`, and optional per-profile `[meter]` pricing (`YOHAKU_PRICE_IN`, `YOHAKU_PRICE_CACHED`, `YOHAKU_PRICE_OUT`, `YOHAKU_LONG_CTX_THRESHOLD`, `YOHAKU_LONG_CTX_MULT`).
 
 **Multi-provider profiles & live switching:** store additional `.env` files in `~/.config/yohaku/providers/<name>.env`, then switch per-run or live in Telegram:

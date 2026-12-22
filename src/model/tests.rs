@@ -121,3 +121,40 @@ fn normalizes_non_object_tool_call_arguments_across_protocols() {
     assert_eq!(anth[0]["content"][1]["input"], json!({"command": "ls"}));
     assert_eq!(anth[0]["content"][2]["input"], json!({"command": "pwd"}));
 }
+
+#[test]
+fn sends_commandcode_session_header_on_every_protocol() {
+    use super::{conversation_id, ModelClient, SESSION_HEADER};
+    use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, sync::mpsc, thread};
+    assert_eq!(conversation_id("tg_42"), "yohaku-tg_42");
+    assert!(conversation_id(&"x".repeat(400)).len() <= 256);
+    for (protocol, path, reply) in [
+        (Protocol::OpenAiCompat, "/v1/chat/completions", json!({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})),
+        (Protocol::OpenAiResponses, "/v1/responses", json!({"output": [], "status": "completed"})),
+        (Protocol::Anthropic, "/v1/messages", json!({"content": [], "stop_reason": "end_turn"})),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut s = listener.incoming().flatten().next().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let (mut l, mut cl, mut sid) = (String::new(), 0usize, None);
+            while r.read_line(&mut l).unwrap_or(0) > 0 && !l.trim().is_empty() {
+                if let Some((k, v)) = l.trim().split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") { cl = v.trim().parse().unwrap_or(0); }
+                    if k.eq_ignore_ascii_case(SESSION_HEADER) { sid = Some(v.trim().to_owned()); }
+                }
+                l.clear();
+            }
+            let _ = r.read_exact(&mut vec![0u8; cl]);
+            let body = serde_json::to_vec(&reply).unwrap();
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+            let _ = s.write_all(&body);
+            tx.send(sid).unwrap();
+        });
+        let cfg = ProviderConfig { protocol, url: format!("http://127.0.0.1:{port}{path}"), api_key: "k".into(), model: "m".into(), effort: None, context_window: None, pricing: Default::default() };
+        ModelClient::new(cfg).unwrap().complete_with_workspace("tg_42", "sys", &[json!({"role": "user", "content": "hi"})], None).unwrap();
+        assert_eq!(rx.recv().unwrap().as_deref(), Some("yohaku-tg_42"), "{path}");
+    }
+}

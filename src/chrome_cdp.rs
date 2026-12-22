@@ -1,16 +1,8 @@
-use crate::session::{env_str, http_fast, now_ms, read_json, sanitize_session_id, write_atomic};
+use crate::session::{env_str, http_fast, now_ms, read_json, sanitize_session_id, write_json};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    fs,
-    net::{TcpListener, TcpStream, ToSocketAddrs},
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Mutex, OnceLock},
-    thread,
-    time::{Duration, Instant},
-};
+use std::{fs, net::{TcpListener, TcpStream, ToSocketAddrs}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Mutex, OnceLock}, thread, time::{Duration, Instant}};
 use tungstenite::Message;
 use url::Url;
 
@@ -18,16 +10,13 @@ use url::Url;
 pub struct ChromeEndpoints { pub ws_url: String, pub http_url: String }
 #[derive(Debug, Clone)]
 pub struct ChromeLaunch { pub endpoints: ChromeEndpoints, pub profile_dir: PathBuf, pub pid: Option<u32> }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedBrowser {
     pub profile: String, pub profile_dir: PathBuf, #[serde(skip_serializing_if = "Option::is_none")] pub pid: Option<u32>,
     pub ws_url: String, pub http_url: String, pub started_at_ms: u64,
 }
 
-fn active_port_if_reachable(dir: &Path) -> Option<ChromeEndpoints> {
-    from_devtools_active_port(dir).filter(|ep| port_reachable(&ep.http_url))
-}
+fn active_port_if_reachable(dir: &Path) -> Option<ChromeEndpoints> { from_devtools_active_port(dir).filter(|ep| port_reachable(&ep.http_url)) }
 
 pub fn discover(state_dir: Option<&Path>, explicit_cdp: Option<&str>, explicit_data_dir: Option<&Path>) -> Option<ChromeEndpoints> {
     if let Some(ep) = explicit_cdp.map(str::to_owned).or_else(|| env_str("YOHAKU_CHROME_CDP_URL")).and_then(|r| parse_cdp_url(&r)) { return Some(ep); }
@@ -55,9 +44,7 @@ pub fn launch_browser_with_profile(state_dir: &Path, profile: Option<&str>, port
     }
     let actual_port = if port == 0 { pick_free_port()? } else { port };
     let http_base = format!("http://127.0.0.1:{actual_port}");
-    if port_reachable(&http_base) {
-        bail!("CDP port {actual_port} is already in use by another process; pass --port 0 for an isolated port");
-    }
+    anyhow::ensure!(!port_reachable(&http_base), "CDP port {actual_port} is already in use by another process; pass --port 0 for an isolated port");
     let chrome_bin = find_chrome_binary()?;
     let mut cmd = Command::new(&chrome_bin);
     cmd.args([&format!("--remote-debugging-port={actual_port}"), "--remote-debugging-address=127.0.0.1", &format!("--user-data-dir={}", profile_dir.display()), "--no-first-run", "--no-default-browser-check"]);
@@ -76,10 +63,7 @@ pub fn launch_browser_with_profile(state_dir: &Path, profile: Option<&str>, port
     while Instant::now() < deadline {
         if let Some(ep) = probe_http_cdp(&http_base).or_else(|| active_port_if_reachable(&profile_dir)) {
             let label = profile.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("default").to_owned();
-            let _ = record_managed_browser(state_dir, ManagedBrowser {
-                profile: label, profile_dir: profile_dir.clone(), pid, ws_url: ep.ws_url.clone(),
-                http_url: ep.http_url.clone(), started_at_ms: now_ms(),
-            });
+            let _ = record_managed_browser(state_dir, ManagedBrowser { profile: label, profile_dir: profile_dir.clone(), pid, ws_url: ep.ws_url.clone(), http_url: ep.http_url.clone(), started_at_ms: now_ms() });
             return Ok(ChromeLaunch { endpoints: ep, profile_dir, pid });
         }
         thread::sleep(Duration::from_millis(80));
@@ -89,26 +73,40 @@ pub fn launch_browser_with_profile(state_dir: &Path, profile: Option<&str>, port
 
 fn browsers_lock() -> &'static Mutex<()> { static L: OnceLock<Mutex<()>> = OnceLock::new(); L.get_or_init(|| Mutex::new(())) }
 fn browsers_path(state_dir: &Path) -> PathBuf { state_dir.join("browsers.json") }
+struct BrowserLockGuard<'a> { _mem: std::sync::MutexGuard<'a, ()>, _file: fs::File }
+
+fn lock_browsers(state_dir: &Path) -> Result<BrowserLockGuard<'static>> {
+    let mem = browsers_lock().lock().unwrap();
+    fs::create_dir_all(state_dir)?;
+    let lp = state_dir.join("browsers.lock");
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lp).with_context(|| format!("open {}", lp.display()))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(BrowserLockGuard { _mem: mem, _file: file }),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Err(fs::TryLockError::WouldBlock) => bail!("timed out waiting for browser registry lock {}", lp.display()),
+            Err(fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("lock {}", lp.display())),
+        }
+    }
+}
 
 fn record_managed_browser(state_dir: &Path, entry: ManagedBrowser) -> Result<()> {
-    let _g = browsers_lock().lock().unwrap();
+    let _g = lock_browsers(state_dir)?;
     let mut list: Vec<ManagedBrowser> = read_json(&browsers_path(state_dir)).unwrap_or_default();
     list.retain(|b| b.profile != entry.profile && b.profile_dir != entry.profile_dir && b.http_url != entry.http_url);
     list.push(entry);
-    write_atomic(&browsers_path(state_dir), &serde_json::to_vec_pretty(&list)?, true)
+    write_json(&browsers_path(state_dir), &list, true)
 }
 
 pub fn list_managed_browsers(state_dir: &Path) -> Vec<ManagedBrowser> {
-    let _g = browsers_lock().lock().unwrap();
-    list_managed_browsers_unlocked(state_dir)
+    match lock_browsers(state_dir) { Ok(_g) => list_managed_browsers_unlocked(state_dir), Err(_) => read_json(&browsers_path(state_dir)).unwrap_or_default() }
 }
 
 fn list_managed_browsers_unlocked(state_dir: &Path) -> Vec<ManagedBrowser> {
     let raw: Vec<ManagedBrowser> = read_json(&browsers_path(state_dir)).unwrap_or_default();
-    let live: Vec<ManagedBrowser> = raw.iter().filter(|b| probe_http_cdp(&b.http_url).is_some_and(|ep| ep.ws_url == b.ws_url)).cloned().collect();
-    if live.len() != raw.len() {
-        let _ = write_atomic(&browsers_path(state_dir), &serde_json::to_vec_pretty(&live).unwrap_or_default(), true);
-    }
+    let live: Vec<ManagedBrowser> = raw.iter().filter(|b| port_reachable(&b.http_url) && probe_http_cdp(&b.http_url).is_none_or(|ep| ep.ws_url == b.ws_url)).cloned().collect();
+    if live.len() != raw.len() { let _ = write_json(&browsers_path(state_dir), &live, true); }
     live
 }
 
@@ -118,24 +116,19 @@ pub fn list_tabs(state_dir: &Path, profile: Option<&str>) -> Result<Vec<Value>> 
             .map(|b| ChromeEndpoints { ws_url: b.ws_url, http_url: b.http_url })
             .or_else(|| active_port_if_reachable(&resolve_profile_dir(state_dir, Some(prof))))
             .with_context(|| format!("no running browser found for profile '{prof}'"))?
-    } else {
-        discover(Some(state_dir), None, None).context("no active Chrome CDP endpoint found")?
-    };
+    } else { discover(Some(state_dir), None, None).context("no active Chrome CDP endpoint found")? };
     let tabs: Value = http_fast().get(format!("{}/json/list", ep.http_url.trim_end_matches('/'))).send()?.json()?;
-    Ok(tabs.as_array().into_iter().flatten()
-        .filter(|t| t["type"].as_str() == Some("page"))
-        .map(|t| json!({"id": t["id"], "title": t["title"], "url": t["url"]}))
-        .collect())
+    Ok(tabs.as_array().into_iter().flatten().filter(|t| t["type"].as_str() == Some("page")).map(|t| json!({"id": t["id"], "title": t["title"], "url": t["url"]})).collect())
 }
 
 pub fn stop_managed_browsers(state_dir: &Path, profile: Option<&str>, all: bool) -> Result<Vec<String>> {
-    let _g = browsers_lock().lock().unwrap();
+    let _g = lock_browsers(state_dir)?;
     let (mut stopped, mut kept) = (Vec::new(), Vec::new());
     for b in list_managed_browsers_unlocked(state_dir) {
-        let hit = all || profile.is_some_and(|p| b.profile == p || b.profile_dir.to_string_lossy() == p);
-        if hit && close_cdp_browser(&b.ws_url).is_ok() { stopped.push(b.profile); } else { kept.push(b); }
+        if (all || profile.is_some_and(|p| b.profile == p || b.profile_dir.to_string_lossy() == p)) && close_cdp_browser(&b.ws_url).is_ok() { stopped.push(b.profile); }
+        else { kept.push(b); }
     }
-    let _ = write_atomic(&browsers_path(state_dir), &serde_json::to_vec_pretty(&kept)?, true);
+    let _ = write_json(&browsers_path(state_dir), &kept, true);
     Ok(stopped)
 }
 

@@ -2,21 +2,11 @@ mod wake;
 #[cfg(test)]
 mod tests;
 
-use crate::{
-    agent::{self, AgentOptions},
-    chrome_cdp, handoff, memory, model::ProviderConfig, schedule,
-    session::{self, env_str, read_json, write_atomic, SessionPaths},
-    telegram,
-};
+use crate::{agent::{self, AgentOptions}, chrome_cdp, handoff, memory, model::ProviderConfig, schedule, session::{self, env_str, read_json, write_json, SessionPaths}, telegram};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    fs, io::{BufRead, BufReader, ErrorKind, Write}, net::{TcpListener, TcpStream},
-    path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
-    thread, time::{Duration, Instant},
-};
+use std::{collections::{HashMap, HashSet, VecDeque}, fs, io::{BufRead, BufReader, ErrorKind, Write}, net::{TcpListener, TcpStream}, ops::Deref, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, thread, time::{Duration, Instant}};
 use wake::{run_say, spawn_detached_say, spawn_disconnect_watcher};
 
 #[cfg(unix)]
@@ -67,11 +57,12 @@ pub struct Shared {
     pub handoff_hub: Arc<handoff::HandoffHub>, pub consolidate_lock: Mutex<()>, pub schedule_lock: Mutex<()>,
     token: String, session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pub(super) active_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>, pub(super) detached_sessions: Mutex<HashSet<String>>,
-    steer_queues: Mutex<HashMap<String, agent::SteerQueue>>, child_sessions: Mutex<HashMap<String, HashSet<String>>>,
-    session_depths: Mutex<HashMap<String, usize>>, telegram_auth: Mutex<Option<(String, String)>>,
+    pub(super) steer_queues: Mutex<HashMap<String, agent::SteerQueue>>, pub(super) child_sessions: Mutex<HashMap<String, HashSet<String>>>,
+    pub(super) session_depths: Mutex<HashMap<String, usize>>, telegram_auth: Mutex<Option<(String, String)>>,
     telegram_targets: Mutex<HashMap<String, (i64, i64)>>, pub(super) telegram_model_override: Mutex<Option<String>>,
     pub(super) pending_asks: Mutex<HashMap<String, PendingAsk>>, pub(super) events_lock: Mutex<()>,
-    pub(super) draining_events: Mutex<HashSet<String>>, event_log: Mutex<VecDeque<(u64, String, String)>>,
+    pub(super) draining_events: Mutex<HashSet<String>>, pub(super) claimed_events: Mutex<HashSet<PathBuf>>,
+    pub(super) steer_claims: Mutex<HashMap<String, Vec<PathBuf>>>, event_log: Mutex<VecDeque<(u64, String, String)>>,
 }
 
 impl Shared {
@@ -83,7 +74,7 @@ impl Shared {
             steer_queues: Mutex::default(), child_sessions: Mutex::default(), session_depths: Mutex::default(),
             telegram_auth: Mutex::default(), telegram_targets: Mutex::default(), telegram_model_override: Mutex::default(),
             pending_asks: Mutex::default(), events_lock: Mutex::default(), draining_events: Mutex::default(),
-            event_log: Mutex::default(),
+            claimed_events: Mutex::default(), steer_claims: Mutex::default(), event_log: Mutex::default(),
         }
     }
 
@@ -109,10 +100,19 @@ impl Shared {
     pub fn active_sessions(&self) -> Vec<String> { let mut l: Vec<_> = self.active_cancels.lock().unwrap().keys().cloned().collect(); l.sort(); l }
     pub fn is_steerable(&self, session: &str) -> bool { self.steer_queues.lock().unwrap().contains_key(&session::sanitize_session_id(session)) }
 
-    pub fn try_steer(&self, session: &str, text: String, images: Vec<String>) -> bool {
+    pub(super) fn is_telegram_session(&self, session: &str) -> bool {
+        let sid = session::sanitize_session_id(session);
+        sid == "telegram" || sid.starts_with("tg-") || self.telegram_targets.lock().unwrap().contains_key(&sid)
+    }
+
+    pub fn try_steer(&self, session: &str, text: String, images: Vec<String>) -> bool { self.try_steer_with_acks(session, text, images, Vec::new()) }
+
+    pub(super) fn try_steer_with_acks(&self, session: &str, text: String, images: Vec<String>, ack_items: Vec<(PathBuf, String)>) -> bool {
+        let sid = session::sanitize_session_id(session);
         let queues = self.steer_queues.lock().unwrap();
-        let Some(q) = queues.get(&session::sanitize_session_id(session)) else { return false };
-        q.lock().unwrap().push_back(agent::SteerMessage { text, images });
+        let Some(q) = queues.get(&sid) else { return false };
+        if !ack_items.is_empty() { self.steer_claims.lock().unwrap().entry(sid).or_default().extend(ack_items.iter().map(|(p, _)| p.clone())); }
+        q.lock().unwrap().push_back(agent::SteerMessage { text, images, ack_items });
         true
     }
 
@@ -122,40 +122,34 @@ impl Shared {
         q
     }
 
-    pub(super) fn detach_steer_queue(&self, session: &str) -> Vec<agent::SteerMessage> {
-        self.steer_queues.lock().unwrap().remove(session).map(|q| q.lock().unwrap().drain(..).collect()).unwrap_or_default()
+    pub(super) fn detach_steer_queue_keeping_claims(&self, session: &str) -> (Vec<agent::SteerMessage>, Vec<PathBuf>) {
+        let drained = self.steer_queues.lock().unwrap().remove(session).map(|q| q.lock().unwrap().drain(..).collect()).unwrap_or_default();
+        let claims = self.steer_claims.lock().unwrap().remove(session).unwrap_or_default();
+        (drained, claims)
     }
 
-    pub(super) fn register_turn<'a>(&'a self, session: &str, parent: Option<&str>, flag: Arc<AtomicBool>) -> Result<TurnGuard<'a>> {
+    pub(super) fn register_turn<'a>(&'a self, session: &str, parent: Option<&str>, flag: Arc<AtomicBool>) -> Result<TurnGuard<&'a Shared>> {
         self.register_turn_with_limits(session, parent, flag, session::env_parse("YOHAKU_MAX_SUBAGENT_DEPTH", 1), session::env_parse("YOHAKU_MAX_SUBAGENTS", 6))
     }
 
-    fn register_turn_with_limits<'a>(&'a self, session: &str, parent: Option<&str>, flag: Arc<AtomicBool>, max_depth: usize, max_children: usize) -> Result<TurnGuard<'a>> {
-        let clean_parent = parent.filter(|p| *p != session).map(str::to_owned);
-        let depth = if let Some(ref p) = clean_parent {
-            let next = self.session_depths.lock().unwrap().get(p).copied().unwrap_or(0) + 1;
-            if next > max_depth { bail!("Subagent recursion limit reached (max depth {max_depth}); execute directly in bash."); }
-            let mut graph = self.child_sessions.lock().unwrap();
-            let entry = graph.entry(p.clone()).or_default();
-            if !entry.contains(session) && entry.len() >= max_children { bail!("Active subagent limit ({max_children}) reached for parent '{p}'."); }
-            entry.insert(session.to_owned());
-            next
-        } else { 0 };
-        self.session_depths.lock().unwrap().insert(session.to_owned(), depth);
-        self.active_cancels.lock().unwrap().insert(session.to_owned(), flag);
-        Ok(TurnGuard { shared: self, session: session.to_owned(), parent: clean_parent })
+    pub(super) fn register_detached_turn(self: &Arc<Self>, session: &str, parent: Option<&str>, flag: Arc<AtomicBool>) -> Result<TurnGuard<Arc<Shared>>> {
+        let parent = self.reserve_turn_slot(session, parent, flag.clone(), session::env_parse("YOHAKU_MAX_SUBAGENT_DEPTH", 1), session::env_parse("YOHAKU_MAX_SUBAGENTS", 6), true)?;
+        Ok(TurnGuard { shared: self.clone(), session: session.to_owned(), parent, flag })
+    }
+
+    fn register_turn_with_limits<'a>(&'a self, session: &str, parent: Option<&str>, flag: Arc<AtomicBool>, max_depth: usize, max_children: usize) -> Result<TurnGuard<&'a Shared>> {
+        let parent = self.reserve_turn_slot(session, parent, flag.clone(), max_depth, max_children, false)?;
+        Ok(TurnGuard { shared: self, session: session.to_owned(), parent, flag })
     }
 
     pub(super) fn cancel_tree(&self, root: &str, include_root: bool, include_detached: bool) -> Vec<String> {
         let detached = (!include_detached).then(|| self.detached_sessions.lock().unwrap().clone());
         let targets = {
             let graph = self.child_sessions.lock().unwrap();
-            let (mut seen, mut q, mut out) = (HashSet::from([root.to_owned()]), VecDeque::from([root.to_owned()]), Vec::new());
-            if include_root { out.push(root.to_owned()); }
+            let (mut seen, mut q, mut out) = (HashSet::from([root.to_owned()]), VecDeque::from([root.to_owned()]), include_root.then(|| root.to_owned()).into_iter().collect::<Vec<_>>());
             while let Some(curr) = q.pop_front() {
                 for child in graph.get(&curr).into_iter().flatten() {
-                    if detached.as_ref().is_some_and(|d| d.contains(child)) { continue; }
-                    if seen.insert(child.clone()) { out.push(child.clone()); q.push_back(child.clone()); }
+                    if !detached.as_ref().is_some_and(|d| d.contains(child)) && seen.insert(child.clone()) { out.push(child.clone()); q.push_back(child.clone()); }
                 }
             }
             out
@@ -168,19 +162,8 @@ impl Shared {
     pub fn cancel_all(&self) -> Vec<String> { let mut s: Vec<_> = self.active_cancels.lock().unwrap().iter().map(|(id, f)| { f.store(true, Ordering::Relaxed); id.clone() }).collect(); s.sort(); s }
 }
 
-pub(super) struct TurnGuard<'a> { shared: &'a Shared, session: String, parent: Option<String> }
-impl Drop for TurnGuard<'_> {
-    fn drop(&mut self) {
-        self.shared.steer_queues.lock().unwrap().remove(&self.session);
-        self.shared.active_cancels.lock().unwrap().remove(&self.session);
-        self.shared.detached_sessions.lock().unwrap().remove(&self.session);
-        self.shared.session_depths.lock().unwrap().remove(&self.session);
-        if let Some(ref p) = self.parent {
-            let mut g = self.shared.child_sessions.lock().unwrap();
-            if let Some(set) = g.get_mut(p) { set.remove(&self.session); if set.is_empty() { g.remove(p); } }
-        }
-    }
-}
+pub(super) struct TurnGuard<S: Deref<Target = Shared>> { shared: S, session: String, parent: Option<String>, flag: Arc<AtomicBool> }
+impl<S: Deref<Target = Shared>> Drop for TurnGuard<S> { fn drop(&mut self) { self.shared.unregister_turn(&self.session, self.parent.as_deref(), &self.flag); } }
 
 pub fn daemon_info_path(state_dir: &Path) -> PathBuf { state_dir.join("daemon.json") }
 
@@ -188,7 +171,7 @@ pub fn serve(state_dir: PathBuf, port: u16, provider: ProviderConfig, options: A
     fs::create_dir_all(&state_dir)?;
     let listener = TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("bind 127.0.0.1:{port}"))?;
     let (actual_port, token) = (listener.local_addr()?.port(), session::random_token());
-    write_atomic(&daemon_info_path(&state_dir), &serde_json::to_vec_pretty(&DaemonInfo { port: actual_port, token: token.clone(), pid: std::process::id() })?, true)?;
+    write_json(&daemon_info_path(&state_dir), &DaemonInfo { port: actual_port, token: token.clone(), pid: std::process::id() }, true)?;
 
     let chrome = chrome_cdp::discover(Some(&state_dir), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref());
     eprintln!("Yohaku ready on 127.0.0.1:{actual_port}\n  model: {} ({:?})\n  state: {}", provider.model, provider.protocol, state_dir.display());

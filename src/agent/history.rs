@@ -1,41 +1,40 @@
-use crate::{
-    bash, memory, model, secrets,
-    session::{floor_char_boundary, now_ms, read_json, write_atomic, Meter, SessionPaths},
-};
+use crate::{bash, memory, model, secrets, session::{floor_char_boundary, now_ms, read_json, write_atomic, write_json, Meter, SessionPaths}};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use std::{
-    collections::{HashMap, HashSet},
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}};
 
-pub fn repair_orphaned_tool_calls(history: Vec<Value>) -> Vec<Value> { repair_orphaned_tool_calls_inner(None, history) }
-pub fn repair_orphaned_tool_calls_with_runs(paths: &SessionPaths, history: Vec<Value>) -> Vec<Value> { repair_orphaned_tool_calls_inner(Some(paths), history) }
+pub fn repair_orphaned_tool_calls(history: Vec<Value>) -> Vec<Value> { repair_orphaned_tool_calls_inner(None, None, history) }
+pub fn repair_orphaned_tool_calls_with_runs(paths: &SessionPaths, history: Vec<Value>) -> Vec<Value> { repair_orphaned_tool_calls_inner(Some(paths), None, history) }
+pub(super) fn repair_orphaned_tool_calls_for_turn(paths: &SessionPaths, turn_round: Option<(&str, usize)>, history: Vec<Value>) -> Vec<Value> { repair_orphaned_tool_calls_inner(Some(paths), turn_round, history) }
 
-fn repair_orphaned_tool_calls_inner(paths: Option<&SessionPaths>, history: Vec<Value>) -> Vec<Value> {
-    let answered: HashSet<String> = history.iter().filter(|m| m["role"].as_str() == Some("tool"))
-        .filter_map(|m| m["tool_call_id"].as_str().map(str::to_owned)).collect();
-    let mut repaired = Vec::with_capacity(history.len());
-    for msg in history {
-        let missing: Vec<String> = if msg["role"].as_str() == Some("assistant") {
-            msg["tool_calls"].as_array().into_iter().flatten().filter_map(|c| c["id"].as_str())
-                .filter(|id| !answered.contains(*id)).map(str::to_owned).collect()
-        } else { Vec::new() };
+fn repair_orphaned_tool_calls_inner(paths: Option<&SessionPaths>, turn_round: Option<(&str, usize)>, history: Vec<Value>) -> Vec<Value> {
+    let last_asst = history.iter().rposition(|m| m["role"].as_str() == Some("assistant"));
+    let (mut repaired, mut iter) = (Vec::with_capacity(history.len()), history.into_iter().enumerate().peekable());
+    while let Some((i, msg)) = iter.next() {
+        if msg["role"].as_str() != Some("assistant") { repaired.push(msg); continue; }
+        let call_ids: Vec<(usize, String)> = msg["tool_calls"].as_array().into_iter().flatten().enumerate().filter_map(|(idx, c)| c["id"].as_str().map(|s| (idx, s.to_owned()))).collect();
         repaired.push(msg);
-        for id in missing {
-            let content = paths.and_then(|p| recover_call_receipt(p, &id)).unwrap_or_else(|| {
-                "{\"error\":\"interrupted before tool completed (uncertain side effects; inspect workspace before retrying)\"}".into()
-            });
+        let mut answered = HashSet::new();
+        while iter.peek().is_some_and(|(_, m)| m["role"].as_str() == Some("tool")) {
+            let (_, tm) = iter.next().unwrap();
+            if let Some(id) = tm["tool_call_id"].as_str() { answered.insert(id.to_owned()); }
+            repaired.push(tm);
+        }
+        for (idx, id) in call_ids.into_iter().filter(|(_, id)| !answered.contains(id)) {
+            let scope = turn_round.map(|(t, r)| format!("{t}-r{r}-i{idx}"));
+            let content = (last_asst == Some(i) || turn_round.is_none())
+                .then(|| paths.and_then(|p| recover_call_receipt(p, scope.as_deref(), &id))).flatten()
+                .unwrap_or_else(|| "{\"error\":\"interrupted before tool completed (uncertain side effects; inspect workspace before retrying)\"}".into());
             repaired.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
         }
     }
     repaired
 }
 
-fn recover_call_receipt(paths: &SessionPaths, call_id: &str) -> Option<String> {
-    let dir = bash::run_dir_for(paths, call_id);
+fn recover_call_receipt(paths: &SessionPaths, exec_scope: Option<&str>, call_id: &str) -> Option<String> {
+    let dir = bash::run_dir_for_turn(paths, exec_scope, call_id);
     let meta: Value = read_json(&dir.join("meta.json"))?;
+    if meta["call_id"].as_str() != Some(call_id) || meta["turn_id"].as_str() != exec_scope { return None; }
     meta.get("completed_at_ms")?.as_u64()?;
     let read_head = |name: &str| fs::read_to_string(dir.join(name)).ok().map(|s| {
         if s.len() > 4096 { format!("{}... [see {}]", &s[..floor_char_boundary(&s, 4096)], dir.join(name).display()) } else { s }
@@ -113,38 +112,33 @@ pub fn record_observation(paths: &SessionPaths, files: &[PathBuf], note: Option<
         media_paths.push(dest.display().to_string());
         sources.push(p.display().to_string());
     }
-    let clean_note = note.map(str::trim).filter(|s| !s.is_empty())
-        .map(|s| secrets::redact(s, &secrets::resolve_all(&paths.root))).unwrap_or_default();
+    let clean_note = note.map(str::trim).filter(|s| !s.is_empty()).map(|s| secrets::redact(s, &secrets::resolve_all(&paths.root))).unwrap_or_default();
     let manifest_name = format!("observe-{}-{}.json", now_ms(), &uuid::Uuid::new_v4().simple().to_string()[..8]);
-    let manifest_path = match run_dir {
-        Some(dir) => { fs::create_dir_all(dir)?; dir.join(manifest_name) }
-        None => paths.runs.join(manifest_name),
-    };
-    let entry = json!({"note": clean_note, "media": media_paths, "sources": sources});
-    write_atomic(&manifest_path, &serde_json::to_vec_pretty(&entry)?, true)?;
+    let manifest_path = match run_dir { Some(dir) => { fs::create_dir_all(dir)?; dir.join(manifest_name) } None => paths.runs.join(manifest_name) };
+    write_json(&manifest_path, &json!({"note": clean_note, "media": media_paths, "sources": sources}), true)?;
     Ok(json!({"observed": sources, "media": media_paths}))
 }
 
 fn sorted_observe_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
-    let mut files: Vec<PathBuf> = rd.filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| (n == "observe.json" || n.starts_with("observe-")) && n.ends_with(".json")))
-        .collect();
+    let mut files: Vec<PathBuf> = rd.filter_map(Result::ok).map(|e| e.path())
+        .filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| (n == "observe.json" || n.starts_with("observe-")) && n.ends_with(".json"))).collect();
     files.sort();
     files
 }
 
-pub(super) fn drain_observations(paths: &SessionPaths, call_ids: &[String]) -> Vec<Value> {
+pub(super) fn drain_observations(paths: &SessionPaths, turn_round: Option<(&str, usize)>, call_ids: &[String]) -> (Vec<Value>, Vec<PathBuf>) {
     let mut manifests = Vec::new();
-    for id in call_ids {
-        manifests.extend(sorted_observe_files(&bash::run_dir_for(paths, id)));
+    for (idx, id) in call_ids.iter().enumerate() {
+        let scope = turn_round.map(|(t, r)| format!("{t}-r{r}-i{idx}"));
+        manifests.extend(sorted_observe_files(&bash::run_dir_for_turn(paths, scope.as_deref(), id)));
+        if turn_round.is_some() { manifests.extend(sorted_observe_files(&bash::run_dir_for(paths, id))); }
     }
     manifests.extend(sorted_observe_files(&paths.runs));
-    let mut out = Vec::new();
+    let (mut out, mut consumed) = (Vec::new(), Vec::new());
     for path in manifests {
         let Some(val) = read_json::<Value>(&path) else { let _ = fs::remove_file(&path); continue; };
-        let _ = fs::remove_file(&path);
+        consumed.push(path);
         let entries: Vec<Value> = match val { Value::Array(a) => a, other => vec![other] };
         for entry in entries {
             let media: Vec<Value> = entry["media"].as_array().into_iter().flatten().cloned().collect();
@@ -156,5 +150,5 @@ pub(super) fn drain_observations(paths: &SessionPaths, call_ids: &[String]) -> V
             out.push(json!({"role": "user", "content": note, "images": media}));
         }
     }
-    out
+    (out, consumed)
 }

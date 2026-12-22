@@ -1,7 +1,4 @@
-use crate::{
-    memory, model, secrets,
-    session::{self, Meter},
-};
+use crate::{memory, model, secrets, session::{self, Meter}};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
@@ -9,16 +6,7 @@ pub(super) struct AtifWriter { path: PathBuf, session_id: String, model_name: St
 
 impl AtifWriter {
     pub(super) fn new(path: Option<PathBuf>, session_id: &str, model_name: &str, system: &str, user: &str, meter: &Meter) -> Option<Self> {
-        let path = path?;
-        let w = Self {
-            path,
-            session_id: session_id.to_owned(),
-            model_name: model_name.to_owned(),
-            steps: vec![
-                json!({"step_id": 1, "source": "system", "message": system}),
-                json!({"step_id": 2, "source": "user", "message": user}),
-            ],
-        };
+        let w = Self { path: path?, session_id: session_id.to_owned(), model_name: model_name.to_owned(), steps: vec![json!({"step_id": 1, "source": "system", "message": system}), json!({"step_id": 2, "source": "user", "message": user})] };
         w.flush(meter);
         Some(w)
     }
@@ -29,15 +17,8 @@ impl AtifWriter {
         self.flush(meter);
     }
 
-    pub(super) fn record_agent(
-        &mut self, reply: &model::ModelReply, reasoning: Option<&str>, msg: &str,
-        results: Option<&[(String, String)]>, secret_map: &BTreeMap<String, String>, meter: &Meter,
-    ) {
-        let id = self.steps.len() + 1;
-        let mut step = json!({
-            "step_id": id, "source": "agent", "model_name": self.model_name, "message": msg,
-            "metrics": {"prompt_tokens": reply.usage.input_tokens, "completion_tokens": reply.usage.output_tokens, "cached_tokens": reply.usage.cached_tokens},
-        });
+    pub(super) fn record_agent(&mut self, reply: &model::ModelReply, reasoning: Option<&str>, msg: &str, results: Option<&[(String, String)]>, secret_map: &BTreeMap<String, String>, meter: &Meter) {
+        let mut step = json!({"step_id": self.steps.len() + 1, "source": "agent", "model_name": self.model_name, "message": msg, "metrics": {"prompt_tokens": reply.usage.input_tokens, "completion_tokens": reply.usage.output_tokens, "cached_tokens": reply.usage.cached_tokens}});
         if let Some(r) = reasoning.filter(|s| !s.is_empty()) { step["reasoning_content"] = json!(secrets::redact(r, secret_map)); }
         if let Some(res) = results.filter(|_| !reply.tool_calls.is_empty()) {
             step["tool_calls"] = json!(reply.tool_calls.iter().map(|tc| {
@@ -53,18 +34,12 @@ impl AtifWriter {
 
     fn flush(&self, meter: &Meter) {
         let doc = json!({
-            "schema_version": "ATIF-v1.6",
-            "session_id": self.session_id,
-            "agent": {"name": "yohaku", "version": env!("CARGO_PKG_VERSION"), "model_name": self.model_name},
-            "steps": self.steps,
-            "final_metrics": {
-                "total_prompt_tokens": meter.input_tokens, "total_completion_tokens": meter.output_tokens,
-                "total_cached_tokens": meter.cached_tokens, "total_cost_usd": meter.estimated_cost_usd,
-                "total_steps": self.steps.len(),
-            },
+            "schema_version": "ATIF-v1.6", "session_id": self.session_id,
+            "agent": {"name": "yohaku", "version": env!("CARGO_PKG_VERSION"), "model_name": self.model_name}, "steps": self.steps,
+            "final_metrics": {"total_prompt_tokens": meter.input_tokens, "total_completion_tokens": meter.output_tokens, "total_cached_tokens": meter.cached_tokens, "total_cost_usd": meter.estimated_cost_usd, "total_steps": self.steps.len()},
         });
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) { let _ = fs::create_dir_all(parent); }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&doc) { let _ = session::write_atomic(&self.path, &bytes, false); }
+        let _ = session::write_json(&self.path, &doc, false);
     }
 }
 

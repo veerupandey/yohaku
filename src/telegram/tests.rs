@@ -204,3 +204,37 @@ fn telegram_inline_ask_callback_is_owner_gated_and_single_use() {
     let called = methods.lock().unwrap();
     assert!(called.iter().any(|m| m == "answerCallbackQuery") && called.iter().any(|m| m == "editMessageText"));
 }
+
+#[test]
+fn telegram_http_errors_strip_bot_token_url() {
+    let secret = "999999:AAFakeSecretBotToken12345";
+    let err = api::tg_json_api("http://127.0.0.1:1", secret, "getUpdates", &json!({})).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(!msg.contains(secret) && msg.contains("Telegram getUpdates failed"), "bad tg_json_api error: {msg}");
+
+    let dir = TempDir::new("yh-tg-scrub");
+    fs::create_dir_all(&dir).unwrap();
+    let (f1, f2) = (dir.join("a.jpg"), dir.join("b.jpg"));
+    fs::write(&f1, b"\xff\xd8\xff\xd9").unwrap();
+    fs::write(&f2, b"\xff\xd8\xff\xd9").unwrap();
+    let e_single = format!("{:#}", api::send_files_api("http://127.0.0.1:1", secret, 42, &[f1.display().to_string()], None).unwrap_err());
+    assert!(!e_single.contains(secret) && e_single.contains("Telegram sendPhoto failed"), "bad single error: {e_single}");
+    let e_group = format!("{:#}", api::send_files_api("http://127.0.0.1:1", secret, 42, &[f1.display().to_string(), f2.display().to_string()], None).unwrap_err());
+    assert!(!e_group.contains(secret) && e_group.contains("Telegram sendMediaGroup failed"), "bad group error: {e_group}");
+
+    // Mock getFile returning a path, then fail on file download (port closed on 2nd connection).
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    thread::spawn(move || if let Ok((mut st, _)) = l.accept() {
+        let mut buf = [0u8; 2048];
+        let _ = std::io::Read::read(&mut st, &mut buf);
+        let body = br#"{"ok":true,"result":{"file_path":"photos/x.jpg"}}"#;
+        let _ = std::io::Write::write_all(&mut st, format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+        let _ = std::io::Write::write_all(&mut st, body);
+    });
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1", "m"), AgentOptions::default(), "tok".into()));
+    let bot = TelegramBot { token: secret.into(), api_base: format!("http://127.0.0.1:{port}"), state_dir: dir.to_path_buf(), shared, owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s".into()), model_override: Mutex::new(None), session_queues: Mutex::new(HashMap::new()) };
+    let att = Attachment { kind: "photo", id: "fid".into(), size: Some(10), filename: "x.jpg".into(), mime: "image/jpeg".into() };
+    let e_dl = format!("{:#}", bot.prepare_prompt("s", Some(1), &json!({"text": "hi"}), Some(att)).unwrap_err());
+    assert!(!e_dl.contains(secret) && e_dl.contains("Telegram file download failed"), "bad download error: {e_dl}");
+}

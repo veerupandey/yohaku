@@ -7,43 +7,23 @@ use cdp::CdpTab;
 use crate::{chrome_cdp, secrets, session::{env_parse, env_str, random_token}};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::{
-    collections::HashMap,
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
-    path::{Path, PathBuf},
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
-    thread,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, io::{BufRead, BufReader, Read, Write}, net::{TcpListener, TcpStream}, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, thread, time::{Duration, Instant}};
 use tunnel::{ask_page_html, browser_page_html, expose_url, secret_page_html, Exposure};
 
 type SharedCdp = Arc<Mutex<CdpTab>>;
 pub type DoneHook = Arc<dyn Fn(&str) + Send + Sync>;
-struct TokenEntry {
-    mode: String, secret_name: Option<String>, cdp: Option<SharedCdp>,
-    ask: Option<(String, Vec<String>)>, expires_at: Instant, on_done: Option<DoneHook>,
-}
+struct TokenEntry { mode: String, secret_name: Option<String>, cdp: Option<SharedCdp>, ask: Option<(String, Vec<String>)>, expires_at: Instant, on_done: Option<DoneHook> }
 pub struct HandoffSession { pub url: String, pub mode: String, pub expires_in_s: u64, handle: Option<thread::JoinHandle<String>> }
 impl HandoffSession { pub fn wait(mut self) -> String { self.handle.take().and_then(|h| h.join().ok()).unwrap_or_else(|| "stopped".into()) } }
 
 pub struct HandoffHub {
-    state_dir: PathBuf,
-    tokens: Arc<Mutex<HashMap<String, TokenEntry>>>,
-    exposure: Arc<Mutex<Option<Exposure>>>,
-    tunnel_lock: Arc<Mutex<()>>,
-    port: Mutex<Option<u16>>,
-    last_used: Arc<Mutex<Instant>>,
-    shutdown_flag: Arc<AtomicBool>,
+    state_dir: PathBuf, tokens: Arc<Mutex<HashMap<String, TokenEntry>>>, exposure: Arc<Mutex<Option<Exposure>>>,
+    tunnel_lock: Arc<Mutex<()>>, port: Mutex<Option<u16>>, last_used: Arc<Mutex<Instant>>, shutdown_flag: Arc<AtomicBool>,
 }
 
 impl HandoffHub {
     pub fn new(state_dir: PathBuf) -> Self {
-        Self {
-            state_dir, tokens: Arc::new(Mutex::new(HashMap::new())), exposure: Arc::new(Mutex::new(None)),
-            tunnel_lock: Arc::new(Mutex::new(())), port: Mutex::new(None),
-            last_used: Arc::new(Mutex::new(Instant::now())), shutdown_flag: Arc::new(AtomicBool::new(false)),
-        }
+        Self { state_dir, tokens: Arc::default(), exposure: Arc::default(), tunnel_lock: Arc::default(), port: Mutex::default(), last_used: Arc::new(Mutex::new(Instant::now())), shutdown_flag: Arc::default() }
     }
 
     fn ensure_listener(&self) -> Option<u16> {

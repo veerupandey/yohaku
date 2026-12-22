@@ -1,16 +1,7 @@
-use crate::session::{read_json, write_atomic};
+use crate::session::{read_json, write_json};
 use anyhow::{ensure, Context, Result};
 use base64::Engine;
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashMap},
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Mutex, OnceLock},
-    time::{Duration, Instant, SystemTime},
-};
+use std::{borrow::Cow, collections::{BTreeMap, HashMap}, fs, io::Write, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Mutex, OnceLock}, time::{Duration, Instant, SystemTime}};
 
 const KEYCHAIN_SERVICE: &str = "yohaku-secret";
 const CACHE_TTL: Duration = Duration::from_secs(60);
@@ -45,16 +36,10 @@ pub fn set(state_dir: &Path, raw_name: &str, value: &str) -> Result<String> {
     match backend() {
         "keychain" => {
             let hex: String = value.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-            let mut child = Command::new("security")
-                .arg("-i")
-                .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped())
-                .spawn().context("run macOS security CLI")?;
-            if let Some(mut stdin) = child.stdin.take() {
-                writeln!(stdin, "add-generic-password -U -s {KEYCHAIN_SERVICE} -a {name} -X {hex}")?;
-            }
+            let mut child = Command::new("security").arg("-i").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().context("run macOS security CLI")?;
+            if let Some(mut stdin) = child.stdin.take() { writeln!(stdin, "add-generic-password -U -s {KEYCHAIN_SERVICE} -a {name} -X {hex}")?; }
             let out = child.wait_with_output().context("wait macOS security CLI")?;
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            ensure!(out.status.success() && !stderr.contains("security:"), "Keychain save failed (unlock Keychain or set YOHAKU_SECRET_BACKEND=file)");
+            ensure!(out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("security:"), "Keychain save failed (unlock Keychain or set YOHAKU_SECRET_BACKEND=file)");
             update_index(state_dir, &name, true)?;
         }
         "dpapi" => {
@@ -66,7 +51,7 @@ pub fn set(state_dir: &Path, raw_name: &str, value: &str) -> Result<String> {
         _ => {
             let mut map = load_file_vault(state_dir);
             map.insert(name.clone(), value.to_owned());
-            write_atomic(&state_dir.join("secrets.json"), &serde_json::to_vec_pretty(&map)?, true)?;
+            write_json(&state_dir.join("secrets.json"), &map, true)?;
         }
     }
     if let Ok(mut c) = secret_cache().lock() { c.remove(state_dir); }
@@ -78,7 +63,7 @@ pub fn delete(state_dir: &Path, raw_name: &str) -> Result<bool> {
     let removed = match backend() {
         "keychain" => { let _ = Command::new("security").args(["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", &name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status(); update_index(state_dir, &name, false)? }
         "dpapi" => { let _ = fs::remove_file(state_dir.join("secrets-dpapi").join(format!("{name}.enc"))); update_index(state_dir, &name, false)? }
-        _ => { let mut map = load_file_vault(state_dir); let had = map.remove(&name).is_some(); if had { write_atomic(&state_dir.join("secrets.json"), &serde_json::to_vec_pretty(&map)?, true)?; } had }
+        _ => { let mut map = load_file_vault(state_dir); let had = map.remove(&name).is_some(); if had { write_json(&state_dir.join("secrets.json"), &map, true)?; } had }
     };
     if let Ok(mut c) = secret_cache().lock() { c.remove(state_dir); }
     Ok(removed)
@@ -135,30 +120,19 @@ pub fn needles(secrets: &BTreeMap<String, String>) -> Vec<String> {
 }
 
 pub fn redact_cow<'a>(input: &'a str, needles: &[String]) -> Cow<'a, str> {
-    if input.is_empty() || needles.is_empty() || !needles.iter().any(|n| input.contains(n.as_str())) {
-        return Cow::Borrowed(input);
-    }
+    if input.is_empty() || needles.is_empty() || !needles.iter().any(|n| input.contains(n.as_str())) { return Cow::Borrowed(input); }
     let mut out = input.to_owned();
-    for n in needles {
-        if out.contains(n.as_str()) { out = out.replace(n.as_str(), "[REDACTED]"); }
-    }
+    for n in needles { if out.contains(n.as_str()) { out = out.replace(n.as_str(), "[REDACTED]"); } }
     Cow::Owned(out)
 }
-
-pub fn redact_with_needles(input: &str, needles: &[String]) -> String {
-    redact_cow(input, needles).into_owned()
-}
-
-pub fn redact(input: &str, secrets: &BTreeMap<String, String>) -> String {
-    if input.is_empty() || secrets.is_empty() { return input.to_owned(); }
-    redact_with_needles(input, &needles(secrets))
-}
+pub fn redact_with_needles(input: &str, needles: &[String]) -> String { redact_cow(input, needles).into_owned() }
+pub fn redact(input: &str, secrets: &BTreeMap<String, String>) -> String { if input.is_empty() || secrets.is_empty() { input.to_owned() } else { redact_with_needles(input, &needles(secrets)) } }
 
 fn update_index(state_dir: &Path, name: &str, insert: bool) -> Result<bool> {
     let mut names = list_names(state_dir);
     let changed = if insert { let add = !names.iter().any(|n| n == name); if add { names.push(name.to_owned()); names.sort(); } add }
     else { let b = names.len(); names.retain(|n| n != name); names.len() != b };
-    if changed { write_atomic(&state_dir.join("secrets-index.json"), &serde_json::to_vec_pretty(&names)?, true)?; }
+    if changed { write_json(&state_dir.join("secrets-index.json"), &names, true)?; }
     Ok(changed)
 }
 

@@ -2,12 +2,7 @@ use anyhow::{Context, Result};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    sync::OnceLock,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::{Path, PathBuf}, sync::OnceLock, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 #[derive(Debug, Clone)]
 pub struct SessionPaths {
@@ -18,27 +13,36 @@ pub struct SessionPaths {
 }
 
 impl SessionPaths {
-    pub fn from_root(state_dir: &Path, session_id: &str) -> Self {
-        Self::from_root_with_workspace(state_dir, session_id, env_str("YOHAKU_WORKSPACE").map(PathBuf::from))
-    }
+    pub fn from_root(state_dir: &Path, session_id: &str) -> Self { Self::from_root_with_workspace(state_dir, session_id, env_str("YOHAKU_WORKSPACE").map(PathBuf::from)) }
 
     pub fn from_root_with_workspace(state_dir: &Path, session_id: &str, workspace_override: Option<PathBuf>) -> Self {
         let (safe_id, sessions_dir) = (sanitize_session_id(session_id), state_dir.join("sessions"));
         let session_dir = sessions_dir.join(&safe_id);
         Self {
-            root: state_dir.to_path_buf(), session_id: safe_id, sessions_dir,
-            skills_dir: state_dir.join("skills"), workspace: workspace_override.unwrap_or_else(|| session_dir.join("workspace")),
+            root: state_dir.to_path_buf(), session_id: safe_id, sessions_dir, skills_dir: state_dir.join("skills"),
+            workspace: workspace_override.unwrap_or_else(|| session_dir.join("workspace")),
             history: session_dir.join("history.json"), memory: session_dir.join("memory.md"),
             global_memory: state_dir.join("memory.md"), memory_dir: state_dir.join("memory"),
-            inbox: session_dir.join("inbox"), outbox: session_dir.join("outbox"),
-            sent: session_dir.join("sent"), meter: session_dir.join("meter.json"),
-            runs: session_dir.join("runs"), media: session_dir.join("media"), events: session_dir.join("events"),
-            session_dir,
+            inbox: session_dir.join("inbox"), outbox: session_dir.join("outbox"), sent: session_dir.join("sent"),
+            meter: session_dir.join("meter.json"), runs: session_dir.join("runs"),
+            media: session_dir.join("media"), events: session_dir.join("events"), session_dir,
         }
     }
 
     pub fn last_turn_path(&self) -> PathBuf { self.session_dir.join("last-turn.json") }
     pub fn turn_state_path(&self) -> PathBuf { self.session_dir.join("turn-state.json") }
+    pub fn conversation_id_path(&self) -> PathBuf { self.session_dir.join("conversation-id.txt") }
+
+    pub fn conversation_id(&self) -> String {
+        fs::read_to_string(self.conversation_id_path()).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| self.rotate_conversation_id())
+    }
+
+    fn rotate_conversation_id(&self) -> String {
+        let id = format!("yohaku-{}-{}", self.session_id, &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let _ = fs::create_dir_all(&self.session_dir);
+        let _ = write_atomic(&self.conversation_id_path(), format!("{id}\n").as_bytes(), false);
+        id
+    }
 
     pub fn ensure_dirs(&self) -> Result<()> {
         for dir in [&self.root, &self.sessions_dir, &self.skills_dir, &self.memory_dir, &self.session_dir, &self.workspace, &self.inbox, &self.outbox, &self.sent, &self.runs, &self.media, &self.events] {
@@ -57,9 +61,9 @@ impl SessionPaths {
         serde_json::from_str(&raw).with_context(|| format!("parse {} as JSON array", self.history.display()))
     }
 
-    pub fn save_history(&self, messages: &[Value]) -> Result<()> { write_atomic(&self.history, &serde_json::to_vec_pretty(messages)?, false) }
+    pub fn save_history(&self, messages: &[Value]) -> Result<()> { write_json(&self.history, messages, false) }
     pub fn load_meter(&self) -> Meter { read_json(&self.meter).unwrap_or_default() }
-    pub fn save_meter(&self, meter: &Meter) -> Result<()> { write_atomic(&self.meter, &serde_json::to_vec_pretty(meter)?, false) }
+    pub fn save_meter(&self, meter: &Meter) -> Result<()> { write_json(&self.meter, meter, false) }
 
     pub fn drain_outbox(&self) -> Result<Vec<PathBuf>> {
         if !self.outbox.is_dir() { return Ok(Vec::new()); }
@@ -73,7 +77,15 @@ impl SessionPaths {
         }).collect()
     }
 
-    pub fn reset(&self) -> Result<()> { write_atomic(&self.history, b"[]\n", false)?; write_atomic(&self.memory, b"", false)?; self.save_meter(&Meter::default()) }
+    pub fn reset(&self) -> Result<()> {
+        write_atomic(&self.history, b"[]\n", false)?;
+        write_atomic(&self.memory, b"", false)?;
+        let _ = fs::remove_file(self.turn_state_path());
+        let _ = fs::remove_file(self.last_turn_path());
+        self.rotate_conversation_id();
+        crate::memory::clear_session_cursor(&self.root, &self.session_id);
+        self.save_meter(&Meter::default())
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -91,46 +103,25 @@ pub struct Meter {
 }
 
 impl Meter {
-    pub fn record_model_call(&mut self, input: u64, cached: u64, output: u64, duration_ms: u64) {
-        self.record_model_call_priced(input, cached, output, duration_ms, None);
-    }
+    pub fn record_model_call(&mut self, input: u64, cached: u64, output: u64, duration_ms: u64) { self.record_model_call_priced(input, cached, output, duration_ms, None); }
 
     pub fn record_model_call_priced(&mut self, input: u64, cached: u64, output: u64, duration_ms: u64, pricing: Option<&Pricing>) {
-        self.model_calls += 1;
-        self.input_tokens += input;
-        self.cached_tokens += cached;
-        self.output_tokens += output;
-        self.last_context_tokens = input;
-        self.elapsed_ms += duration_ms;
+        self.model_calls += 1; self.input_tokens += input; self.cached_tokens += cached;
+        self.output_tokens += output; self.last_context_tokens = input; self.elapsed_ms += duration_ms;
         if let Some(p) = pricing.filter(|p| p.is_configured()) {
-            let uncached = input.saturating_sub(cached) as f64;
-            let mult = match (p.long_ctx_threshold, p.long_ctx_mult) {
-                (Some(th), Some(m)) if input > th && m > 0.0 => m,
-                _ => 1.0,
-            };
-            let in_rate = p.input_per_m.unwrap_or(0.0);
-            let cached_rate = p.cached_per_m.unwrap_or(in_rate);
-            let out_rate = p.output_per_m.unwrap_or(0.0);
-            self.estimated_cost_usd += (uncached * in_rate * mult + cached as f64 * cached_rate * mult + output as f64 * out_rate) / 1_000_000.0;
+            let mult = match (p.long_ctx_threshold, p.long_ctx_mult) { (Some(th), Some(m)) if input > th && m > 0.0 => m, _ => 1.0 };
+            let (in_rate, out_rate) = (p.input_per_m.unwrap_or(0.0), p.output_per_m.unwrap_or(0.0));
+            self.estimated_cost_usd += (input.saturating_sub(cached) as f64 * in_rate * mult + cached as f64 * p.cached_per_m.unwrap_or(in_rate) * mult + output as f64 * out_rate) / 1_000_000.0;
         }
     }
 
     pub fn summary_line(&self) -> String { self.summary_line_with_window(0, 0) }
 
     pub fn summary_line_with_window(&self, window: u64, msg_count: usize) -> String {
-        let ctx = if window > 0 {
-            format!("ctx={}k/{}k({}%)", self.last_context_tokens / 1000, window / 1000, ((self.last_context_tokens as f64 / window as f64) * 100.0).round() as u64)
-        } else {
-            format!("ctx_tok={}", self.last_context_tokens)
-        };
+        let ctx = if window > 0 { format!("ctx={}k/{}k({}%)", self.last_context_tokens / 1000, window / 1000, ((self.last_context_tokens as f64 / window as f64) * 100.0).round() as u64) } else { format!("ctx_tok={}", self.last_context_tokens) };
         let msgs = if msg_count > 0 { format!(" msgs={msg_count}") } else { String::new() };
         let cost = if self.estimated_cost_usd > 0.0 { format!(" est_cost=${:.4}", self.estimated_cost_usd) } else { String::new() };
-        let mut s = format!(
-            "turns={} calls={} tools={} {ctx}{msgs} total_in={} cached={} out={} wall={:.1}s{cost}",
-            self.turns, self.model_calls, self.tool_calls,
-            self.input_tokens, self.cached_tokens, self.output_tokens,
-            self.elapsed_ms as f64 / 1000.0,
-        );
+        let mut s = format!("turns={} calls={} tools={} {ctx}{msgs} total_in={} cached={} out={} wall={:.1}s{cost}", self.turns, self.model_calls, self.tool_calls, self.input_tokens, self.cached_tokens, self.output_tokens, self.elapsed_ms as f64 / 1000.0);
         if self.context_edits > 0 { s.push_str(&format!(" edits={}", self.context_edits)); }
         if self.compactions > 0 { s.push_str(&format!(" compacts={}", self.compactions)); }
         s
@@ -192,6 +183,8 @@ pub fn load_config_env() {
 
 pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
 pub fn random_token() -> String { format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()) }
+
+pub fn write_json<T: Serialize + ?Sized>(path: &Path, val: &T, private: bool) -> Result<()> { write_atomic(path, &serde_json::to_vec_pretty(val)?, private) }
 
 pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     use std::io::Write;

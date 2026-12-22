@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.2
+
+Command Code session IDs, crash-safe proactive events & scheduling, parallel recovery hardening, Telegram transport-error scrubbing, OS-backed browser registry locking, and a `-192` production LOC tightening pass (`4,719` total / `4,325` non-empty prod LOC, `≤ 332` lines/file, 73 tests).
+
+- **Command Code session IDs & conversation rotation (`src/model/mod.rs`, `src/session.rs`, `src/memory.rs`)**:
+  - Every `/chat/completions`, `/responses`, and `/messages` request sends a persisted per-conversation `CommandCode-Session-Id: yohaku-<session>-<id>` header (printable ASCII, ≤256 chars, shared with the Responses `prompt_cache_key`), rotating cleanly on `/reset` and `--fresh`, clearing stale `turn-state.json`/`last-turn.json` and consolidation cursors, and serializing `memory-state.json` updates so pre-reset consolidation runs never overwrite post-reset cursors.
+- **Zero-duplicate proactive events & durable schedules (`src/events.rs`, `src/schedule.rs`, `src/daemon/wake.rs`, `src/agent/mod.rs`)**:
+  - Persists adopted `event_ids` atomically inside `history.json` (excluded from LLM wire requests) plus a bounded `adopted-events.json` ledger, preserves spool files on ledger write failure, and uses RAII `ClaimGuard` + atomic steer-claim transfer so 15s sweeps never duplicate active proactive events and explicit `stop`/`cancel` suppresses automatic replay.
+  - Enqueues scheduled events before advancing `next_run_unix_s` (retrying failed one-shot `--when` probes after 60s) and hashes full job IDs with FNV-1a (`sched-<prefix>-<hash>-<ts>`) to prevent collisions across similar IDs.
+- **Concurrency, cancellation, & parallel crash recovery (`src/daemon/mod.rs`, `src/agent/mod.rs`, `src/agent/history.rs`, `src/bash.rs`)**:
+  - Unified attached and `--detach` turn reservation atomically under `active_cancels` with `Arc::ptr_eq` unregistration, and kept Telegram's `/model` override scoped strictly to Telegram sessions.
+  - Scoped run directories by `{turn_id}-r{round}-i{idx}` + full-ID hash, persisted the original ordered `calls` array in `turn-state.json` for out-of-order parallel `yohaku see` manifest recovery, unlinked manifests only after `save_history()`, and rechecked `cancelled` immediately after inference and right before spawning `bash`.
+- **Security, bounded-RAM uploads, & OS-backed browser locking (`src/telegram/`, `src/setup.rs`, `src/chrome_cdp.rs`, `src/model/wire.rs`)**:
+  - Scrubbed `/bot<TOKEN>/` URLs from all Telegram `reqwest` errors via `.without_url()` and streamed Telegram file/photo uploads with at most 10 photos or 1 file in RAM (zero buffer cloning or double-reads).
+  - Replaced manual browser lockfile reclamation with stdlib OS-backed `File::try_lock()` (`browsers.lock`, 5s bounded wait, zero `unsafe`), retained reachable entries on transient CDP timeouts, and restricted the base64 image cache to immutable `media/` snapshots.
+
 ## 0.5.1
 
 Freehand autonomy primitives, runtime hardening, and hot-path efficiency — staying single-tool (`bash`), `<200`-word prompt, zero new dependencies, and `<5,000` production LOC (`≤ 345` lines/file).
