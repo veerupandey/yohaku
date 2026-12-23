@@ -105,14 +105,19 @@ impl Shared {
         sid == "telegram" || sid.starts_with("tg-") || self.telegram_targets.lock().unwrap().contains_key(&sid)
     }
 
-    pub fn try_steer(&self, session: &str, text: String, images: Vec<String>) -> bool { self.try_steer_with_acks(session, text, images, Vec::new()) }
+    pub fn try_steer(&self, session: &str, text: String, images: Vec<String>) -> bool { self.try_steer_with_acks(session, text, images, Vec::new(), None) }
 
-    pub(super) fn try_steer_with_acks(&self, session: &str, text: String, images: Vec<String>, ack_items: Vec<(PathBuf, String)>) -> bool {
+    pub fn try_steer_with_ack(&self, session: &str, text: String, images: Vec<String>) -> Option<std::sync::mpsc::Receiver<()>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.try_steer_with_acks(session, text, images, Vec::new(), Some(tx)).then_some(rx)
+    }
+
+    pub(super) fn try_steer_with_acks(&self, session: &str, text: String, images: Vec<String>, ack_items: Vec<(PathBuf, String)>, adopted: Option<std::sync::mpsc::Sender<()>>) -> bool {
         let sid = session::sanitize_session_id(session);
         let queues = self.steer_queues.lock().unwrap();
         let Some(q) = queues.get(&sid) else { return false };
         if !ack_items.is_empty() { self.steer_claims.lock().unwrap().entry(sid).or_default().extend(ack_items.iter().map(|(p, _)| p.clone())); }
-        q.lock().unwrap().push_back(agent::SteerMessage { text, images, ack_items });
+        q.lock().unwrap().push_back(agent::SteerMessage { text, images, ack_items, adopted });
         true
     }
 

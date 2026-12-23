@@ -107,7 +107,7 @@ impl Meter {
 
     pub fn record_model_call_priced(&mut self, input: u64, cached: u64, output: u64, duration_ms: u64, pricing: Option<&Pricing>) {
         self.model_calls += 1; self.input_tokens += input; self.cached_tokens += cached;
-        self.output_tokens += output; self.last_context_tokens = input; self.elapsed_ms += duration_ms;
+        self.output_tokens += output; if input > 0 { self.last_context_tokens = input; } self.elapsed_ms += duration_ms;
         if let Some(p) = pricing.filter(|p| p.is_configured()) {
             let mult = match (p.long_ctx_threshold, p.long_ctx_mult) { (Some(th), Some(m)) if input > th && m > 0.0 => m, _ => 1.0 };
             let (in_rate, out_rate) = (p.input_per_m.unwrap_or(0.0), p.output_per_m.unwrap_or(0.0));
@@ -237,6 +237,8 @@ mod tests {
     fn meter_applies_optional_profile_pricing_and_omits_when_unset() {
         let mut plain = Meter::default();
         plain.record_model_call(100_000, 0, 0, 100);
+        plain.record_model_call(0, 0, 50, 100); // Usage-less SSE reply must preserve last known context estimate.
+        assert_eq!(plain.last_context_tokens, 100_000);
         assert_eq!(plain.estimated_cost_usd, 0.0);
         let s0 = plain.summary_line_with_window(200_000, 12);
         assert!(s0.contains("ctx=100k/200k(50%)") && s0.contains("msgs=12") && !s0.contains("est_cost="));

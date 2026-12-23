@@ -143,6 +143,12 @@ pub fn find_eligible_sessions(state_dir: &Path, active: &[String], idle_s: u64, 
 }
 
 pub fn consolidate(state_dir: &Path, base_provider: &ProviderConfig, base_options: &AgentOptions, requested: Option<&str>, active: &[String], trigger: &str, shared: Option<&Shared>) -> Result<String> {
+    let cap = env_parse("YOHAKU_CONSOLIDATE_MAX_ROUNDS", 50usize).clamp(1, 1000);
+    consolidate_with_max_rounds(state_dir, base_provider, base_options, requested, active, trigger, shared, cap)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consolidate_with_max_rounds(state_dir: &Path, base_provider: &ProviderConfig, base_options: &AgentOptions, requested: Option<&str>, active: &[String], trigger: &str, shared: Option<&Shared>, max_rounds: usize) -> Result<String> {
     let targets = if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
         let sid = sanitize_session_id(raw);
         ensure!(!active.iter().any(|a| a == &sid), "session '{sid}' is currently active");
@@ -164,7 +170,8 @@ pub fn consolidate(state_dir: &Path, base_provider: &ProviderConfig, base_option
     let mut provider = base_provider.clone();
     if let Some(m) = env_str("YOHAKU_MEMORY_MODEL") { provider.model = m; }
     let mut opts = base_options.clone();
-    opts.max_rounds = 10;
+    opts.max_rounds = max_rounds.clamp(1, 1000);
+    opts.checkpoint_rounds = 0;
 
     let worker = SessionPaths::from_root(state_dir, CONSOLIDATOR_SESSION);
     worker.ensure_dirs()?;
@@ -196,21 +203,23 @@ pub fn consolidate(state_dir: &Path, base_provider: &ProviderConfig, base_option
         lines.join("\n")
     );
 
-    let out = match agent::run_turn(&ModelClient::new(provider)?, &worker, &opts, &prompt, &[], &Arc::new(AtomicBool::new(false)), |_| {}) {
-        Ok(o) => o,
-        Err(err) => {
-            if trigger == "idle" {
-                let now = now_ms();
-                let _ = update_state(state_dir, |st| {
-                    for (sid, _, _) in &pre_turns {
-                        let count = st.backoff.get(sid).map_or(0, |&(c, _)| c).saturating_add(1);
-                        st.backoff.insert(sid.clone(), (count, now.saturating_add(((120u64 << count.min(5)).min(3600)) * 1000)));
-                    }
-                    true
-                });
+    let abort = |staged_prunes: &[(String, PathBuf, u64, usize)]| {
+        for (_, staged, _, _) in staged_prunes { let _ = fs::remove_file(staged); }
+        if trigger != "idle" { return; }
+        let now = now_ms();
+        let _ = update_state(state_dir, |st| {
+            for (sid, _, _) in &pre_turns {
+                let count = st.backoff.get(sid).map_or(0, |&(c, _)| c).saturating_add(1);
+                st.backoff.insert(sid.clone(), (count, now.saturating_add(((120u64 << count.min(5)).min(3600)) * 1000)));
             }
-            return Err(err);
-        }
+            true
+        });
+    };
+
+    let out = match agent::run_turn(&ModelClient::new(provider)?, &worker, &opts, &prompt, &[], &Arc::new(AtomicBool::new(false)), |_| {}) {
+        Ok(o) if !o.cancelled && o.stopped_reason.is_none() => o,
+        Ok(o) => { abort(&staged_prunes); anyhow::bail!("memory consolidation incomplete ({}): {}", o.stopped_reason.as_deref().unwrap_or("cancelled"), o.reply); }
+        Err(err) => { abort(&staged_prunes); return Err(err); }
     };
     let secret_needles = secrets::needles(&secrets::resolve_all(state_dir));
     for (sid, staged, before_hash, before_bytes) in staged_prunes {
@@ -348,5 +357,60 @@ mod tests {
             p.save_meter(&Meter { turns, ..Meter::default() }).unwrap();
         }
         assert_eq!(find_eligible_sessions(&dir, &["active-now".into()], 1200, 2, now_ms() + 3_600_000), vec!["idle-ready"]);
+    }
+
+    #[test]
+    fn interrupted_consolidation_preserves_cursors_discards_prunes_and_sets_backoff() {
+        use crate::test_util::{mock_provider, spawn_mock_http};
+        use std::sync::atomic::Ordering;
+
+        let dir = TempDir::new("yh-cons-int");
+        let target = SessionPaths::from_root(&dir, "heavy");
+        target.ensure_dirs().unwrap();
+        let big_hist = vec![json!({"role": "user", "content": "x".repeat(260_000)})];
+        target.save_history(&big_hist).unwrap();
+        let orig_raw = fs::read(&target.history).unwrap();
+        target.save_meter(&Meter { turns: 4, ..Meter::default() }).unwrap();
+        update_state(&dir, |st| { st.cursors.insert("heavy".into(), 2); true }).unwrap();
+
+        let staged_path = SessionPaths::from_root(&dir, CONSOLIDATOR_SESSION).workspace.join("prune-heavy.json");
+        let saw_edit = Arc::new(AtomicBool::new(false));
+        let se = saw_edit.clone();
+        let sp = staged_path.clone();
+        let cmd = if cfg!(windows) {
+            r#"Set-Content -Path prune-heavy.json -Value '[{"role":"user","content":"pruned"}]'"#
+        } else {
+            r#"printf '[{"role":"user","content":"pruned"}]' > prune-heavy.json"#
+        }.to_owned();
+        let url = spawn_mock_http(move |step, _| {
+            if step == 0 {
+                (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+            } else {
+                if fs::read_to_string(&sp).is_ok_and(|s| s.contains("\"pruned\"")) { se.store(true, Ordering::SeqCst); }
+                (200, json!({"choices": [{"message": {"role": "assistant", "content": "Only staged partial prune; more work left."}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+            }
+        });
+        let err = consolidate_with_max_rounds(&dir, &mock_provider(url, "mock"), &AgentOptions::default(), Some("heavy"), &[], "idle", None, 1).unwrap_err();
+        assert!(saw_edit.load(Ordering::SeqCst), "test must prove staged prune file was actually edited before abort");
+        assert!(format!("{err:#}").contains("max_rounds") && format!("{err:#}").contains("Only staged partial prune"));
+        assert_eq!(fs::read(&target.history).unwrap(), orig_raw, "interrupted consolidation must not apply staged prune");
+        assert!(!staged_path.exists(), "staged prune temp file must be cleaned up");
+        let st = load_state(&dir);
+        assert_eq!(st.cursors.get("heavy").copied(), Some(2), "existing cursor must stay unchanged on incomplete consolidation");
+        assert!(st.backoff.contains_key("heavy"), "idle backoff must be recorded on incomplete consolidation");
+
+        // Manual trigger incomplete consolidation must fail WITHOUT adding idle backoff.
+        let dir2 = TempDir::new("yh-cons-man");
+        let t2 = SessionPaths::from_root(&dir2, "man");
+        t2.ensure_dirs().unwrap();
+        t2.save_history(&[json!({"role": "user", "content": "hi"})]).unwrap();
+        t2.save_meter(&Meter { turns: 2, ..Meter::default() }).unwrap();
+        let url_trunc = spawn_mock_http(|_, _| {
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": "cut"}, "finish_reason": "length"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+        });
+        let err2 = consolidate_with_max_rounds(&dir2, &mock_provider(url_trunc, "mock"), &AgentOptions::default(), Some("man"), &[], "manual", None, 10).unwrap_err();
+        assert!(format!("{err2:#}").contains("truncated"));
+        let st2 = load_state(&dir2);
+        assert!(!st2.cursors.contains_key("man") && !st2.backoff.contains_key("man"));
     }
 }

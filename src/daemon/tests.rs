@@ -482,3 +482,40 @@ fn concurrent_detached_registration_rejects_duplicate_and_proactive_non_tg_ignor
     shared.wake_session("telegram", events::Event::new(events::Origin::External, "hook", "ping", vec![]), "tg".into());
     assert_eq!(seen_models.lock().unwrap().last().map(String::as_str), Some("tg-only-model"));
 }
+
+#[test]
+fn late_telegram_steer_during_wrap_up_preserves_first_turn_and_signals_requeue() {
+    let dir = TempDir::new("yh-steer-own");
+    let p = SessionPaths::from_root(&dir, "own");
+    p.ensure_dirs().unwrap();
+    fs::write(p.outbox.join("deliverable.txt"), b"ok").unwrap();
+
+    let (wrap_entered, wrap_release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (we, wr) = (wrap_entered.clone(), wrap_release.clone());
+    let cmd = if cfg!(windows) { "Write-Output ok" } else { "echo ok" }.to_owned();
+    let url = spawn_mock_http(move |step, _| {
+        if step == 0 {
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+        } else {
+            we.store(true, Ordering::SeqCst);
+            while !wr.load(Ordering::SeqCst) { thread::sleep(Duration::from_millis(10)); }
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": "TURN1_WRAP_SUMMARY"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+        }
+    });
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "mock"), AgentOptions::default(), "tok".into()));
+    let sh1 = shared.clone();
+    let t1 = thread::spawn(move || {
+        dispatch(Request::Say { session: "own".into(), text: "task 1".into(), images: vec![], parent_session: None, model: None, max_rounds: Some(1), fresh: false, workspace: None, detach: false }, &sh1).unwrap()
+    });
+    for _ in 0..200 { if wrap_entered.load(Ordering::SeqCst) { break; } thread::sleep(Duration::from_millis(10)); }
+    assert!(wrap_entered.load(Ordering::SeqCst));
+    // Late Telegram steer arrives during wrap-up: must NOT overwrite Turn 1 or extend its budget; ack receiver signals requeue.
+    let rx = shared.try_steer_with_ack("own", "follow up".into(), vec![]).expect("queue attached");
+    wrap_release.store(true, Ordering::SeqCst);
+
+    let out = t1.join().unwrap();
+    assert_eq!(out["reply"], "TURN1_WRAP_SUMMARY");
+    assert_eq!(out["stopped_reason"], "max_rounds");
+    assert_eq!(out["files"].as_array().unwrap().len(), 1);
+    assert!(rx.recv().is_err(), "unconsumed late steer must signal caller to requeue as a separate turn");
+}

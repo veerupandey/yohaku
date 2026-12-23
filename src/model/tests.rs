@@ -67,6 +67,13 @@ fn assembles_compat_sse_stream() {
     assert!(assemble_compat_sse(std::io::Cursor::new("data: {\"error\":{\"message\":\"upstream drop\"}}\n\ndata: [DONE]\n")).is_err());
     let len_only = assemble_compat_sse(std::io::Cursor::new("data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n")).unwrap();
     assert_eq!(len_only["choices"][0]["finish_reason"], "length");
+
+    // Dropped streams without finish_reason or [DONE] must error so transport retries / wrap-up fallback trigger.
+    assert!(assemble_compat_sse(std::io::Cursor::new("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Halfway\"}}]}\n\n")).is_err());
+    assert!(assemble_compat_sse(std::io::Cursor::new("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\"}}]}}]}\n\n")).is_err());
+    assert!(assemble_compat_sse(std::io::Cursor::new("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\"}}]}}]}\n\ndata: [DONE]\n")).is_err());
+    assert_eq!(assemble_compat_sse(std::io::Cursor::new("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done\"}}]}\n\ndata: [DONE]\n")).unwrap()["choices"][0]["message"]["content"], "Done");
+    assert_eq!(assemble_compat_sse(std::io::Cursor::new("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\n")).unwrap()["choices"][0]["finish_reason"], "stop");
 }
 
 #[test]
@@ -157,4 +164,60 @@ fn sends_commandcode_session_header_on_every_protocol() {
         ModelClient::new(cfg).unwrap().complete_with_workspace("tg_42", "sys", &[json!({"role": "user", "content": "hi"})], None).unwrap();
         assert_eq!(rx.recv().unwrap().as_deref(), Some("yohaku-tg_42"), "{path}");
     }
+}
+
+#[test]
+fn wrap_up_transcript_preserves_reasoning_signatures_and_tool_pairing_across_protocols() {
+    let wrap_user = json!({"role": "user", "content": "[harness] Tool execution has ended for this turn. Reply in plain text without calling tools."});
+    let tool_out = json!({"role": "tool", "tool_call_id": "c1", "content": "{\"exit_code\":0,\"output\":\"done\"}\n[meter] round=1/1 remaining=0 turn_tools=1 turn_elapsed=2s"});
+
+    // 1. OpenAI Compat + Gemini thought_signature & reasoning_content
+    let compat_hist = [
+        json!({"role": "user", "content": "render video"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "echo done"}}], "reasoning": [{"reasoning_content": "step thought"}, {"call_id": "c1", "thought_signature": "sig_gem"}]}),
+        tool_out.clone(),
+        wrap_user.clone(),
+    ];
+    let compat: Vec<serde_json::Value> = compat_hist.iter().map(to_compat_msg).collect();
+    assert_eq!(compat.len(), 4);
+    assert_eq!(compat[1]["reasoning_content"], "step thought");
+    assert_eq!(compat[1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "sig_gem");
+    assert_eq!((compat[2]["role"].as_str(), compat[2]["tool_call_id"].as_str()), (Some("tool"), Some("c1")));
+    assert_eq!(compat[3]["role"], "user");
+    assert!(compat[3]["content"].as_str().unwrap().contains("Tool execution has ended"));
+
+    // 2. OpenAI Responses / Codex with encrypted reasoning item
+    let resp_hist = [
+        json!({"role": "user", "content": "render video"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "echo done"}}], "reasoning": [{"type": "reasoning", "id": "rs_enc", "encrypted_content": "enc_blob", "summary": []}]}),
+        tool_out.clone(),
+        wrap_user.clone(),
+    ];
+    let mut resp = Vec::new();
+    for m in &resp_hist { to_responses_items(m, &mut resp); }
+    assert_eq!(resp.len(), 5);
+    assert_eq!((resp[1]["type"].as_str(), resp[1]["encrypted_content"].as_str()), (Some("reasoning"), Some("enc_blob")));
+    assert_eq!((resp[2]["type"].as_str(), resp[2]["call_id"].as_str()), (Some("function_call"), Some("c1")));
+    assert_eq!((resp[3]["type"].as_str(), resp[3]["call_id"].as_str()), (Some("function_call_output"), Some("c1")));
+    assert_eq!(resp[4]["role"], "user");
+    assert!(resp[4]["content"][0]["text"].as_str().unwrap().contains("Tool execution has ended"));
+
+    // 3. Anthropic thinking + tool_use followed by merged user [tool_result, text]
+    let anth_hist = [
+        json!({"role": "user", "content": "render video"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "echo done"}}], "reasoning": [{"type": "thinking", "thinking": "check output", "signature": "sig_anth"}]}),
+        tool_out,
+        wrap_user,
+    ];
+    let anth = to_anthropic_msgs(&anth_hist);
+    assert_eq!(anth.len(), 3);
+    let asst_blocks = anth[1]["content"].as_array().unwrap();
+    assert_eq!(asst_blocks.len(), 2);
+    assert_eq!((asst_blocks[0]["type"].as_str(), asst_blocks[0]["signature"].as_str()), (Some("thinking"), Some("sig_anth")));
+    assert_eq!((asst_blocks[1]["type"].as_str(), asst_blocks[1]["id"].as_str()), (Some("tool_use"), Some("c1")));
+    let user_blocks = anth[2]["content"].as_array().unwrap();
+    assert_eq!(user_blocks.len(), 2);
+    assert_eq!((user_blocks[0]["type"].as_str(), user_blocks[0]["tool_use_id"].as_str()), (Some("tool_result"), Some("c1")));
+    assert_eq!(user_blocks[1]["type"], "text");
+    assert!(user_blocks[1]["text"].as_str().unwrap().contains("Tool execution has ended"));
 }

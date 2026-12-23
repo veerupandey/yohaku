@@ -122,7 +122,7 @@ impl Shared {
                     let text = batch.iter().map(|(_, ev)| ev.format_prompt()).collect::<Vec<_>>().join("\n\n");
                     let items: Vec<(PathBuf, String)> = batch.into_iter().map(|(p, ev)| (p, ev.id)).collect();
                     let mut cg = ClaimGuard(self, items.iter().map(|(p, _)| p.clone()).collect());
-                    if self.try_steer_with_acks(&sid, text, Vec::new(), items) { cg.1.clear(); return; }
+                    if self.try_steer_with_acks(&sid, text, Vec::new(), items, None) { cg.1.clear(); return; }
                 }
             }
             if !self.draining_events.lock().unwrap().insert(sid.clone()) { return; }
@@ -247,38 +247,18 @@ fn run_say_registered(shared: &Shared, paths: &SessionPaths, text: String, image
     let mut provider = shared.provider.clone();
     if let Some(m) = model_ov.as_deref().map(str::trim).filter(|s| !s.is_empty()) { provider = provider.resolve_override(m)?; }
     let mut opts = shared.options.clone();
-    if let Some(cap) = max_rounds { opts.max_rounds = cap.clamp(1, 1000); }
+    if let Some(cap) = max_rounds { opts.max_rounds = cap.clamp(1, agent::MAX_ALLOWED_ROUNDS); }
     let effective_text = if clean_parent.is_some() { format!("[Subagent worker: complete your task directly in bash; do NOT spawn nested `yohaku chat` subagents, and do NOT modify `$YOHAKU_GLOBAL_MEMORY`, `$YOHAKU_MEMORY_DIR`, or `$YOHAKU_SKILLS`—return findings to your parent.]\n{text}") } else { text };
     let allow_steer = clean_parent.is_none() && !effective_text.starts_with("[Scheduled task:");
     let (client, sid) = (ModelClient::new(provider)?, paths.session_id.clone());
     opts.ack_items = initial_acks;
     if allow_steer { opts.steer_queue = Some(shared.attach_steer_queue(&sid)); }
-    let mut result = agent::run_turn(&client, paths, &opts, &effective_text, &images, &cancel, |ev| shared.log_event(&sid, ev));
-    opts.ack_items.clear();
-    if !allow_steer { return Ok(serde_json::to_value(result?)?); }
-    let mut merged: Option<agent::TurnOutput> = None;
-    loop {
-        let ((leftovers, held_claims), stop) = (shared.detach_steer_queue_keeping_claims(&sid), cancel.load(Ordering::Relaxed));
+    let result = agent::run_turn(&client, paths, &opts, &effective_text, &images, &cancel, |ev| shared.log_event(&sid, ev));
+    if allow_steer {
+        let (_unconsumed, held_claims) = shared.detach_steer_queue_keeping_claims(&sid);
         let _cg = ClaimGuard(shared, held_claims);
-        match result {
-            Ok(o) => {
-                let cancelled = o.cancelled;
-                match &mut merged {
-                    Some(prev) => { prev.files.extend(o.files); prev.reply = o.reply; prev.meter = o.meter; prev.cancelled = cancelled; prev.stopped_reason = o.stopped_reason; }
-                    None => merged = Some(o),
-                }
-                if leftovers.is_empty() || cancelled || stop { return Ok(serde_json::to_value(merged.unwrap())?); }
-            }
-            Err(err) if leftovers.is_empty() || stop => return Err(err),
-            Err(_) => {}
-        }
-        let text = leftovers.iter().map(|m| m.text.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
-        opts.ack_items = leftovers.iter().flat_map(|m| m.ack_items.iter().cloned()).collect();
-        let imgs: Vec<String> = leftovers.into_iter().flat_map(|m| m.images).collect();
-        opts.steer_queue = Some(shared.attach_steer_queue(&sid));
-        result = agent::run_turn(&client, paths, &opts, &text, &imgs, &cancel, |ev| shared.log_event(&sid, ev));
-        opts.ack_items.clear();
     }
+    Ok(serde_json::to_value(result?)?)
 }
 
 #[allow(clippy::too_many_arguments)]

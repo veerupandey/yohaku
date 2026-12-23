@@ -131,8 +131,11 @@ fn main() -> Result<()> {
         Some(Command::Memory { action }) => match action.unwrap_or(MemoryAction::Show { session: "default".into() }) {
             MemoryAction::Show { session } => { println!("{}", memory::format_memory_overview(&state_dir, &session)); Ok(()) }
             MemoryAction::Consolidate { session } => {
-                let out = daemon::call(&state_dir, &json!({"action": "consolidate", "session": session})).map(|r| r["summary"].as_str().unwrap_or("Done.").to_owned())
-                    .or_else(|_| memory::consolidate(&state_dir, &ProviderConfig::from_env()?, &options, session.as_deref(), &[], "manual", None))?;
+                let out = if daemon::call(&state_dir, &json!({"action": "ping"})).is_ok() {
+                    daemon::call(&state_dir, &json!({"action": "consolidate", "session": session}))?["summary"].as_str().unwrap_or("Done.").to_owned()
+                } else {
+                    memory::consolidate(&state_dir, &ProviderConfig::from_env()?, &options, session.as_deref(), &[], "manual", None)?
+                };
                 println!("{out}"); Ok(())
             }
         },
@@ -248,7 +251,7 @@ fn run_chat(
     anyhow::ensure!(!detach || (daemon_info.is_some() && prompt.is_some()), "--detach requires a running daemon and -p/--prompt");
     let local_model = daemon_info.is_none().then(|| -> Result<_> { let p = ProviderConfig::from_env_with_override(model_ov)?; Ok((p.clone(), ModelClient::new(p)?)) }).transpose()?;
     let mut local_opts = options.clone();
-    if let Some(cap) = max_rounds { local_opts.max_rounds = cap.clamp(1, 1000); }
+    if let Some(cap) = max_rounds { local_opts.max_rounds = cap.clamp(1, agent::MAX_ALLOWED_ROUNDS); }
     let ws_override = workspace.map(abs_path).transpose()?.or_else(|| session::env_str("YOHAKU_WORKSPACE").map(PathBuf::from));
     let paths = SessionPaths::from_root_with_workspace(state_dir, session_name, ws_override.clone());
     paths.ensure_dirs()?;

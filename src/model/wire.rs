@@ -7,7 +7,7 @@ use std::{borrow::Cow, collections::{BTreeMap, HashMap}, fs, io::BufRead, path::
 pub const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
-    let (mut line, mut content, mut reasoning_content) = (String::new(), String::new(), String::new());
+    let (mut line, mut content, mut reasoning_content, mut saw_done) = (String::new(), String::new(), String::new(), false);
     let (mut role, mut finish_reason, mut usage) = (String::from("assistant"), None::<String>, None::<Value>);
     let mut tool_calls: BTreeMap<usize, (String, String, String, Option<Value>)> = BTreeMap::new();
 
@@ -15,12 +15,12 @@ pub(super) fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
         line.clear();
         if reader.read_line(&mut line).context("read SSE chunk")? == 0 { break; }
         let Some(payload) = line.trim().strip_prefix("data:").map(str::trim) else { continue };
-        if payload == "[DONE]" { break; }
+        if payload == "[DONE]" { saw_done = true; break; }
         let Ok(chunk) = serde_json::from_str::<Value>(payload) else { continue };
         if !chunk["error"].is_null() { bail!("compat stream error: {}", chunk["error"]); }
         if !chunk["usage"].is_null() { usage = Some(chunk["usage"].clone()); }
         let Some(c0) = chunk["choices"].as_array().and_then(|a| a.first()) else { continue };
-        if let Some(fr) = c0["finish_reason"].as_str() { finish_reason = Some(fr.to_owned()); }
+        if let Some(fr) = c0["finish_reason"].as_str().filter(|s| !s.is_empty()) { finish_reason = Some(fr.to_owned()); }
         let delta = &c0["delta"];
         if let Some(r) = delta["role"].as_str() { role = r.to_owned(); }
         if let Some(t) = delta["content"].as_str() { content.push_str(t); }
@@ -34,6 +34,10 @@ pub(super) fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
         }
     }
 
+    ensure!(finish_reason.is_some() || saw_done, "incomplete compat SSE stream");
+    if finish_reason.is_none() {
+        ensure!(tool_calls.values().all(|(_, n, a, _)| !n.is_empty() && serde_json::from_str::<Value>(a).is_ok_and(|v| v.is_object())), "incomplete compat SSE tool call");
+    }
     ensure!(!content.trim().is_empty() || !tool_calls.is_empty() || finish_reason.as_deref() == Some("length"), "empty or truncated SSE stream");
     let mut msg = json!({"role": role, "content": content});
     if !reasoning_content.is_empty() { msg["reasoning_content"] = json!(reasoning_content); }

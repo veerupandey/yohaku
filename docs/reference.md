@@ -121,7 +121,7 @@ yohaku memory show -s <session>        # Inspect memory for a specific session
 yohaku memory consolidate [-s <id>]    # Run an autonomous memory/skill consolidation pass now
 ```
 
-Useful env overrides: `YOHAKU_CONTEXT_WINDOW` (overrides effective working window in `[meter]`), `YOHAKU_MAX_OUTPUT_TOKENS` (caps per-request output tokens), `YOHAKU_ATIF_PATH` (writes live `ATIF-v1.6` trajectory JSON), `YOHAKU_AUTO_CONSOLIDATE` (`0` disables idle daemon consolidation), `YOHAKU_MEMORY_MODEL`.
+Useful env overrides: `YOHAKU_MAX_ROUNDS` (default `1000`, clamped `1`–`10000`, hard per-turn cap on execution-enabled model rounds — same `1`–`10000` clamp as `--max-rounds`; exhausting the cap allows one final execution-disabled wrap-up inference), `YOHAKU_CHECKPOINT_ROUNDS` (default `50`, advisory self-check interval; `0` disables), `YOHAKU_CONSOLIDATE_MAX_ROUNDS` (default `50`, clamped `1`–`1000`, cap for both automatic and manual memory consolidation), `YOHAKU_CONTEXT_WINDOW` (overrides effective working window in `[meter]`), `YOHAKU_MAX_OUTPUT_TOKENS` (caps per-request output tokens), `YOHAKU_ATIF_PATH` (writes live `ATIF-v1.6` trajectory JSON), `YOHAKU_AUTO_CONSOLIDATE` (`0` disables idle daemon consolidation), `YOHAKU_MEMORY_MODEL`.
 
 ## Telegram Commands
 

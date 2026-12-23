@@ -119,7 +119,7 @@ impl TelegramBot {
         let msg_id = msg["message_id"].as_i64();
         if let Some(mid) = msg_id { self.shared.set_telegram_target(session, chat_id, mid); }
         match self.prepare_prompt(session, msg_id, &msg, extract_attachment(&msg)) {
-            Ok((p, imgs)) if !p.is_empty() => if !self.shared.try_steer(session, p, imgs) { self.enqueue_session_msg(session, chat_id, msg); },
+            Ok((p, imgs)) if !p.is_empty() => if self.shared.try_steer_with_ack(session, p, imgs).is_none_or(|rx| rx.recv().is_err()) { self.enqueue_session_msg(session, chat_id, msg); },
             Ok(_) => {}
             Err(_) => self.enqueue_session_msg(session, chat_id, msg),
         }

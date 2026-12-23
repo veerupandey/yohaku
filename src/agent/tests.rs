@@ -462,3 +462,249 @@ fn recovers_out_of_order_parallel_observation_manifest_and_history_event_ids() {
     let body = seen.lock().unwrap().clone();
     assert!(body.contains("from call_b idx 1") && body.contains("data:image/png;base64,"), "missing recovered call_b observation: {body}");
 }
+
+#[test]
+fn completes_over_100_tool_rounds_with_soft_checkpoints_and_turn_meter() {
+    let dir = TempDir::new("yh-101");
+    let paths = SessionPaths::from_root(&dir, "long-run");
+    paths.ensure_dirs().unwrap();
+    let first_cmd = if cfg!(windows) { "Write-Output ok" } else { "echo ok" }.to_owned();
+    let seen_msgs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sm = seen_msgs.clone();
+    let url = spawn_mock_http(move |step, req| {
+        if let Some(last) = req["messages"].as_array().and_then(|a| a.last()).and_then(|m| m["content"].as_str()) {
+            sm.lock().unwrap().push(last.to_owned());
+        }
+        if step < 101 {
+            // Execute a real shell command on round 0; fast in-process tool validation on remaining rounds keeps CI snappy across platforms.
+            let args = if step == 0 { json!({"command": first_cmd}).to_string() } else { "{}".into() };
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": format!("c_{step}"), "type": "function", "function": {"name": "bash", "arguments": args}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+        } else {
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": "FINISHED_101"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+        }
+    });
+    let model = ModelClient::new(mock_provider(url, "mock")).unwrap();
+    let opts = AgentOptions { max_rounds: DEFAULT_MAX_ROUNDS, checkpoint_rounds: DEFAULT_CHECKPOINT_ROUNDS, ..AgentOptions::default() };
+    let mut events_seen = Vec::new();
+    let out = run_turn(&model, &paths, &opts, "build reel", &[], &Arc::new(AtomicBool::new(false)), |e| events_seen.push(e.to_owned())).unwrap();
+    assert_eq!(out.reply, "FINISHED_101");
+    assert_eq!(out.stopped_reason, None);
+    assert_eq!(out.meter.model_calls, 102, "checkpoints must not trigger extra inference");
+    assert_eq!(out.meter.tool_calls, 101);
+    let msgs = seen_msgs.lock().unwrap();
+    assert!(msgs[50].contains("round=50/1000 remaining=950 turn_tools=50 turn_elapsed="));
+    assert!(msgs[50].contains("[harness] Checkpoint: 50 rounds") && !msgs[50].contains("yohaku notify") && !msgs[50].contains("handoff ask"));
+    assert!(msgs[100].contains("round=100/1000 remaining=900 turn_tools=100"));
+    assert!(msgs[100].contains("[harness] Checkpoint: 100 rounds"));
+    assert!(!msgs[51].contains("[harness] Checkpoint:"));
+    assert_eq!(events_seen.iter().filter(|e| e.starts_with("checkpoint (")).count(), 2);
+}
+
+#[test]
+fn wraps_up_cleanly_at_hard_cap_and_rejects_rogue_wrap_up_calls() {
+    // 1. Model sees verified tool output and transient WRAP_UP_NOTE (never persisted to history.json).
+    let dir = TempDir::new("yh-wrap");
+    let paths = SessionPaths::from_root(&dir, "wrap");
+    paths.ensure_dirs().unwrap();
+    let cmd = if cfg!(windows) { "Write-Output step-one-ok" } else { "echo step-one-ok" }.to_owned();
+    let reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let r2 = reqs.clone();
+    let hist_path = paths.history.clone();
+    let disk_clean_during_wrap = Arc::new(AtomicBool::new(false));
+    let dc = disk_clean_during_wrap.clone();
+    let url = spawn_mock_http(move |step, req| {
+        r2.lock().unwrap().push(req);
+        if step == 0 {
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}}]}}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}}))
+        } else {
+            let on_disk = fs::read_to_string(&hist_path).unwrap_or_default();
+            dc.store(!on_disk.contains("Tool execution has ended") && !on_disk.contains("Last tool round (1/1)"), Ordering::SeqCst);
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": "Step one finished; reply continue for step two."}}], "usage": {"prompt_tokens": 30, "completion_tokens": 12}}))
+        }
+    });
+    let model = ModelClient::new(mock_provider(url, "mock")).unwrap();
+    let opts = AgentOptions { max_rounds: 1, checkpoint_rounds: 0, ..AgentOptions::default() };
+    let out = run_turn(&model, &paths, &opts, "do work", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(out.reply, "Step one finished; reply continue for step two.");
+    assert_eq!(out.stopped_reason.as_deref(), Some("max_rounds"));
+    assert_eq!(out.meter.model_calls, 2);
+    assert_eq!(out.meter.tool_calls, 1);
+    assert!(disk_clean_during_wrap.load(Ordering::SeqCst), "transient harness notes must never be written to history.json");
+    let final_disk = fs::read_to_string(&paths.history).unwrap();
+    assert!(!final_disk.contains("Tool execution has ended") && !final_disk.contains("Last tool round (1/1)"));
+    let captured = reqs.lock().unwrap();
+    assert!(serde_json::to_string(&captured[0]).unwrap().contains("Last tool round (1/1)"));
+    let wrap_msgs = captured[1]["messages"].as_array().unwrap();
+    let tool_msg = wrap_msgs.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == "c1").expect("tool output");
+    let tool_json: Value = serde_json::from_str(tool_msg["content"].as_str().unwrap().split("\n[meter]").next().unwrap()).unwrap();
+    assert_eq!(tool_json["exit_code"], 0);
+    assert!(tool_json["output"].as_str().unwrap().contains("step-one-ok"));
+    assert_eq!(wrap_msgs.last().unwrap()["role"], "user");
+    assert!(wrap_msgs.last().unwrap()["content"].as_str().unwrap().contains("Tool execution has ended for this turn"));
+
+    // 2. Rogue tool call during wrap-up is never executed and never persisted anywhere in history.
+    let paths2 = SessionPaths::from_root(&dir, "rogue");
+    paths2.ensure_dirs().unwrap();
+    let forbidden = paths2.workspace.join("must-not-run");
+    let c_first = if cfg!(windows) { "Write-Output ok" } else { "echo ok" }.to_owned();
+    let c_rogue = if cfg!(windows) { format!("Set-Content -Path '{}' -Value x", forbidden.display()) } else { format!("touch '{}'", forbidden.display()) };
+    let url2 = spawn_mock_http(move |step, _| {
+        let c = if step == 0 { c_first.clone() } else { c_rogue.clone() };
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": "trying one more", "tool_calls": [{"id": format!("c_{step}"), "type": "function", "function": {"name": "bash", "arguments": json!({"command": c}).to_string()}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+    });
+    let out2 = run_turn(&ModelClient::new(mock_provider(url2, "mock")).unwrap(), &paths2, &opts, "go", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert!(!forbidden.exists(), "wrap-up must never execute returned tool calls");
+    assert_eq!(out2.reply, WRAP_UP_FALLBACK);
+    assert_eq!(out2.stopped_reason.as_deref(), Some("max_rounds"));
+    assert_eq!((out2.meter.tool_calls, out2.meter.model_calls), (1, 2));
+    assert!(!fs::read_to_string(&paths2.history).unwrap().contains("\"c_1\""), "rogue tool call ID must never appear in history");
+
+    // 3. Truncated, empty, and failed wrap-ups all produce the friendly fallback and drain outbox.
+    for (idx, mode) in ["truncated", "empty", "http_err"].into_iter().enumerate() {
+        let p = SessionPaths::from_root(&dir, &format!("fb-{idx}"));
+        p.ensure_dirs().unwrap();
+        fs::write(p.outbox.join("art.txt"), b"ok").unwrap();
+        let c = if cfg!(windows) { "Write-Output ok" } else { "echo ok" }.to_owned();
+        let url_fb = spawn_mock_http(move |step, _| {
+            if step == 0 {
+                (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "bash", "arguments": json!({"command": c}).to_string()}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+            } else {
+                match mode {
+                    "truncated" => (200, json!({"choices": [{"message": {"role": "assistant", "content": "Halfway through"}, "finish_reason": "length"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})),
+                    "empty" => (200, json!({"choices": [{"message": {"role": "assistant", "content": "   "}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 1}})),
+                    _ => (400, json!({"error": {"message": "bad request"}})),
+                }
+            }
+        });
+        let o = run_turn(&ModelClient::new(mock_provider(url_fb, "mock")).unwrap(), &p, &opts, "run", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        assert_eq!(o.reply, WRAP_UP_FALLBACK, "{mode}");
+        assert_eq!(o.stopped_reason.as_deref(), Some("max_rounds"), "{mode}");
+        assert_eq!(o.files.len(), 1, "{mode}");
+    }
+}
+
+#[test]
+fn parallel_calls_warnings_rollback_cancel_overflow_and_truncation_exhaustion() {
+    let dir = TempDir::new("yh-edge");
+    let paths = SessionPaths::from_root(&dir, "par");
+    paths.ensure_dirs().unwrap();
+    let cmd = if cfg!(windows) { "Write-Output p" } else { "echo p" }.to_owned();
+    let reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let r2 = reqs.clone();
+    let steer: SteerQueue = Arc::new(Mutex::new(VecDeque::new()));
+    let st_cb = steer.clone();
+    let url = spawn_mock_http(move |step, req| {
+        r2.lock().unwrap().push(req);
+        if step < 6 {
+            if step == 5 {
+                st_cb.lock().unwrap().push_back(SteerMessage { text: "late user follow-up".into(), images: vec![], ack_items: vec![], adopted: None });
+            }
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": format!("a_{step}"), "type": "function", "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}},
+                {"id": format!("b_{step}"), "type": "function", "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}}
+            ]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+        } else {
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": "Wrapped up after 6 parallel rounds."}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+        }
+    });
+    let opts = AgentOptions { max_rounds: 6, checkpoint_rounds: 0, steer_queue: Some(steer.clone()), ..AgentOptions::default() };
+    let out = run_turn(&ModelClient::new(mock_provider(url, "mock")).unwrap(), &paths, &opts, "parallel test", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(out.reply, "Wrapped up after 6 parallel rounds.");
+    assert_eq!(out.stopped_reason.as_deref(), Some("max_rounds"));
+    assert_eq!(out.meter.tool_calls, 12);
+    assert_eq!(steer.lock().unwrap().len(), 1);
+    let captured = reqs.lock().unwrap();
+    let r1_msgs = captured[1]["messages"].as_array().unwrap();
+    let tool_msgs_r1: Vec<&str> = r1_msgs.iter().filter(|m| m["role"] == "tool").filter_map(|m| m["content"].as_str()).collect();
+    assert_eq!(tool_msgs_r1.len(), 2);
+    assert!(!tool_msgs_r1[0].contains("5 tool rounds remain"));
+    assert!(tool_msgs_r1[1].contains("5 tool rounds remain") && tool_msgs_r1[1].contains("round=1/6 remaining=5 turn_tools=2"));
+    let r5_last = captured[5]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    assert!(r5_last.contains("Last tool round remaining"));
+
+    // Rejected history edit on round 1 rolls back while preserving transient wrap-up note (never persisted on disk).
+    let p_rb = SessionPaths::from_root(&dir, "rb");
+    p_rb.ensure_dirs().unwrap();
+    let edit_cmd = if cfg!(windows) {
+        r#"Set-Content -Path $env:YOHAKU_HISTORY -Value '[{"role":"user","content":"corrupted"}]'"#
+    } else {
+        r#"printf '[{"role":"user","content":"corrupted"}]' > "$YOHAKU_HISTORY""#
+    }.to_owned();
+    let rb_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let rb2 = rb_reqs.clone();
+    let url_rb = spawn_mock_http(move |step, req| {
+        rb2.lock().unwrap().push(serde_json::to_string(&req).unwrap());
+        match step {
+            0 => (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c_ed", "type": "function", "function": {"name": "bash", "arguments": json!({"command": edit_cmd}).to_string()}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})),
+            1 => (400, json!({"error": {"message": "invalid transcript"}})),
+            _ => (200, json!({"choices": [{"message": {"role": "assistant", "content": "ROLLBACK_WRAPPED"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})),
+        }
+    });
+    let out_rb = run_turn(&ModelClient::new(mock_provider(url_rb, "mock")).unwrap(), &p_rb, &AgentOptions { max_rounds: 1, checkpoint_rounds: 0, ..AgentOptions::default() }, "edit", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(out_rb.reply, "ROLLBACK_WRAPPED");
+    assert_eq!(rb_reqs.lock().unwrap()[2].matches("Tool execution has ended for this turn").count(), 1);
+    assert!(!fs::read_to_string(&p_rb.history).unwrap().contains("Tool execution has ended"));
+
+    // Context overflow during wrap-up preserves exactly one transient WRAP_UP_NOTE on retry.
+    let p_ov = SessionPaths::from_root(&dir, "ov");
+    p_ov.ensure_dirs().unwrap();
+    p_ov.save_history(&[
+        json!({"role": "user", "content": "A".repeat(45_000)}),
+        json!({"role": "assistant", "content": "B".repeat(45_000)}),
+    ]).unwrap();
+    let ov_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ov2 = ov_reqs.clone();
+    let ok_cmd = if cfg!(windows) { "Write-Output ok" } else { "echo ok" }.to_owned();
+    let ok_cmd2 = ok_cmd.clone();
+    let url_ov = spawn_mock_http(move |step, req| {
+        ov2.lock().unwrap().push(serde_json::to_string(&req).unwrap());
+        match step {
+            0 => (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c_ov", "type": "function", "function": {"name": "bash", "arguments": json!({"command": ok_cmd2}).to_string()}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})),
+            1 => (400, json!({"error": {"message": "context_length_exceeded"}})),
+            _ => (200, json!({"choices": [{"message": {"role": "assistant", "content": "OVERFLOW_WRAPPED"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})),
+        }
+    });
+    let out_ov = run_turn(&ModelClient::new(mock_provider(url_ov, "mock")).unwrap(), &p_ov, &AgentOptions { max_rounds: 1, checkpoint_rounds: 0, ..AgentOptions::default() }, "go", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(out_ov.reply, "OVERFLOW_WRAPPED");
+    assert_eq!(ov_reqs.lock().unwrap()[2].matches("Tool execution has ended for this turn").count(), 1);
+    assert!(!fs::read_to_string(&p_ov.history).unwrap().contains("Tool execution has ended"));
+
+    // Cancellation during recovery aborts immediately (no extra retry) AND leaves no WRAP_UP_NOTE on subsequent "continue".
+    let p_can = SessionPaths::from_root(&dir, "can");
+    p_can.ensure_dirs().unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c2 = cancel.clone();
+    let can_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cc = can_calls.clone();
+    let cont_body = Arc::new(Mutex::new(String::new()));
+    let cb = cont_body.clone();
+    let url_can = spawn_mock_http(move |step, req| {
+        cc.fetch_add(1, Ordering::SeqCst);
+        match step {
+            0 => (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c_0", "type": "function", "function": {"name": "bash", "arguments": json!({"command": ok_cmd}).to_string()}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})),
+            1 => { c2.store(true, Ordering::SeqCst); (400, json!({"error": {"message": "invalid_image"}})) }
+            _ => { *cb.lock().unwrap() = serde_json::to_string(&req).unwrap(); (200, json!({"choices": [{"message": {"role": "assistant", "content": "CONTINUED_OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})) }
+        }
+    });
+    let m_can = ModelClient::new(mock_provider(url_can, "mock")).unwrap();
+    let out_can = run_turn(&m_can, &p_can, &AgentOptions { max_rounds: 1, checkpoint_rounds: 0, ..AgentOptions::default() }, "go", &[], &cancel, |_| {}).unwrap();
+    assert!(out_can.cancelled && out_can.stopped_reason.as_deref() == Some("cancelled"));
+    assert_eq!(can_calls.load(Ordering::SeqCst), 2, "cancelled wrap-up must not perform extra recovery retries");
+    let out_cont = run_turn(&m_can, &p_can, &AgentOptions::default(), "continue", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(out_cont.reply, "CONTINUED_OK");
+    assert!(!cont_body.lock().unwrap().contains("Tool execution has ended"), "next turn must not inherit stale WRAP_UP_NOTE");
+
+    // Exhausted truncation retries (4 consecutive finish_reason="length") must fail rather than returning "Done." / success.
+    for (idx, txt) in ["", "partial answer"].into_iter().enumerate() {
+        let p_tr = SessionPaths::from_root(&dir, &format!("trunc-{idx}"));
+        p_tr.ensure_dirs().unwrap();
+        let t = txt.to_owned();
+        let url_tr = spawn_mock_http(move |_, _| {
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": t}, "finish_reason": "length"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+        });
+        let err = run_turn(&ModelClient::new(mock_provider(url_tr, "mock")).unwrap(), &p_tr, &AgentOptions { max_rounds: 6, checkpoint_rounds: 0, ..AgentOptions::default() }, "write essay", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap_err();
+        assert!(format!("{err:#}").contains("truncated"), "{err:#}");
+        let ts: Value = session::read_json(&p_tr.turn_state_path()).unwrap();
+        assert_eq!(ts["state"], "failed");
+    }
+}
