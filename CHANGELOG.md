@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.3
+
+Autonomous round budget, role-neutral soft checkpoints, graceful execution-disabled wrap-up, late-steer ownership hardening, compat SSE terminal validation, and background memory consolidation fixes (`79` tests, `0` system prompt additions).
+
+- **Autonomous round budget & turn-local telemetry (`src/agent/mod.rs`, `src/session.rs`, `src/main.rs`, `src/daemon/wake.rs`, `docs/reference.md`)**:
+  - Separated advisory self-check checkpoints (`YOHAKU_CHECKPOINT_ROUNDS`, default `50`, `0` disables) from the hard execution ceiling (`YOHAKU_MAX_ROUNDS`, default `1000`, clamped `1–10000`, aligned with CLI `--max-rounds`).
+  - Added turn-local telemetry (`round=R/MAX remaining=N turn_tools=T turn_elapsed=E`) to the existing `[meter]` footer without modifying `prompt.rs` or `Meter` layout, and preserved `last_context_tokens` on usage-less streaming responses (`input == 0`).
+- **Graceful execution-disabled wrap-up & truncation safety (`src/agent/mod.rs`, `src/model/wire.rs`)**:
+  - Replaced abrupt `"Paused: reached max tool rounds (N) in one turn."` strings with one transient execution-disabled wrap-up inference so the model inspects final tool outputs and explains completed/remaining work in plain language; transient directives never persist to `history.json`, rogue wrap-up tool calls are never executed or orphaned, cancellation is checked between recovery attempts, and exhausted `max_tokens` retries (`>= 3`) fail closed instead of reporting success.
+  - Hardened `assemble_compat_sse()` to require `finish_reason` or `[DONE]` (plus complete JSON object tool arguments when `[DONE]`-only) so mid-stream drops trigger retries or friendly fallback.
+- **Daemon steer ownership & memory consolidation hardening (`src/daemon/mod.rs`, `src/daemon/wake.rs`, `src/telegram/mod.rs`, `src/memory.rs`, `src/main.rs`)**:
+  - Made `run_say_registered()` return one `TurnOutput` per `Say` with explicit `mpsc` steer adoption acknowledgment (`try_steer_with_ack`) so late Telegram steers requeue as their own clean turn without overwriting prior replies, `stopped_reason`, or drained outbox files.
+  - Raised consolidation budget from hardcoded `10` to `YOHAKU_CONSOLIDATE_MAX_ROUNDS` (default `50`, `1–1000`, `checkpoint_rounds = 0`), fixed interrupted consolidation runs to discard staged prunes, preserve cursors, and record idle backoff, and routed CLI `yohaku memory consolidate` daemon-first so active-session/incomplete errors propagate cleanly.
+
 ## 0.5.2
 
 Command Code session IDs, crash-safe proactive events & scheduling, parallel recovery hardening, Telegram transport-error scrubbing, OS-backed browser registry locking, and a `-192` production LOC tightening pass (`4,719` total / `4,325` non-empty prod LOC, `≤ 332` lines/file, 73 tests).
