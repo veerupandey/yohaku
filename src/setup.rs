@@ -1,31 +1,44 @@
-use crate::{chrome_cdp, daemon, model::ProviderConfig, secrets, session::{self, env_str, http_fast, write_atomic}};
-use anyhow::{bail, Context, Result};
+use crate::{chrome_cdp, daemon, model::{self, ProviderConfig}, secrets, session::{self, env_str, http_fast, write_atomic}};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use std::{fs, io::{self, BufRead, Write}, path::{Path, PathBuf}, process::{Command, Stdio}};
+use std::{fmt::Write as _, fs, io::{self, BufRead, Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}};
+
+fn fmt_provider(c: &ProviderConfig) -> String { format!("{} ({:?}, effort: {})", c.model, c.protocol, c.effort.as_deref().unwrap_or("default")) }
+fn ensure_private_dir(dir: &Path) -> Result<()> { fs::create_dir_all(dir)?; #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)); } Ok(()) }
+
+fn prompt_provider_env(req_m: bool) -> Result<(Vec<String>, &'static str)> {
+    println!("  1) OpenAI (Responses API)\n  2) Anthropic (Claude)\n  3) Google Gemini\n  4) Local / OpenAI-compatible (Ollama, vLLM, llama.cpp, LiteLLM)\n  5) OpenAI Codex (uses `codex login`)\n  6) OpenRouter");
+    let (kh, mp) = if req_m { ("", "Model name: ") } else { (" (Enter to reuse env)", "Default model name (Enter to skip): ") };
+    let ask_key = |label| read_hidden(&format!("{label} API key{kh}: ")).map(Some);
+    let Some(choice) = prompt_raw("Provider [1/2/3/4/5/6] (default 1): ")? else { bail!("interactive setup aborted (EOF); pass --protocol for non-interactive use"); };
+    let (proto, sug, url, key) = match choice.as_str() {
+        "" | "1" => ("openai", "openai", None, ask_key("OpenAI")?),
+        "2" => ("anthropic", "anthropic", None, ask_key("Anthropic")?),
+        "3" => ("gemini", "gemini", None, ask_key("Gemini")?),
+        "4" => {
+            let u = Some(prompt_line(&format!("Base URL (Enter for Ollama {}): ", model::OLLAMA_URL))?).filter(|s| !s.is_empty()).unwrap_or_else(|| model::OLLAMA_URL.into());
+            model::validate_base_url(&u)?;
+            ("openai_compat", if u == model::OLLAMA_URL { "ollama" } else { "local" }, Some(u), Some(read_hidden("API key (Enter to skip): ")?))
+        }
+        "5" => {
+            let auth = model::codex_auth_path();
+            if !auth.is_file() { println!("  Note: {} not found — run `codex login` before chatting.", auth.display()); }
+            ("codex", "codex", None, None)
+        }
+        "6" => ("openrouter", "openrouter", None, ask_key("OpenRouter")?),
+        other => bail!("invalid provider choice '{other}' (enter 1-6)"),
+    };
+    let m = if req_m { Some(prompt_required(mp)?) } else { Some(prompt_line(mp)?).filter(|s| !s.is_empty()) };
+    let eff = prompt_line("Reasoning effort [none/minimal/low/medium/high/xhigh/max] (Enter for default): ")?;
+    Ok((model::build_profile_env_lines(proto, m.as_deref(), key.as_deref(), url.as_deref(), Some(&eff))?, sug))
+}
 
 pub fn run_setup(state_dir: &Path) -> Result<()> {
     let config_dir = session::default_config_dir();
-    fs::create_dir_all(&config_dir)?;
+    ensure_private_dir(&config_dir)?;
     fs::create_dir_all(state_dir)?;
-    println!("=== Yohaku Setup ===\n  1) OpenAI (Responses API)\n  2) Anthropic (Claude)\n  3) Google Gemini\n  4) OpenAI-compatible (vLLM, Ollama, OpenRouter)\n  5) OpenAI Codex (uses `codex login`)");
-    let mut env_lines = Vec::new();
-    match prompt_line("Provider [1/2/3/4/5] (default 1): ")?.as_str() {
-        "2" => env_lines.extend(["YOHAKU_MODEL_PROTOCOL=anthropic_compat".into(), format!("ANTHROPIC_API_KEY={}", read_hidden("Anthropic API key: ")?), format!("ANTHROPIC_MODEL={}", prompt_required("Model name: ")?)]),
-        "3" => env_lines.extend(["YOHAKU_MODEL_PROTOCOL=gemini".into(), format!("GEMINI_API_KEY={}", read_hidden("Gemini API key: ")?), format!("GEMINI_MODEL={}", prompt_required("Model name: ")?)]),
-        "4" => {
-            env_lines.extend(["YOHAKU_MODEL_PROTOCOL=openai_compat".into(), format!("OPENAI_BASE_URL={}", prompt_required("Base URL: ")?), format!("OPENAI_MODEL={}", prompt_required("Model name: ")?)]);
-            let k = read_hidden("API key (Enter to skip): ")?;
-            if !k.is_empty() { env_lines.push(format!("OPENAI_API_KEY={k}")); }
-        }
-        "5" => {
-            env_lines.extend(["YOHAKU_MODEL_PROTOCOL=codex".into(), format!("OPENAI_MODEL={}", prompt_required("Model name: ")?)]);
-            let codex_auth = crate::model::codex_auth_path();
-            if !codex_auth.is_file() { println!("  Note: {} not found — run `codex login` before chatting.", codex_auth.display()); }
-        }
-        _ => env_lines.extend(["YOHAKU_MODEL_PROTOCOL=openai_responses".into(), format!("OPENAI_API_KEY={}", read_hidden("OpenAI API key: ")?), format!("OPENAI_MODEL={}", prompt_required("Model name: ")?)]),
-    }
-    let eff = prompt_line("Reasoning effort [low/medium/high/max] (Enter for default): ")?;
-    if !eff.is_empty() && !eff.eq_ignore_ascii_case("default") { env_lines.push(format!("YOHAKU_REASONING_EFFORT={eff}")); }
+    println!("=== Yohaku Setup ===");
+    let (mut env_lines, _) = prompt_provider_env(true)?;
     let tg = read_hidden("\nTelegram BotFather token (Enter to skip): ")?;
     if !tg.trim().is_empty() {
         env_lines.push(format!("TELEGRAM_BOT_TOKEN={}", tg.trim()));
@@ -37,11 +50,105 @@ pub fn run_setup(state_dir: &Path) -> Result<()> {
     if matches!(prompt_line("Open Yohaku's signed-in Chrome now? [y/N]: ")?.to_ascii_lowercase().as_str(), "y" | "yes") {
         if let Err(e) = chrome_cdp::launch_browser(state_dir, 9222, false, None) { eprintln!("Browser launch skipped: {e:#}"); }
     }
-    if !matches!(prompt_line("Install & start background service? [Y/n]: ")?.to_ascii_lowercase().as_str(), "n" | "no") {
-        service_cmd(state_dir, "install")?;
-    }
+    if !matches!(prompt_line("Install & start background service? [Y/n]: ")?.to_ascii_lowercase().as_str(), "n" | "no") { service_cmd(state_dir, "install")?; }
     println!("Done! Run `yohaku` to chat, or `yohaku doctor` to verify.");
     Ok(())
+}
+
+pub fn format_model_overview(active: Option<&ProviderConfig>, fallback: Option<&str>) -> String { format_model_overview_in(&model::providers_dir(), active, fallback) }
+pub fn format_model_overview_in(dir: &Path, active: Option<&ProviderConfig>, fallback: Option<&str>) -> String {
+    let mut out = active.map_or_else(|| format!("Active: {}", fallback.unwrap_or("not configured (`yohaku setup`)")), |c| format!("Active: {}", fmt_provider(c)));
+    let profiles = model::summarize_provider_profiles(dir);
+    if profiles.is_empty() { out.push_str("\nProfiles: none yet (use `yohaku model add` or `/model add`)"); }
+    else { out.push_str("\nProfiles:"); for (n, d) in profiles { let _ = write!(out, "\n  - {n} ({d})"); } }
+    out
+}
+
+pub fn run_model_add(name: Option<&str>, protocol: Option<&str>, model_name: Option<&str>, base_url: Option<&str>, effort: Option<&str>, api_key_stdin: bool) -> Result<()> { run_model_add_in(&model::providers_dir(), name, protocol, model_name, base_url, effort, api_key_stdin)?; ensure_private_dir(&session::default_config_dir()) }
+pub fn run_model_add_in(dir: &Path, name: Option<&str>, protocol: Option<&str>, model_name: Option<&str>, base_url: Option<&str>, effort: Option<&str>, api_key_stdin: bool) -> Result<()> {
+    let explicit_name = name.map(|n| model::validate_profile_name(n).map(str::to_owned)).transpose()?;
+    let (env_lines, sug, interactive) = if let Some(proto) = protocol {
+        let key = api_key_stdin.then(|| -> Result<String> { let mut b = String::new(); io::stdin().read_to_string(&mut b)?; let t = b.trim(); ensure!(!t.is_empty(), "--api-key-stdin received empty input"); Ok(t.to_owned()) }).transpose()?;
+        let p_low = proto.trim().to_ascii_lowercase();
+        let def = match p_low.as_str() { "openai_responses" => "openai", "anthropic_compat" => "anthropic", "openai_compat" | "compat" => "local", other => other }.to_owned();
+        (model::build_profile_env_lines(proto, model_name, key.as_deref(), base_url, effort)?, def, false)
+    } else { println!("=== Add Provider Profile ==="); let (l, s) = prompt_provider_env(false)?; (l, s.to_owned(), true) };
+    let chosen = match explicit_name {
+        Some(n) => n,
+        None if !interactive => sug,
+        None => Some(prompt_line(&format!("Profile name (default {sug}): "))?).filter(|s| !s.is_empty()).unwrap_or(sug),
+    };
+    let clean = model::validate_profile_name(&chosen)?;
+    let existed = dir.join(format!("{clean}.env")).is_file();
+    let path = model::save_provider_profile(dir, clean, &env_lines)?;
+    println!("{} profile '{clean}' to {}\nSwitch with: /model {clean}  or  yohaku chat --model {clean}", if existed { "Updated" } else { "Saved" }, path.display());
+    Ok(())
+}
+
+pub fn run_model_remove(name: &str) -> Result<()> { run_model_remove_in(&model::providers_dir(), name) }
+pub fn run_model_remove_in(dir: &Path, name: &str) -> Result<()> {
+    let clean = name.trim();
+    ensure!(!clean.eq_ignore_ascii_case("default"), "'default' is the base config, not a removable profile");
+    ensure!(model::remove_provider_profile(dir, clean)?, "profile '{clean}' not found");
+    println!("Removed profile '{clean}'.");
+    Ok(())
+}
+
+pub fn handle_repl_model_cmd(arg: &str, base: Option<&ProviderConfig>, daemon_model: Option<&str>, active: &mut Option<String>, local: &mut Option<model::ModelClient>) { handle_repl_model_cmd_in(&model::providers_dir(), arg, base, daemon_model, active, local); }
+pub fn handle_repl_model_cmd_in(dir: &Path, arg: &str, base: Option<&ProviderConfig>, daemon_model: Option<&str>, active: &mut Option<String>, local: &mut Option<model::ModelClient>) { let mut p = model::active_profile_in(dir, active.as_deref()); handle_repl_model_cmd_tracked(dir, arg, base, daemon_model, active, &mut p, local); }
+pub fn handle_repl_model_cmd_tracked(dir: &Path, arg: &str, base: Option<&ProviderConfig>, daemon_model: Option<&str>, active: &mut Option<String>, active_profile: &mut Option<String>, local: &mut Option<model::ModelClient>) {
+    let a = arg.trim();
+    let (sub, rest) = a.split_once(char::is_whitespace).map_or((a, ""), |(l, r)| (l, r.trim()));
+    match sub.to_ascii_lowercase().as_str() {
+        "" | "list" | "ls" => {
+            let missing = active_profile.as_deref().filter(|p| !model::has_saved_profile(dir, p)).map(|p| format!("profile '{p}' (profile removed — run /model default or /model <profile>)"));
+            let resolved = if local.is_some() || missing.is_some() { None } else { active.as_deref().and_then(|s| base.and_then(|b| b.resolve_override_in(s, dir, env_str).ok()).or_else(|| ProviderConfig::from_lookup_with_override(env_str, dir, Some(s)).ok())) };
+            let cur = if missing.is_some() { None } else { resolved.as_ref().or_else(|| local.as_ref().map(model::ModelClient::config)).or(base) };
+            eprintln!("{}\nUse: /model <profile|model> [effort], /model @<effort>, /model add [name], /model rm <name>, /model default", format_model_overview_in(dir, cur, missing.as_deref().or(active.as_deref()).or(daemon_model)));
+        }
+        "add" => if let Err(e) = run_model_add_in(dir, (!rest.is_empty()).then_some(rest), None, None, None, None, false) { eprintln!("Model add error: {e:#}"); },
+        "rm" | "remove" | "delete" => if rest.is_empty() { eprintln!("Usage: /model rm <name>"); } else if let Err(e) = run_model_remove_in(dir, rest).map(|()| if active.as_deref().is_some_and(|s| s.split([':', '@']).next() == Some(rest)) {
+            *active = None; *active_profile = None;
+            match (base, local) {
+                (Some(b), Some(lc)) => { if let Ok(c) = model::ModelClient::new(b.clone()) { *lc = c; } eprintln!("Reset active model to {}.", b.model); }
+                (Some(b), None) => eprintln!("Reset active model to {}.", b.model),
+                (None, Some(lc)) => eprintln!("Active profile removed; staying on {} until you switch with /model <profile>.", lc.model_name()),
+                (None, None) => eprintln!("Reset active model to {}.", daemon_model.unwrap_or("default")),
+            }
+        }) { eprintln!("Model remove error: {e:#}"); },
+        _ => {
+            if a.starts_with('@') { if let Some(p) = active_profile.as_deref().filter(|p| !model::has_saved_profile(dir, p)) { eprintln!("Model error: profile '{p}' was removed (run /model default or switch with /model <profile>)"); return; } }
+            if let Some(b) = base {
+                match model::switch_model_override(b, active, a, dir, env_str) {
+                    Ok(opt) => {
+                        let (verb, cfg) = opt.as_ref().map_or(("Reset model", b), |c| ("Switched", c));
+                        if let Some(lc) = local { match model::ModelClient::new(cfg.clone()) { Ok(c) => *lc = c, Err(e) => { eprintln!("Model error: {e:#}"); return; } } }
+                        *active_profile = model::active_profile_in(dir, active.as_deref());
+                        eprintln!("{verb} to {}.", fmt_provider(cfg));
+                    }
+                    Err(e) => eprintln!("Model error: {e:#}"),
+                }
+            } else {
+                let raw = model::normalize_model_switch_in(active.as_deref(), a, dir);
+                if raw.eq_ignore_ascii_case("default") {
+                    if local.is_some() { eprintln!("Model error: no default provider configured (run `yohaku setup`)"); }
+                    else { *active = None; *active_profile = None; eprintln!("Reset model to {}.", daemon_model.unwrap_or("daemon default")); }
+                    return;
+                }
+                let spec = match model::split_model_spec(&raw) { Ok((t, Some(e))) => format!("{t}@{e}"), Ok((t, None)) => t.to_owned(), Err(e) => { eprintln!("Model error: {e:#}"); return; } };
+                let resolved = ProviderConfig::from_lookup_with_override(env_str, dir, Some(&spec));
+                if let Some(lc) = local {
+                    match resolved.and_then(model::ModelClient::new) {
+                        Ok(c) => { eprintln!("Switched to {}.", fmt_provider(c.config())); *lc = c; *active = Some(spec); *active_profile = model::active_profile_in(dir, active.as_deref()); }
+                        Err(e) => eprintln!("Model error: {e:#}"),
+                    }
+                } else {
+                    eprintln!("{}", match resolved { Ok(c) => format!("Switched to {}.", fmt_provider(&c)), Err(_) => match (spec.strip_prefix('@'), daemon_model) { (Some(eff), Some(dm)) => format!("Switched to {dm} (effort: {eff})."), _ => format!("Switched model override to '{spec}'.") } });
+                    *active = Some(spec); *active_profile = model::active_profile_in(dir, active.as_deref());
+                }
+            }
+        }
+    }
 }
 
 pub fn run_doctor(state_dir: &Path) -> Result<()> {
@@ -52,6 +159,12 @@ pub fn run_doctor(state_dir: &Path) -> Result<()> {
         Ok(p) => status_line(true, "Model provider", &format!("{} ({:?})", p.model, p.protocol)),
         Err(e) => status_line(false, "Model provider", &format!("{e:#}")),
     }
+    let profiles = model::summarize_provider_profiles(&model::providers_dir());
+    let pnames: Vec<String> = profiles.iter().map(|(n, _)| n.clone()).collect();
+    let bad: Vec<&str> = profiles.iter().filter(|(_, d)| d.contains("error:")).map(|(n, _)| n.as_str()).collect();
+    let fmt_list = |v: &[String]| if v.is_empty() { "0 yet".into() } else { format!("{} ({})", v.len(), v.join(", ")) };
+    if bad.is_empty() { status_line(true, "Model profiles", &fmt_list(&pnames)); }
+    else { status_line(false, "Model profiles", &format!("{} ({}; invalid: {})", pnames.len(), pnames.join(", "), bad.join(", "))); }
     match daemon::call(state_dir, &json!({"action": "ping"})) {
         Ok(v) => status_line(true, "Background daemon", &format!("running (model: {})", v["model"].as_str().unwrap_or("?"))),
         Err(_) => status_line(false, "Background daemon", "not running (`yohaku serve` or `yohaku service install`)"),
@@ -72,8 +185,7 @@ pub fn run_doctor(state_dir: &Path) -> Result<()> {
     status_line(pw, "Python Playwright", if pw { "installed" } else { "not found" });
     let (ts, cf) = (run_quiet(if cfg!(windows) { "where" } else { "which" }, &["tailscale"]), run_quiet(if cfg!(windows) { "where" } else { "which" }, &["cloudflared"]));
     status_line(ts || cf, "Remote handoff", match (ts, cf) { (true, true) => "tailscale + cloudflared", (true, false) => "tailscale", (false, true) => "cloudflared", _ => "localhost only" });
-    let skills = session::list_skills(state_dir);
-    status_line(true, "Learned skills", &if skills.is_empty() { "0 yet".into() } else { format!("{} ({})", skills.len(), skills.join(", ")) });
+    status_line(true, "Learned skills", &fmt_list(&session::list_skills(state_dir)));
     status_line(true, "Blind secrets", &format!("{} stored", secrets::list_names(state_dir).len()));
     Ok(())
 }
@@ -194,7 +306,7 @@ pub fn read_hidden(prompt: &str) -> Result<String> {
         let res = io::stdin().lock().read_line(&mut input);
         drop(guard);
         println!();
-        res?;
+        ensure!(res? > 0, "aborted (EOF)");
         Ok(input.trim_end_matches(&['\r', '\n'][..]).to_owned())
     }
 }
@@ -218,7 +330,7 @@ fn prompt_raw(label: &str) -> Result<Option<String>> {
     let mut s = String::new();
     Ok((io::stdin().lock().read_line(&mut s)? > 0).then(|| s.trim().to_owned()))
 }
-fn prompt_line(label: &str) -> Result<String> { Ok(prompt_raw(label)?.unwrap_or_default()) }
+fn prompt_line(label: &str) -> Result<String> { prompt_raw(label)?.context("aborted (EOF)") }
 fn prompt_required(label: &str) -> Result<String> {
     loop {
         let Some(val) = prompt_raw(label)? else { bail!("{} is required", label.trim_end_matches([':', ' '])); };
@@ -232,10 +344,289 @@ fn run_quiet(bin: &str, args: &[&str]) -> bool { Command::new(bin).args(args).st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::mock_provider;
 
     #[test]
     fn generates_escaped_windows_service_script() {
         let s = windows_service_script(Path::new(r"C:\Users\O'Brien\AppData\Local\yohaku\bin\yohaku.exe"), Path::new(r"C:\Users\O'Brien\AppData\Local\yohaku"), Path::new(r"C:\Users\O'Brien\AppData\Local\yohaku\yohaku.log"));
         assert!(s.contains("O''Brien") && s.contains("$env:YOHAKU_STATE_DIR") && s.contains("serve *>>") && s.contains("while ($true)"));
+    }
+
+    #[test]
+    fn format_model_overview_renders_active_and_fallback_states() {
+        let mut cfg = mock_provider("http://127.0.0.1:1/v1/chat/completions", "test-model");
+        let ov_default = format_model_overview(Some(&cfg), None);
+        assert!(ov_default.contains("Active: test-model (OpenAiCompat, effort: default)") && ov_default.contains("Profiles:"));
+
+        cfg.effort = Some("high".into());
+        assert!(format_model_overview(Some(&cfg), Some("ignored-fallback")).contains("Active: test-model (OpenAiCompat, effort: high)"));
+        assert!(format_model_overview(None, Some("daemon-m1")).contains("Active: daemon-m1"));
+        assert!(format_model_overview(None, None).contains("Active: not configured"));
+    }
+
+    #[test]
+    fn repl_model_cmd_switches_resets_and_recovers_in_local_and_daemon_modes() {
+        let base = mock_provider("http://127.0.0.1:1/v1/chat/completions", "yh-ut-base-m1");
+
+        // 1. Local mode: updates both active override and live ModelClient; rejects invalid specs cleanly.
+        let mut active: Option<String> = None;
+        let mut local = Some(model::ModelClient::new(base.clone()).unwrap());
+        handle_repl_model_cmd("yh-ut-fast-m1 low", Some(&base), None, &mut active, &mut local);
+        assert_eq!(active.as_deref(), Some("yh-ut-fast-m1@low"));
+        assert_eq!((local.as_ref().unwrap().model_name(), local.as_ref().unwrap().config().effort.as_deref()), ("yh-ut-fast-m1", Some("low")));
+
+        handle_repl_model_cmd("@high", Some(&base), None, &mut active, &mut local);
+        assert_eq!(active.as_deref(), Some("yh-ut-fast-m1@high"));
+        assert_eq!((local.as_ref().unwrap().model_name(), local.as_ref().unwrap().config().effort.as_deref()), ("yh-ut-fast-m1", Some("high")));
+
+        // Invalid spec & invalid rm arguments must not disturb active model or local client.
+        handle_repl_model_cmd("default:", Some(&base), None, &mut active, &mut local);
+        handle_repl_model_cmd("rm", Some(&base), None, &mut active, &mut local);
+        handle_repl_model_cmd("rm ../escape", Some(&base), None, &mut active, &mut local);
+        assert_eq!(active.as_deref(), Some("yh-ut-fast-m1@high"));
+        assert_eq!(local.as_ref().unwrap().model_name(), "yh-ut-fast-m1");
+
+        // Listing commands are read-only and preserve active state.
+        for cmd in ["", "list", "ls"] { handle_repl_model_cmd(cmd, Some(&base), None, &mut active, &mut local); }
+        assert_eq!(active.as_deref(), Some("yh-ut-fast-m1@high"));
+
+        handle_repl_model_cmd("DEFAULT", Some(&base), None, &mut active, &mut local);
+        assert_eq!(active, None);
+        assert_eq!((local.as_ref().unwrap().model_name(), local.as_ref().unwrap().config().effort.as_deref()), ("yh-ut-base-m1", None));
+
+        // 2. Daemon mode (base = None, local = None): normalizes overrides and resets on default.
+        let mut d_active: Option<String> = None;
+        let mut d_local: Option<model::ModelClient> = None;
+        handle_repl_model_cmd("yh-ut-alt-m1 low", None, Some("daemon-base"), &mut d_active, &mut d_local);
+        assert_eq!(d_active.as_deref(), Some("yh-ut-alt-m1@low"));
+        handle_repl_model_cmd("@max", None, Some("daemon-base"), &mut d_active, &mut d_local);
+        assert_eq!(d_active.as_deref(), Some("yh-ut-alt-m1@max"));
+        handle_repl_model_cmd("Default:yh-ut-alt-m2@medium", None, Some("daemon-base"), &mut d_active, &mut d_local);
+        assert_eq!(d_active.as_deref(), Some("yh-ut-alt-m2@medium"));
+        handle_repl_model_cmd("default", None, Some("daemon-base"), &mut d_active, &mut d_local);
+        assert_eq!(d_active, None);
+    }
+
+    #[test]
+    fn repl_model_cmd_in_handles_profiles_removal_and_case_insensitive_subcommands() {
+        use crate::test_util::TempDir;
+
+        let dir = TempDir::new("yh-repl-prof");
+        let pdir = dir.join("providers");
+        assert!(run_model_add_in(&pdir, Some("   "), Some("ollama"), Some("local-m1"), None, None, false).is_err());
+        run_model_add_in(&pdir, None, Some("ollama"), Some("local-m1"), None, Some("low"), false).unwrap();
+        // Updating an existing profile succeeds cleanly.
+        run_model_add_in(&pdir, Some("ollama"), Some("ollama"), Some("local-m2"), None, Some("medium"), false).unwrap();
+        model::save_provider_profile(&pdir, "alt", &model::build_profile_env_lines("anthropic", Some("alt-m1"), Some("sk-secret-alt"), None, Some("low")).unwrap()).unwrap();
+
+        let base = mock_provider("http://127.0.0.1:1/v1/chat/completions", "yh-ut-base-m1");
+        let overview = format_model_overview_in(&pdir, Some(&base), None);
+        assert!(overview.contains("ollama") && overview.contains("alt") && !overview.contains("sk-secret-alt"), "{overview}");
+
+        let mut active: Option<String> = None;
+        let mut local = Some(model::ModelClient::new(base.clone()).unwrap());
+        handle_repl_model_cmd_in(&pdir, "ollama", Some(&base), None, &mut active, &mut local);
+        assert_eq!(active.as_deref(), Some("ollama"));
+        assert_eq!((local.as_ref().unwrap().model_name(), local.as_ref().unwrap().config().effort.as_deref()), ("local-m2", Some("medium")));
+        assert!(local.as_ref().unwrap().config().url.starts_with(model::OLLAMA_URL));
+
+        handle_repl_model_cmd_in(&pdir, "alt:alt-m2 high", Some(&base), None, &mut active, &mut local);
+        assert_eq!(active.as_deref(), Some("alt:alt-m2@high"));
+        assert_eq!((local.as_ref().unwrap().model_name(), &local.as_ref().unwrap().config().protocol, local.as_ref().unwrap().config().effort.as_deref()), ("alt-m2", &model::Protocol::Anthropic, Some("high")));
+
+        handle_repl_model_cmd_in(&pdir, "@max", Some(&base), None, &mut active, &mut local);
+        assert_eq!(active.as_deref(), Some("alt:alt-m2@max"));
+        assert_eq!(local.as_ref().unwrap().config().effort.as_deref(), Some("max"));
+
+        // Case-insensitive LIST/LS and invalid specs preserve active state and local client.
+        for cmd in ["LIST", "LS", "List", "@", "alt@", "alt @"] {
+            handle_repl_model_cmd_in(&pdir, cmd, Some(&base), None, &mut active, &mut local);
+            assert_eq!(active.as_deref(), Some("alt:alt-m2@max"), "{cmd}");
+            assert_eq!(local.as_ref().unwrap().model_name(), "alt-m2");
+        }
+
+        // Removing `default` or missing profile errors cleanly without mutating active state.
+        assert!(run_model_remove_in(&pdir, "default").is_err());
+        assert!(run_model_remove_in(&pdir, "missing").is_err());
+        handle_repl_model_cmd_in(&pdir, "RM default", Some(&base), None, &mut active, &mut local);
+        handle_repl_model_cmd_in(&pdir, "RM missing", Some(&base), None, &mut active, &mut local);
+        assert_eq!(active.as_deref(), Some("alt:alt-m2@max"));
+
+        // Case-insensitive RM of the active profile deletes it, resets active to None, and rebuilds local to base.
+        handle_repl_model_cmd_in(&pdir, "RM alt", Some(&base), None, &mut active, &mut local);
+        assert_eq!(active, None);
+        assert!(!pdir.join("alt.env").exists());
+        assert_eq!((local.as_ref().unwrap().model_name(), &local.as_ref().unwrap().config().protocol), ("yh-ut-base-m1", &model::Protocol::OpenAiCompat));
+    }
+
+    #[test]
+    fn repl_model_cmd_in_profile_only_local_and_daemon_only_validation() {
+        use crate::test_util::TempDir;
+
+        let dir = TempDir::new("yh-repl-prof-only");
+        let pdir = dir.join("providers");
+        model::save_provider_profile(&pdir, "prof-a", &model::build_profile_env_lines("anthropic", Some("ant-m1"), Some("sk-a"), None, Some("low")).unwrap()).unwrap();
+        model::save_provider_profile(&pdir, "prof-b", &model::build_profile_env_lines("openai_compat", Some("cmp-m1"), Some("sk-b"), Some("http://127.0.0.1:9999/v1"), None).unwrap()).unwrap();
+        fs::write(pdir.join("broken.env"), "YOHAKU_MODEL_PROTOCOL=bogus\n").unwrap();
+
+        // Profile-only local startup (base = None, local = Some(prof-a)): switching updates live ModelClient.
+        let init_cfg = ProviderConfig::from_lookup_with_override(|_| None, &pdir, Some("prof-a")).unwrap();
+        let mut active = Some("prof-a".to_owned());
+        let mut local = Some(model::ModelClient::new(init_cfg).unwrap());
+
+        handle_repl_model_cmd_in(&pdir, "prof-b", None, None, &mut active, &mut local);
+        assert_eq!(active.as_deref(), Some("prof-b"));
+        assert_eq!((local.as_ref().unwrap().model_name(), &local.as_ref().unwrap().config().protocol), ("cmp-m1", &model::Protocol::OpenAiCompat));
+
+        handle_repl_model_cmd_in(&pdir, "prof-a:ant-m2 high", None, None, &mut active, &mut local);
+        assert_eq!(active.as_deref(), Some("prof-a:ant-m2@high"));
+        assert_eq!((local.as_ref().unwrap().model_name(), &local.as_ref().unwrap().config().protocol, local.as_ref().unwrap().config().effort.as_deref()), ("ant-m2", &model::Protocol::Anthropic, Some("high")));
+
+        // Invalid switches & /model default must leave both local ModelClient and active untouched.
+        for bad in ["broken", "@", "prof-a@", "prof-a @", "default:", "default"] {
+            handle_repl_model_cmd_in(&pdir, bad, None, None, &mut active, &mut local);
+            assert_eq!(active.as_deref(), Some("prof-a:ant-m2@high"), "profile-only mutated on {bad:?}");
+            assert_eq!((local.as_ref().unwrap().model_name(), &local.as_ref().unwrap().config().protocol), ("ant-m2", &model::Protocol::Anthropic));
+        }
+
+        // Daemon-only mode (base = None, local = None) rejects malformed specs without overwriting active.
+        let mut d_active = Some("prof-a:ant-m1@low".to_owned());
+        let mut d_local: Option<model::ModelClient> = None;
+        for bad in ["", "@", "prof-a@", "prof-a @", "default:"] {
+            handle_repl_model_cmd_in(&pdir, bad, None, Some("daemon-m1"), &mut d_active, &mut d_local);
+            assert_eq!(d_active.as_deref(), Some("prof-a:ant-m1@low"), "daemon-only mutated on {bad:?}");
+        }
+        handle_repl_model_cmd_in(&pdir, "prof-b @high", None, Some("daemon-m1"), &mut d_active, &mut d_local);
+        assert_eq!(d_active.as_deref(), Some("prof-b@high"));
+        handle_repl_model_cmd_in(&pdir, "default", None, Some("daemon-m1"), &mut d_active, &mut d_local);
+        assert_eq!(d_active, None);
+    }
+
+    #[test]
+    fn repl_model_cmd_in_rejects_bad_runtime_effort_and_preserves_local_after_profile_only_rm() {
+        use crate::test_util::TempDir;
+
+        let dir = TempDir::new("yh-repl-r3");
+        let pdir = dir.join("providers");
+        model::save_provider_profile(&pdir, "prof-a", &model::build_profile_env_lines("anthropic", Some("ant-m1"), Some("sk-a"), None, Some("low")).unwrap()).unwrap();
+        model::save_provider_profile(&pdir, "prof-b", &model::build_profile_env_lines("openai_compat", Some("cmp-m1"), Some("sk-b"), Some("http://127.0.0.1:9999/v1"), None).unwrap()).unwrap();
+
+        // Base-backed local mode: bogus runtime effort leaves active & local untouched; mixed-case effort normalizes.
+        let base = mock_provider("http://127.0.0.1:1/v1/chat/completions", "yh-ut-base-m1");
+        let mut active = Some("prof-a".to_owned());
+        let init_a = ProviderConfig::from_lookup_with_override(|_| None, &pdir, Some("prof-a")).unwrap();
+        let mut local = Some(model::ModelClient::new(init_a.clone()).unwrap());
+        for bad in ["@bogus", "fast@turbo", "prof-a@nope"] {
+            handle_repl_model_cmd_in(&pdir, bad, Some(&base), None, &mut active, &mut local);
+            assert_eq!(active.as_deref(), Some("prof-a"), "base-backed mutated on {bad:?}");
+            assert_eq!(local.as_ref().unwrap().model_name(), "ant-m1");
+        }
+        handle_repl_model_cmd_in(&pdir, "default:MixedCaseModel@HIGH", Some(&base), None, &mut active, &mut local);
+        assert_eq!((active.as_deref(), local.as_ref().unwrap().model_name(), local.as_ref().unwrap().config().effort.as_deref()), (Some("MixedCaseModel@high"), "MixedCaseModel", Some("high")));
+        handle_repl_model_cmd_in(&pdir, "MixedCaseModel@DEFAULT", Some(&base), None, &mut active, &mut local);
+        assert_eq!((active.as_deref(), local.as_ref().unwrap().model_name(), local.as_ref().unwrap().config().effort.as_deref()), (Some("MixedCaseModel@default"), "MixedCaseModel", None));
+
+        // Profile-only local mode (base = None, local = Some): bogus effort ignored, and `rm <active>` clears `active` while keeping `local` usable until switched.
+        let mut p_active = Some("prof-a".to_owned());
+        let mut p_local = Some(model::ModelClient::new(init_a).unwrap());
+        for bad in ["@bogus", "fast@turbo"] {
+            handle_repl_model_cmd_in(&pdir, bad, None, None, &mut p_active, &mut p_local);
+            assert_eq!(p_active.as_deref(), Some("prof-a"), "profile-only mutated on {bad:?}");
+            assert_eq!(p_local.as_ref().unwrap().model_name(), "ant-m1");
+        }
+        handle_repl_model_cmd_in(&pdir, "rm prof-a", None, None, &mut p_active, &mut p_local);
+        assert_eq!(p_active, None);
+        assert!(!pdir.join("prof-a.env").exists());
+        assert_eq!((p_local.as_ref().unwrap().model_name(), &p_local.as_ref().unwrap().config().protocol), ("ant-m1", &model::Protocol::Anthropic));
+
+        // Switching to remaining profile still works cleanly afterwards.
+        handle_repl_model_cmd_in(&pdir, "prof-b", None, None, &mut p_active, &mut p_local);
+        assert_eq!(p_active.as_deref(), Some("prof-b"));
+        assert_eq!((p_local.as_ref().unwrap().model_name(), &p_local.as_ref().unwrap().config().protocol), ("cmp-m1", &model::Protocol::OpenAiCompat));
+    }
+
+    #[test]
+    fn repl_model_cmd_in_handles_default_effort_shorthand_in_base_and_daemon_modes() {
+        use crate::test_util::TempDir;
+
+        let dir = TempDir::new("yh-repl-def-eff");
+        let pdir = dir.join("providers");
+        model::save_provider_profile(&pdir, "alt", &model::build_profile_env_lines("anthropic", Some("alt-m1"), Some("sk-a"), None, Some("low")).unwrap()).unwrap();
+        let base = mock_provider("http://127.0.0.1:1/v1/chat/completions", "yh-ut-base-m1");
+        let alt_cfg = ProviderConfig::from_lookup_with_override(|_| None, &pdir, Some("alt:alt-m1@low")).unwrap();
+
+        // Base-backed local mode: default <effort> breaks out to base provider; default default resets; default @bogus preserves state.
+        for cmd in ["default high", "default @high", "DEFAULT@HIGH"] {
+            let mut active = Some("alt:alt-m1@low".to_owned());
+            let mut local = Some(model::ModelClient::new(alt_cfg.clone()).unwrap());
+            handle_repl_model_cmd_in(&pdir, cmd, Some(&base), None, &mut active, &mut local);
+            assert_eq!(active.as_deref(), Some("@high"), "{cmd}");
+            assert_eq!((local.as_ref().unwrap().model_name(), &local.as_ref().unwrap().config().protocol, local.as_ref().unwrap().config().effort.as_deref()), ("yh-ut-base-m1", &model::Protocol::OpenAiCompat, Some("high")), "{cmd}");
+        }
+        for reset in ["default default", "default @default"] {
+            let mut active = Some("alt:alt-m1@low".to_owned());
+            let mut local = Some(model::ModelClient::new(alt_cfg.clone()).unwrap());
+            handle_repl_model_cmd_in(&pdir, reset, Some(&base), None, &mut active, &mut local);
+            assert_eq!(active, None, "{reset}");
+            assert_eq!((local.as_ref().unwrap().model_name(), &local.as_ref().unwrap().config().protocol, local.as_ref().unwrap().config().effort.as_deref()), ("yh-ut-base-m1", &model::Protocol::OpenAiCompat, None), "{reset}");
+        }
+        let mut active = Some("alt:alt-m1@low".to_owned());
+        let mut local = Some(model::ModelClient::new(alt_cfg).unwrap());
+        handle_repl_model_cmd_in(&pdir, "default @bogus", Some(&base), None, &mut active, &mut local);
+        assert_eq!(active.as_deref(), Some("alt:alt-m1@low"));
+        assert_eq!((local.as_ref().unwrap().model_name(), &local.as_ref().unwrap().config().protocol), ("alt-m1", &model::Protocol::Anthropic));
+
+        // Daemon-only mode (base = None, local = None).
+        for cmd in ["default high", "default @high", "DEFAULT@HIGH"] {
+            let mut d_active = Some("alt:alt-m1@low".to_owned());
+            let mut d_local: Option<model::ModelClient> = None;
+            handle_repl_model_cmd_in(&pdir, cmd, None, Some("daemon-base"), &mut d_active, &mut d_local);
+            assert_eq!(d_active.as_deref(), Some("@high"), "daemon {cmd}");
+        }
+        for reset in ["default default", "default @default"] {
+            let mut d_active = Some("alt:alt-m1@low".to_owned());
+            let mut d_local: Option<model::ModelClient> = None;
+            handle_repl_model_cmd_in(&pdir, reset, None, Some("daemon-base"), &mut d_active, &mut d_local);
+            assert_eq!(d_active, None, "daemon {reset}");
+        }
+        let mut d_active = Some("alt:alt-m1@low".to_owned());
+        let mut d_local: Option<model::ModelClient> = None;
+        handle_repl_model_cmd_in(&pdir, "default @bogus", None, Some("daemon-base"), &mut d_active, &mut d_local);
+        assert_eq!(d_active.as_deref(), Some("alt:alt-m1@low"));
+    }
+
+    #[test]
+    fn repl_model_cmd_tracked_guards_externally_deleted_profile_until_reset() {
+        use crate::test_util::TempDir;
+
+        let dir = TempDir::new("yh-repl-delprof");
+        let pdir = dir.join("providers");
+        model::save_provider_profile(&pdir, "alt", &model::build_profile_env_lines("anthropic", Some("alt-m1"), Some("sk-a"), None, Some("low")).unwrap()).unwrap();
+        let base = mock_provider("http://127.0.0.1:1/v1/chat/completions", "yh-ut-base-m1");
+
+        // Base-backed local mode: tracks `active_profile = Some("alt")`, blocks `@high` after external delete, clears on `default`.
+        let mut active: Option<String> = None;
+        let mut active_profile: Option<String> = None;
+        let mut local = Some(model::ModelClient::new(base.clone()).unwrap());
+        handle_repl_model_cmd_tracked(&pdir, "alt", Some(&base), None, &mut active, &mut active_profile, &mut local);
+        assert_eq!((active.as_deref(), active_profile.as_deref(), local.as_ref().unwrap().model_name()), (Some("alt"), Some("alt"), "alt-m1"));
+
+        fs::remove_file(pdir.join("alt.env")).unwrap();
+        handle_repl_model_cmd_tracked(&pdir, "@high", Some(&base), None, &mut active, &mut active_profile, &mut local);
+        assert_eq!((active.as_deref(), active_profile.as_deref(), local.as_ref().unwrap().model_name()), (Some("alt"), Some("alt"), "alt-m1"));
+        handle_repl_model_cmd_tracked(&pdir, "list", Some(&base), None, &mut active, &mut active_profile, &mut local);
+        assert_eq!((active.as_deref(), active_profile.as_deref()), (Some("alt"), Some("alt")));
+
+        handle_repl_model_cmd_tracked(&pdir, "default", Some(&base), None, &mut active, &mut active_profile, &mut local);
+        assert_eq!((active, active_profile, local.as_ref().unwrap().model_name()), (None, None, "yh-ut-base-m1"));
+
+        // Daemon-only mode: same deleted-profile guard blocks `@high` and clears on `default`.
+        let mut d_active = Some("alt".to_owned());
+        let mut d_prof = Some("alt".to_owned());
+        let mut d_local: Option<model::ModelClient> = None;
+        handle_repl_model_cmd_tracked(&pdir, "@high", None, Some("daemon-base"), &mut d_active, &mut d_prof, &mut d_local);
+        assert_eq!((d_active.as_deref(), d_prof.as_deref()), (Some("alt"), Some("alt")));
+        handle_repl_model_cmd_tracked(&pdir, "default", None, Some("daemon-base"), &mut d_active, &mut d_prof, &mut d_local);
+        assert_eq!((d_active, d_prof), (None, None));
     }
 }

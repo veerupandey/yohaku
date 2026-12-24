@@ -53,13 +53,13 @@ pub enum Request {
 pub enum Response { Ok { data: Value }, Error { message: String } }
 
 pub struct Shared {
-    pub state_dir: PathBuf, pub provider: ProviderConfig, pub options: AgentOptions,
+    pub state_dir: PathBuf, pub providers_dir: PathBuf, pub provider: ProviderConfig, pub options: AgentOptions,
     pub handoff_hub: Arc<handoff::HandoffHub>, pub consolidate_lock: Mutex<()>, pub schedule_lock: Mutex<()>,
     token: String, session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pub(super) active_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>, pub(super) detached_sessions: Mutex<HashSet<String>>,
     pub(super) steer_queues: Mutex<HashMap<String, agent::SteerQueue>>, pub(super) child_sessions: Mutex<HashMap<String, HashSet<String>>>,
     pub(super) session_depths: Mutex<HashMap<String, usize>>, telegram_auth: Mutex<Option<(String, String)>>,
-    telegram_targets: Mutex<HashMap<String, (i64, i64)>>, pub(super) telegram_model_override: Mutex<Option<String>>,
+    telegram_targets: Mutex<HashMap<String, (i64, i64)>>, pub(super) telegram_model_override: Mutex<(Option<String>, Option<String>)>,
     pub(super) pending_asks: Mutex<HashMap<String, PendingAsk>>, pub(super) events_lock: Mutex<()>,
     pub(super) draining_events: Mutex<HashSet<String>>, pub(super) claimed_events: Mutex<HashSet<PathBuf>>,
     pub(super) steer_claims: Mutex<HashMap<String, Vec<PathBuf>>>, event_log: Mutex<VecDeque<(u64, String, String)>>,
@@ -69,7 +69,7 @@ impl Shared {
     pub fn new(state_dir: PathBuf, provider: ProviderConfig, options: AgentOptions, token: String) -> Self {
         Self {
             handoff_hub: Arc::new(handoff::HandoffHub::new(state_dir.clone())),
-            state_dir, provider, options, token, consolidate_lock: Mutex::default(), schedule_lock: Mutex::default(),
+            state_dir, providers_dir: crate::model::providers_dir(), provider, options, token, consolidate_lock: Mutex::default(), schedule_lock: Mutex::default(),
             session_locks: Mutex::default(), active_cancels: Mutex::default(), detached_sessions: Mutex::default(),
             steer_queues: Mutex::default(), child_sessions: Mutex::default(), session_depths: Mutex::default(),
             telegram_auth: Mutex::default(), telegram_targets: Mutex::default(), telegram_model_override: Mutex::default(),
@@ -85,7 +85,8 @@ impl Shared {
     }
 
     pub fn set_telegram_auth(&self, api_base: String, token: String) { *self.telegram_auth.lock().unwrap() = Some((api_base, token)); }
-    pub fn set_telegram_model_override(&self, ov: Option<String>) { *self.telegram_model_override.lock().unwrap() = ov; }
+    pub fn set_telegram_model_override(&self, ov: Option<String>) { let p = crate::model::active_profile_in(&self.providers_dir, ov.as_deref()); self.set_telegram_model_state(ov, p); }
+    pub fn set_telegram_model_state(&self, ov: Option<String>, profile: Option<String>) { *self.telegram_model_override.lock().unwrap() = (ov, profile); }
     pub fn set_telegram_target(&self, session: &str, chat_id: i64, message_id: i64) { self.telegram_targets.lock().unwrap().insert(session::sanitize_session_id(session), (chat_id, message_id)); }
 
     pub fn resolve_telegram_chat(&self, session: &str) -> Option<(String, String, i64)> {
@@ -313,7 +314,7 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
         }
         Request::ScheduleAdd { session, prompt, id, in_s, every_s, when, workspace } => { let _g = shared.schedule_lock.lock().unwrap(); Ok(serde_json::to_value(schedule::add(&shared.state_dir, id.as_deref(), &session, &prompt, in_s, every_s, when.as_deref(), workspace.as_deref())?)?) }
         Request::ScheduleRemove { id } => { let _g = shared.schedule_lock.lock().unwrap(); Ok(json!({"removed": schedule::remove(&shared.state_dir, &id)?})) }
-        Request::Ping => Ok(json!({ "ok": true, "model": shared.provider.model })),
+        Request::Ping => Ok(json!({ "ok": true, "model": shared.provider.model, "protocol": format!("{:?}", shared.provider.protocol), "effort": shared.provider.effort })),
         Request::Consolidate { session } => { let _g = shared.consolidate_lock.lock().unwrap(); Ok(json!({ "summary": memory::consolidate(&shared.state_dir, &shared.provider, &shared.options, session.as_deref(), &shared.active_sessions(), "manual", Some(shared))? })) }
         Request::Stop { session, all } => {
             let cancelled = if all { shared.cancel_all() } else { shared.cancel(&session::sanitize_session_id(&session)) };

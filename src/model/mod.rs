@@ -3,12 +3,12 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
-pub use profiles::{codex_auth_path, list_provider_profiles};
+pub use profiles::{active_profile_in, build_profile_env_lines, codex_auth_path, has_saved_profile, list_provider_profiles, normalize_model_switch, normalize_model_switch_in, providers_dir, remove_provider_profile, save_provider_profile, split_model_spec, summarize_provider_profiles, switch_model_override, validate_base_url, validate_profile_name, OLLAMA_URL, OPENROUTER_URL};
 pub use wire::{detect_image_mime_ext, encode_image_bytes, strip_images_from_history, strip_latest_images_from_history, MAX_INLINE_IMAGE_BYTES};
 
 use crate::session::{env_str, floor_char_boundary, http_model, http_model_stream, Pricing};
 use anyhow::{bail, ensure, Context, Result};
-use profiles::{codex_auth, is_codex_url, CODEX_URL};
+use profiles::{codex_auth, is_codex_url, url_has_host, validate_effort, CODEX_URL};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -64,7 +64,7 @@ impl ProviderConfig {
             Protocol::OpenAiResponses if raw_proto.as_deref() == Some("codex") => (explicit_url.unwrap_or_else(|| CODEX_URL.into()), String::new(), model_ov.or_else(|| env("OPENAI_MODEL")).context("Set YOHAKU_MODEL_NAME or OPENAI_MODEL (or pass --model)")?),
             Protocol::OpenAiResponses => {
                 let (url, key) = (explicit_url.unwrap_or_else(|| format!("{}/responses", openai_base.as_deref().unwrap_or("https://api.openai.com/v1").trim_end_matches('/'))), key_ov.or(openai_key).unwrap_or_default());
-                ensure!(!key.is_empty() || !url.contains("api.openai.com"), "Set OPENAI_API_KEY");
+                ensure!(!key.is_empty() || !url_has_host(&url, "api.openai.com"), "Set OPENAI_API_KEY");
                 (url, key, model_ov.or_else(|| env("OPENAI_MODEL")).context("Set YOHAKU_MODEL_NAME or OPENAI_MODEL (or pass --model)")?)
             }
             Protocol::OpenAiCompat if is_gemini => {
@@ -72,18 +72,19 @@ impl ProviderConfig {
                 ensure!(!key.is_empty(), "Set GEMINI_API_KEY or GOOGLE_API_KEY");
                 (explicit_url.unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into()), key, model_ov.or_else(|| env("GEMINI_MODEL")).context("Set YOHAKU_MODEL_NAME or GEMINI_MODEL (or pass --model)")?)
             }
-            Protocol::OpenAiCompat => (
-                explicit_url.unwrap_or_else(|| format!("{}/chat/completions", openai_base.as_deref().unwrap_or("https://api.openai.com/v1").trim_end_matches('/'))),
-                key_ov.or(openai_key).or(gemini_key).unwrap_or_default(),
-                model_ov.or_else(|| env("OPENAI_MODEL")).or_else(|| env("GEMINI_MODEL")).context("Set YOHAKU_MODEL_NAME or OPENAI_MODEL (or pass --model)")?,
-            ),
+            Protocol::OpenAiCompat => {
+                let url = explicit_url.unwrap_or_else(|| format!("{}/chat/completions", openai_base.as_deref().unwrap_or("https://api.openai.com/v1").trim_end_matches('/')));
+                let key = key_ov.or(openai_key).or_else(|| url_has_host(&url, "generativelanguage.googleapis.com").then_some(gemini_key).flatten()).unwrap_or_default();
+                ensure!(!key.is_empty() || !url_has_host(&url, "api.openai.com"), "Set OPENAI_API_KEY (or OPENAI_BASE_URL for local endpoints)");
+                (url, key, model_ov.or_else(|| env("OPENAI_MODEL")).or_else(|| env("GEMINI_MODEL")).context("Set YOHAKU_MODEL_NAME or OPENAI_MODEL (or pass --model)")?)
+            }
             Protocol::Anthropic => {
                 let (url, key) = (explicit_url.unwrap_or_else(|| format!("{}/messages", anthropic_base.as_deref().unwrap_or("https://api.anthropic.com/v1").trim_end_matches('/'))), key_ov.or(anthropic_key).unwrap_or_default());
-                ensure!(!key.is_empty() || !url.contains("api.anthropic.com"), "Set ANTHROPIC_API_KEY");
+                ensure!(!key.is_empty() || !url_has_host(&url, "api.anthropic.com"), "Set ANTHROPIC_API_KEY");
                 (url, key, model_ov.or_else(|| env("ANTHROPIC_MODEL")).context("Set YOHAKU_MODEL_NAME or ANTHROPIC_MODEL (or pass --model)")?)
             }
         };
-        let effort = env("YOHAKU_REASONING_EFFORT").filter(|e| !e.eq_ignore_ascii_case("default"));
+        let effort = env("YOHAKU_REASONING_EFFORT").as_deref().map(validate_effort).transpose()?.flatten().map(str::to_owned);
         let parse_u64 = |k: &str| env(k).and_then(|s| s.trim().parse::<u64>().ok());
         let parse_f64 = |k: &str| env(k).and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0);
         let pricing = Pricing { input_per_m: parse_f64("YOHAKU_PRICE_IN"), cached_per_m: parse_f64("YOHAKU_PRICE_CACHED"), output_per_m: parse_f64("YOHAKU_PRICE_OUT"), long_ctx_threshold: parse_u64("YOHAKU_LONG_CTX_THRESHOLD"), long_ctx_mult: parse_f64("YOHAKU_LONG_CTX_MULT") };
@@ -117,13 +118,22 @@ impl ModelClient {
         self.complete_with_cache(session_id, system, history, workspace, None)
     }
 
+    fn call_once(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>) -> Result<ModelReply> {
+        match self.config.protocol {
+            Protocol::OpenAiResponses => self.call_responses(session_id, system, history, effort),
+            Protocol::OpenAiCompat => self.call_compat(session_id, system, history, effort),
+            Protocol::Anthropic => self.call_anthropic(session_id, system, history, effort),
+        }
+    }
+
     pub fn complete_with_cache(&self, session_id: &str, system: &str, history: &[Value], workspace: Option<&Path>, image_cache: Option<&mut HashMap<String, String>>) -> Result<ModelReply> {
         let resolved = resolve_images_for_request(history, workspace, image_cache);
         let start = Instant::now();
-        let mut reply = match self.config.protocol {
-            Protocol::OpenAiResponses => self.call_responses(session_id, system, &resolved)?,
-            Protocol::OpenAiCompat => self.call_compat(session_id, system, &resolved)?,
-            Protocol::Anthropic => self.call_anthropic(session_id, system, &resolved)?,
+        let has_reasoning = resolved.iter().any(|m| m["reasoning"].as_array().is_some_and(|a| !a.is_empty()));
+        let mut reply = match self.call_once(session_id, system, &resolved, self.config.effort.as_deref()) {
+            Ok(r) => r,
+            Err(e) if self.config.effort.is_some() && !has_reasoning && e.downcast_ref::<ModelApiError>().is_some_and(ModelApiError::is_reasoning_error) => self.call_once(session_id, system, &resolved, None)?,
+            Err(e) => return Err(e),
         };
         reply.usage.duration_ms = start.elapsed().as_millis() as u64;
         Ok(reply)
@@ -172,19 +182,19 @@ impl ModelClient {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("model HTTP request failed")))
     }
 
-    fn call_compat(&self, session_id: &str, system: &str, history: &[Value]) -> Result<ModelReply> {
+    fn call_compat(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>) -> Result<ModelReply> {
         let mut messages = Vec::with_capacity(history.len() + 1);
         messages.push(json!({"role": "system", "content": system}));
         messages.extend(history.iter().map(to_compat_msg));
         let mut body = json!({"model": self.config.model, "messages": messages, "tools": [{"type": "function", "function": {"name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}}]});
-        if let Some(effort) = &self.config.effort { body["reasoning_effort"] = json!(effort); }
+        if let Some(effort) = effort { body["reasoning_effort"] = json!(effort); }
         if let Some(max_tok) = max_output_tokens() { body["max_tokens"] = json!(max_tok); }
         let p = if env_str("YOHAKU_NO_STREAM").as_deref() != Some("1") {
             body["stream"] = json!(true); body["stream_options"] = json!({"include_usage": true});
             self.post(session_id, &body, false, Some(assemble_compat_sse))?
         } else { self.post(session_id, &body, false, None)? };
-        let msg = &p["choices"].get(0).context("missing choices[0]")?["message"];
-        let truncated = p["choices"].get(0).and_then(|c| c["finish_reason"].as_str()) == Some("length");
+        let choice = p["choices"].get(0).context("missing choices[0]")?;
+        let (msg, truncated) = (&choice["message"], choice["finish_reason"].as_str() == Some("length"));
         let (mut calls, mut reasoning) = (Vec::new(), Vec::new());
         if let Some(rc) = msg["reasoning_content"].as_str().or_else(|| msg["reasoning"].as_str()).filter(|s| !s.is_empty()) {
             reasoning.push(json!({"reasoning_content": rc}));
@@ -201,14 +211,14 @@ impl ModelClient {
         })
     }
 
-    fn call_responses(&self, session_id: &str, system: &str, history: &[Value]) -> Result<ModelReply> {
+    fn call_responses(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>) -> Result<ModelReply> {
         let mut input = Vec::with_capacity(history.len());
         for msg in history { to_responses_items(msg, &mut input); }
         let mut body = json!({"model": self.config.model, "instructions": system, "prompt_cache_key": conversation_id(session_id), "input": input, "tools": [{"type": "function", "name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}]});
-        if let Some(effort) = &self.config.effort { body["reasoning"] = json!({"effort": effort}); }
+        if let Some(effort) = effort { body["reasoning"] = json!({"effort": effort}); }
         let is_codex = is_codex_url(&self.config.url);
         if is_codex { body["store"] = json!(false); }
-        if !is_codex { if let Some(max_tok) = max_output_tokens() { body["max_output_tokens"] = json!(max_tok); } }
+        else if let Some(max_tok) = max_output_tokens() { body["max_output_tokens"] = json!(max_tok); }
         let p = if is_codex || env_str("YOHAKU_NO_STREAM").as_deref() != Some("1") {
             body["stream"] = json!(true);
             self.post(session_id, &body, false, Some(assemble_responses_sse))?
@@ -231,10 +241,16 @@ impl ModelClient {
         })
     }
 
-    fn call_anthropic(&self, session_id: &str, system: &str, history: &[Value]) -> Result<ModelReply> {
+    fn call_anthropic(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>) -> Result<ModelReply> {
         let mut messages = to_anthropic_msgs(history);
         if let Some(b) = messages.last_mut().and_then(|m| m["content"].as_array_mut()).and_then(|a| a.last_mut()) { b["cache_control"] = json!({"type": "ephemeral"}); }
-        let p = self.post(session_id, &json!({"model": self.config.model, "max_tokens": max_output_tokens().unwrap_or(8192), "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}], "messages": messages, "tools": [{"name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "input_schema": bash_schema()}]}), true, None)?;
+        let budget = effort.and_then(|e| match e {
+            "minimal" => Some(1024u64), "low" => Some(2048), "medium" => Some(8192), "high" => Some(16384), "xhigh" | "max" => Some(32768), _ => None,
+        });
+        let max_tok = max_output_tokens().unwrap_or(8192).max(budget.map_or(0, |b| b + 4096));
+        let mut body = json!({"model": self.config.model, "max_tokens": max_tok, "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}], "messages": messages, "tools": [{"name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "input_schema": bash_schema()}]});
+        if let Some(b) = budget { body["thinking"] = json!({"type": "enabled", "budget_tokens": b}); }
+        let p = self.post(session_id, &body, true, None)?;
         let (mut text, mut calls, mut reasoning) = (Vec::new(), Vec::new(), Vec::new());
         for block in p["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {

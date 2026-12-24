@@ -99,7 +99,7 @@ fn telegram_dispatches_distinct_sessions_concurrently_without_blocking_commands(
 
     let dir = TempDir::new("yh-tg-par");
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(llm_url, "mock"), AgentOptions::default(), "tok".into()));
-    let bot = Arc::new(TelegramBot { token: "T".into(), api_base: format!("http://127.0.0.1:{tg_port}"), state_dir: dir.to_path_buf(), shared, owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s1".into()), model_override: Mutex::new(None), session_queues: Mutex::new(HashMap::new()) });
+    let bot = Arc::new(TelegramBot { token: "T".into(), api_base: format!("http://127.0.0.1:{tg_port}"), state_dir: dir.to_path_buf(), providers_dir: dir.join("providers"), shared, owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s1".into()), model_override: Mutex::new(None), model_profile: Mutex::new(None), session_queues: Mutex::new(HashMap::new()) });
     let mk = |id: i64, text: &str| json!({"message_id": id, "from": {"id": 42, "is_bot": false}, "chat": {"id": 42, "type": "private"}, "text": text});
     bot.dispatch_incoming(mk(1, "task one"));
     bot.dispatch_incoming(mk(2, "/new s2"));
@@ -176,9 +176,9 @@ fn telegram_inline_ask_callback_is_owner_gated_and_single_use() {
     shared.set_telegram_target("s-ask", 42, 1);
 
     let bot = Arc::new(TelegramBot {
-        token: "T".into(), api_base: format!("http://127.0.0.1:{tg_port}"), state_dir: dir.to_path_buf(),
+        token: "T".into(), api_base: format!("http://127.0.0.1:{tg_port}"), state_dir: dir.to_path_buf(), providers_dir: dir.join("providers"),
         shared: shared.clone(), owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s-ask".into()),
-        model_override: Mutex::new(None), session_queues: Mutex::new(HashMap::new()),
+        model_override: Mutex::new(None), model_profile: Mutex::new(None), session_queues: Mutex::new(HashMap::new()),
     });
     let res = shared.start_ask("s-ask", "Publish release?".into(), vec!["Ship".into(), "Hold".into()], Some(60)).unwrap();
     assert_eq!(res["status"], "pending");
@@ -233,8 +233,322 @@ fn telegram_http_errors_strip_bot_token_url() {
         let _ = std::io::Write::write_all(&mut st, body);
     });
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1", "m"), AgentOptions::default(), "tok".into()));
-    let bot = TelegramBot { token: secret.into(), api_base: format!("http://127.0.0.1:{port}"), state_dir: dir.to_path_buf(), shared, owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s".into()), model_override: Mutex::new(None), session_queues: Mutex::new(HashMap::new()) };
+    let bot = TelegramBot { token: secret.into(), api_base: format!("http://127.0.0.1:{port}"), state_dir: dir.to_path_buf(), providers_dir: dir.join("providers"), shared, owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s".into()), model_override: Mutex::new(None), model_profile: Mutex::new(None), session_queues: Mutex::new(HashMap::new()) };
     let att = Attachment { kind: "photo", id: "fid".into(), size: Some(10), filename: "x.jpg".into(), mime: "image/jpeg".into() };
     let e_dl = format!("{:#}", bot.prepare_prompt("s", Some(1), &json!({"text": "hi"}), Some(att)).unwrap_err());
     assert!(!e_dl.contains(secret) && e_dl.contains("Telegram file download failed"), "bad download error: {e_dl}");
+}
+
+#[test]
+fn telegram_model_command_switches_persists_and_syncs_shared_override() {
+    use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener};
+
+    let seen_llm = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let seen_llm2 = seen_llm.clone();
+    let llm_url = spawn_mock_http(move |_, req| {
+        let model = req["model"].as_str().unwrap_or("").to_owned();
+        let effort = req["reasoning_effort"].as_str().map(str::to_owned);
+        seen_llm2.lock().unwrap().push((model, effort));
+        (200, json!({"choices":[{"message":{"role":"assistant","content":"NO_REPLY"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}))
+    });
+
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sent2 = sent.clone();
+    let tg_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let tg_port = tg_l.local_addr().unwrap().port();
+    thread::spawn(move || for mut st in tg_l.incoming().flatten() {
+        let s = sent2.clone();
+        thread::spawn(move || {
+            let mut r = BufReader::new(st.try_clone().unwrap());
+            let (mut first, mut l, mut cl) = (String::new(), String::new(), 0usize);
+            let _ = r.read_line(&mut first);
+            while r.read_line(&mut l).unwrap_or(0) > 0 && !l.trim().is_empty() {
+                if let Some((k, v)) = l.trim().split_once(':') { if k.eq_ignore_ascii_case("content-length") { cl = v.trim().parse().unwrap_or(0); } }
+                l.clear();
+            }
+            let mut buf = vec![0u8; cl];
+            let _ = r.read_exact(&mut buf);
+            if first.contains("/sendMessage") {
+                if let Ok(v) = serde_json::from_slice::<Value>(&buf) { if let Some(t) = v["text"].as_str() { s.lock().unwrap().push(t.to_owned()); } }
+            }
+            let ok = br#"{"ok":true,"result":{"message_id":1}}"#;
+            let _ = st.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", ok.len()).as_bytes());
+            let _ = st.write_all(ok);
+        });
+    });
+
+    let dir = TempDir::new("yh-tg-model");
+    let tg_base = format!("http://127.0.0.1:{tg_port}");
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(llm_url.clone(), "base-m1"), AgentOptions::default(), "tok".into()));
+    shared.set_telegram_auth(tg_base.clone(), "T".into());
+    shared.set_telegram_target("telegram", 42, 1);
+    let bot = TelegramBot {
+        token: "T".into(), api_base: tg_base.clone(), state_dir: dir.to_path_buf(), providers_dir: dir.join("providers"), shared: shared.clone(),
+        owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("telegram".into()),
+        model_override: Mutex::new(None), model_profile: Mutex::new(None), session_queues: Mutex::new(HashMap::new()),
+    };
+    let last_sent = || sent.lock().unwrap().last().cloned().unwrap_or_default();
+    let read_persisted = || -> Value { session::read_json(&dir.join("telegram.json")).unwrap() };
+
+    // 1. Overview commands (/model, /model list, /model ls) report active config without mutating state.
+    for cmd in ["/model", "/model list", "/model ls"] {
+        bot.handle_command(42, cmd);
+        let msg = last_sent();
+        assert!(msg.contains("Model:") && msg.contains("base-m1") && msg.contains("default"), "{cmd} -> {msg}");
+        assert!(bot.model_override.lock().unwrap().is_none());
+    }
+
+    // 2. /model yh-fast@low switches, persists (0600 on Unix), and syncs shared.telegram_model_override.
+    bot.handle_command(42, "/model yh-fast@low");
+    let m_sw = last_sent();
+    assert!(m_sw.contains("Switched to") && m_sw.contains("yh-fast") && m_sw.contains("low"), "{m_sw}");
+    assert_eq!(bot.model_override.lock().unwrap().as_deref(), Some("yh-fast@low"));
+    assert_eq!(read_persisted()["model_override"], "yh-fast@low");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(dir.join("telegram.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    bot.handle_command(42, "/model");
+    let m_ov = last_sent();
+    assert!(m_ov.contains("yh-fast") && m_ov.contains("low"), "{m_ov}");
+    shared.wake_session("telegram", Event::new(Origin::Internal, "t1", "ping", vec![]), "t1".into());
+    assert_eq!(seen_llm.lock().unwrap().last(), Some(&("yh-fast".into(), Some("low".into()))));
+
+    // 3. /model @high updates effort in-place, persists, and syncs shared override.
+    bot.handle_command(42, "/model @high");
+    let m_eff = last_sent();
+    assert!(m_eff.contains("Switched to") && m_eff.contains("yh-fast") && m_eff.contains("high"), "{m_eff}");
+    assert_eq!(bot.model_override.lock().unwrap().as_deref(), Some("yh-fast@high"));
+    assert_eq!(read_persisted()["model_override"], "yh-fast@high");
+    shared.wake_session("telegram", Event::new(Origin::Internal, "t2", "ping", vec![]), "t2".into());
+    assert_eq!(seen_llm.lock().unwrap().last(), Some(&("yh-fast".into(), Some("high".into()))));
+
+    // 4. Invalid spec errors cleanly without altering override or telegram.json.
+    bot.handle_command(42, "/model default:");
+    assert!(last_sent().contains("Model error:"));
+    assert_eq!(bot.model_override.lock().unwrap().as_deref(), Some("yh-fast@high"));
+    assert_eq!(read_persisted()["model_override"], "yh-fast@high");
+
+    // 5. /model default resets override, persists null, and restores base model on shared proactive wakes.
+    bot.handle_command(42, "/model default");
+    let m_rst = last_sent();
+    assert!(m_rst.contains("Reset model to") && m_rst.contains("base-m1"), "{m_rst}");
+    assert!(bot.model_override.lock().unwrap().is_none());
+    assert!(read_persisted()["model_override"].is_null());
+    shared.wake_session("telegram", Event::new(Origin::Internal, "t3", "ping", vec![]), "t3".into());
+    assert_eq!(seen_llm.lock().unwrap().last(), Some(&("base-m1".into(), None)));
+
+    // 6. Restart restores persisted model_override into a fresh Shared instance.
+    bot.handle_command(42, "/model yh-fast@low");
+    let shared2 = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(llm_url, "base-m1"), AgentOptions::default(), "tok".into()));
+    let bot2 = TelegramBot::new("T".into(), None, dir.to_path_buf(), shared2.clone()).unwrap();
+    assert_eq!(bot2.model_override.lock().unwrap().as_deref(), Some("yh-fast@low"));
+    shared2.set_telegram_auth(tg_base, "T".into());
+    shared2.wake_session("telegram", Event::new(Origin::Internal, "t4", "ping", vec![]), "t4".into());
+    assert_eq!(seen_llm.lock().unwrap().last(), Some(&("yh-fast".into(), Some("low".into()))));
+}
+
+#[test]
+fn telegram_model_switches_cross_protocol_profiles_in_isolated_dir() {
+    use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener};
+
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sent2 = sent.clone();
+    let tg_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let tg_port = tg_l.local_addr().unwrap().port();
+    thread::spawn(move || for mut st in tg_l.incoming().flatten() {
+        let s = sent2.clone();
+        thread::spawn(move || {
+            let mut r = BufReader::new(st.try_clone().unwrap());
+            let (mut first, mut l, mut cl) = (String::new(), String::new(), 0usize);
+            let _ = r.read_line(&mut first);
+            while r.read_line(&mut l).unwrap_or(0) > 0 && !l.trim().is_empty() {
+                if let Some((k, v)) = l.trim().split_once(':') { if k.eq_ignore_ascii_case("content-length") { cl = v.trim().parse().unwrap_or(0); } }
+                l.clear();
+            }
+            let mut buf = vec![0u8; cl];
+            let _ = r.read_exact(&mut buf);
+            if first.contains("/sendMessage") {
+                if let Ok(v) = serde_json::from_slice::<Value>(&buf) { if let Some(t) = v["text"].as_str() { s.lock().unwrap().push(t.to_owned()); } }
+            }
+            let ok = br#"{"ok":true,"result":{"message_id":1}}"#;
+            let _ = st.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", ok.len()).as_bytes());
+            let _ = st.write_all(ok);
+        });
+    });
+
+    let dir = TempDir::new("yh-tg-prof");
+    let pdir = dir.join("providers");
+    model::save_provider_profile(&pdir, "alt", &model::build_profile_env_lines("anthropic", Some("alt-ant-1"), Some("sk-alt-secret"), None, Some("low")).unwrap()).unwrap();
+    model::save_provider_profile(&pdir, "compat", &model::build_profile_env_lines("openai_compat", Some("alt-cmp-1"), Some("sk-cmp-secret"), Some("http://127.0.0.1:9999/v1"), None).unwrap()).unwrap();
+
+    let tg_base = format!("http://127.0.0.1:{tg_port}");
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1/v1/chat/completions", "base-m1"), AgentOptions::default(), "tok".into()));
+    shared.set_telegram_auth(tg_base.clone(), "T".into());
+    let bot = TelegramBot {
+        token: "T".into(), api_base: tg_base, state_dir: dir.to_path_buf(), providers_dir: pdir, shared,
+        owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("telegram".into()),
+        model_override: Mutex::new(None), model_profile: Mutex::new(None), session_queues: Mutex::new(HashMap::new()),
+    };
+    let last_sent = || sent.lock().unwrap().last().cloned().unwrap_or_default();
+    let read_persisted = || -> Value { session::read_json(&dir.join("telegram.json")).unwrap() };
+
+    // Case-insensitive /model LIST displays TempDir profiles without leaking API keys.
+    bot.handle_command(42, "/model LIST");
+    let list_msg = last_sent();
+    assert!(list_msg.contains("base-m1") && list_msg.contains("alt") && list_msg.contains("compat"), "{list_msg}");
+    assert!(!list_msg.contains("sk-alt-secret") && !list_msg.contains("sk-cmp-secret"), "key leaked: {list_msg}");
+
+    // Switch to Anthropic profile, adjust effort via @high, sticky-switch with spaced @effort, then cross-protocol to compat.
+    bot.handle_command(42, "/model alt");
+    let m1 = last_sent();
+    assert!(m1.contains("Switched to") && m1.contains("alt-ant-1") && m1.contains("Anthropic") && m1.contains("low"), "{m1}");
+    assert_eq!(bot.model_override.lock().unwrap().as_deref(), Some("alt"));
+    assert_eq!(read_persisted()["model_override"], "alt");
+
+    bot.handle_command(42, "/model @high");
+    let m2 = last_sent();
+    assert!(m2.contains("alt-ant-1") && m2.contains("Anthropic") && m2.contains("high"), "{m2}");
+    assert_eq!(bot.model_override.lock().unwrap().as_deref(), Some("alt@high"));
+    assert_eq!(read_persisted()["model_override"], "alt@high");
+
+    bot.handle_command(42, "/model alt-ant-2 @medium");
+    let m3 = last_sent();
+    assert!(m3.contains("alt-ant-2") && m3.contains("Anthropic") && m3.contains("medium"), "{m3}");
+    assert_eq!(bot.model_override.lock().unwrap().as_deref(), Some("alt:alt-ant-2@medium"));
+
+    // `/model default <effort>` breaks out to base provider; `/model default default` resets; `/model default @bogus` preserves active.
+    bot.handle_command(42, "/model default @bogus");
+    assert!(last_sent().contains("Model error:"));
+    assert_eq!(bot.model_override.lock().unwrap().as_deref(), Some("alt:alt-ant-2@medium"));
+    for cmd in ["/model default high", "/model default @high", "/model DEFAULT@HIGH"] {
+        bot.handle_command(42, "/model alt:alt-ant-2@medium");
+        bot.handle_command(42, cmd);
+        let msg = last_sent();
+        assert!(msg.contains("base-m1") && msg.contains("OpenAiCompat") && msg.contains("high"), "{cmd} -> {msg}");
+        assert_eq!(bot.model_override.lock().unwrap().as_deref(), Some("@high"), "{cmd}");
+        assert_eq!(read_persisted()["model_override"], "@high", "{cmd}");
+    }
+    for reset in ["/model default default", "/model default @default"] {
+        bot.handle_command(42, "/model alt:alt-ant-2@medium");
+        bot.handle_command(42, reset);
+        assert!(last_sent().contains("Reset model to") && last_sent().contains("base-m1"), "{reset}");
+        assert!(bot.model_override.lock().unwrap().is_none(), "{reset}");
+        assert!(read_persisted()["model_override"].is_null(), "{reset}");
+    }
+
+    bot.handle_command(42, "/model compat");
+    let m4 = last_sent();
+    assert!(m4.contains("alt-cmp-1") && m4.contains("OpenAiCompat"), "{m4}");
+    assert_eq!(bot.model_override.lock().unwrap().as_deref(), Some("compat"));
+    assert_eq!(read_persisted()["model_override"], "compat");
+
+    // Bare/trailing '@' and bogus runtime effort inputs must error cleanly without mutating active override or telegram.json.
+    for bad in ["/model @", "/model bare@", "/model compat:m@", "/model compat @", "/model @bogus", "/model fast@turbo", "/model compat@nope"] {
+        bot.handle_command(42, bad);
+        assert!(last_sent().contains("Model error:"), "{bad} -> {}", last_sent());
+        assert_eq!(bot.model_override.lock().unwrap().as_deref(), Some("compat"), "{bad}");
+        assert_eq!(read_persisted()["model_override"], "compat", "{bad}");
+    }
+
+    // Mixed-case runtime effort normalizes to lowercase; @DEFAULT clears effort.
+    bot.handle_command(42, "/model @HIGH");
+    assert!(last_sent().contains("alt-cmp-1") && last_sent().contains("high"), "{}", last_sent());
+    bot.handle_command(42, "/model @DEFAULT");
+    assert!(last_sent().contains("alt-cmp-1") && last_sent().contains("default"), "{}", last_sent());
+
+    bot.handle_command(42, "/model default");
+    let m_rst = last_sent();
+    assert!(m_rst.contains("Reset model to") && m_rst.contains("base-m1"), "{m_rst}");
+    assert!(bot.model_override.lock().unwrap().is_none());
+    assert!(read_persisted()["model_override"].is_null());
+}
+
+#[test]
+fn telegram_deleted_profile_guard_blocks_prompts_and_effort_until_switched() {
+    use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, sync::atomic::{AtomicUsize, Ordering}};
+
+    let llm_hits = Arc::new(AtomicUsize::new(0));
+    let lh = llm_hits.clone();
+    let llm_url = spawn_mock_http(move |_, _| {
+        lh.fetch_add(1, Ordering::SeqCst);
+        (200, json!({"choices":[{"message":{"role":"assistant","content":"BASE_OK"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}))
+    });
+
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sent2 = sent.clone();
+    let tg_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let tg_port = tg_l.local_addr().unwrap().port();
+    thread::spawn(move || for mut st in tg_l.incoming().flatten() {
+        let s = sent2.clone();
+        thread::spawn(move || {
+            let mut r = BufReader::new(st.try_clone().unwrap());
+            let (mut first, mut l, mut cl) = (String::new(), String::new(), 0usize);
+            let _ = r.read_line(&mut first);
+            while r.read_line(&mut l).unwrap_or(0) > 0 && !l.trim().is_empty() {
+                if let Some((k, v)) = l.trim().split_once(':') { if k.eq_ignore_ascii_case("content-length") { cl = v.trim().parse().unwrap_or(0); } }
+                l.clear();
+            }
+            let mut buf = vec![0u8; cl];
+            let _ = r.read_exact(&mut buf);
+            if first.contains("/sendMessage") {
+                if let Ok(v) = serde_json::from_slice::<Value>(&buf) { if let Some(t) = v["text"].as_str() { s.lock().unwrap().push(t.to_owned()); } }
+            }
+            let ok = br#"{"ok":true,"result":{"message_id":1}}"#;
+            let _ = st.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", ok.len()).as_bytes());
+            let _ = st.write_all(ok);
+        });
+    });
+
+    let dir = TempDir::new("yh-tg-delprof");
+    let pdir = dir.join("providers");
+    model::save_provider_profile(&pdir, "alt", &model::build_profile_env_lines("anthropic", Some("alt-m1"), Some("sk-alt"), None, None).unwrap()).unwrap();
+
+    let tg_base = format!("http://127.0.0.1:{tg_port}");
+    let mut shared = Shared::new(dir.to_path_buf(), mock_provider(llm_url.clone(), "base-m1"), AgentOptions::default(), "tok".into());
+    shared.providers_dir = pdir.clone();
+    let shared = Arc::new(shared);
+    shared.set_telegram_auth(tg_base.clone(), "T".into());
+
+    let bot = TelegramBot {
+        token: "T".into(), api_base: tg_base.clone(), state_dir: dir.to_path_buf(), providers_dir: pdir.clone(), shared,
+        owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("telegram".into()),
+        model_override: Mutex::new(None), model_profile: Mutex::new(None), session_queues: Mutex::new(HashMap::new()),
+    };
+    let last_sent = || sent.lock().unwrap().last().cloned().unwrap_or_default();
+    let read_persisted = || -> Value { session::read_json(&dir.join("telegram.json")).unwrap() };
+
+    // Switch to saved profile `alt`: persists `model_profile` and restores across restart.
+    bot.handle_command(42, "/model alt");
+    assert_eq!(bot.model_profile.lock().unwrap().as_deref(), Some("alt"));
+    assert_eq!(read_persisted()["model_profile"], "alt");
+
+    let mut sh2 = Shared::new(dir.to_path_buf(), mock_provider(llm_url, "base-m1"), AgentOptions::default(), "tok".into());
+    sh2.providers_dir = pdir.clone();
+    let bot2 = TelegramBot::new("T".into(), None, dir.to_path_buf(), Arc::new(sh2)).unwrap();
+    assert_eq!(bot2.model_profile.lock().unwrap().as_deref(), Some("alt"));
+
+    // Externally delete `alt.env`: `/model @high` blocked, `/model` reports removed, and `handle_prompt` refuses with ZERO LLM calls.
+    fs::remove_file(pdir.join("alt.env")).unwrap();
+
+    bot.handle_command(42, "/model @high");
+    assert!(last_sent().contains("Profile 'alt' was removed"), "{}", last_sent());
+    assert_eq!(bot.model_override.lock().unwrap().as_deref(), Some("alt"));
+    assert_eq!(bot.model_profile.lock().unwrap().as_deref(), Some("alt"));
+
+    bot.handle_command(42, "/model");
+    assert!(last_sent().contains("was removed"), "{}", last_sent());
+
+    bot.handle_prompt("telegram", 42, &json!({"message_id": 10, "chat": {"id": 42}, "text": "private prompt"}));
+    assert!(last_sent().contains("Profile 'alt' was removed"), "{}", last_sent());
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 0, "deleted profile must NEVER fall back to base LLM");
+
+    // `/model default` clears `model_profile` and restores normal chatting.
+    bot.handle_command(42, "/model default");
+    assert!(bot.model_profile.lock().unwrap().is_none());
+    assert!(read_persisted()["model_profile"].is_null());
+    bot.handle_prompt("telegram", 42, &json!({"message_id": 11, "chat": {"id": 42}, "text": "hello base"}));
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(last_sent(), "BASE_OK");
 }

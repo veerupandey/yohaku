@@ -11,10 +11,13 @@ fn loopback_tcp_auth_rejects_bad_token_and_handles_ping() {
     fs::create_dir_all(&dir).unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1", "test-model"), AgentOptions::default(), "secret-tok".into()));
+    let mut prov = mock_provider("http://127.0.0.1:1", "test-model");
+    prov.effort = Some("high".into());
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), prov, AgentOptions::default(), "secret-tok".into()));
     thread::spawn(move || for st in listener.incoming().take(2).flatten() { let _ = handle_connection(st, &shared); });
     assert!(call_addr(port, "wrong-token", &json!({"action": "ping"})).is_err());
-    assert_eq!(call_addr(port, "secret-tok", &json!({"action": "ping"})).unwrap()["model"], "test-model");
+    let ping = call_addr(port, "secret-tok", &json!({"action": "ping"})).unwrap();
+    assert_eq!((ping["model"].as_str(), ping["protocol"].as_str(), ping["effort"].as_str()), (Some("test-model"), Some("OpenAiCompat"), Some("high")));
 }
 
 #[test]
@@ -518,4 +521,113 @@ fn late_telegram_steer_during_wrap_up_preserves_first_turn_and_signals_requeue()
     assert_eq!(out["stopped_reason"], "max_rounds");
     assert_eq!(out["files"].as_array().unwrap().len(), 1);
     assert!(rx.recv().is_err(), "unconsumed late steer must signal caller to requeue as a separate turn");
+}
+
+#[test]
+fn daemon_hot_reloads_saved_updated_and_removed_provider_profiles() {
+    use crate::model::{build_profile_env_lines, remove_provider_profile, save_provider_profile};
+
+    let base_hits = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let bh = base_hits.clone();
+    let base_url = spawn_mock_http(move |_, req| {
+        bh.lock().unwrap().push((req["model"].as_str().unwrap_or("").into(), req["reasoning_effort"].as_str().map(str::to_owned)));
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": "BASE_OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}))
+    });
+
+    let alt_hits = Arc::new(Mutex::new(Vec::<(String, Option<String>, bool)>::new()));
+    let ah = alt_hits.clone();
+    let alt_url = spawn_mock_http(move |_, req| {
+        let saw_turn1 = serde_json::to_string(&req["messages"]).unwrap_or_default().contains("turn1-history-marker");
+        ah.lock().unwrap().push((req["model"].as_str().unwrap_or("").into(), req["reasoning_effort"].as_str().map(str::to_owned), saw_turn1));
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": "ALT_OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}))
+    });
+    let alt_base = alt_url.strip_suffix("/chat/completions").unwrap();
+
+    let dir = TempDir::new("yh-daemon-hotreload");
+    let pdir = dir.join("providers");
+    let mut shared = Shared::new(dir.to_path_buf(), mock_provider(base_url, "base-m1"), AgentOptions::default(), "tok".into());
+    shared.providers_dir = pdir.clone();
+
+    let say = |text: &str, model: Option<&str>| {
+        dispatch(Request::Say { session: "hot".into(), text: text.into(), images: vec![], parent_session: None, model: model.map(str::to_owned), max_rounds: Some(2), fresh: false, workspace: None, detach: false }, &shared)
+    };
+
+    // Turn 1: hits base provider before any profile exists on disk.
+    assert_eq!(say("turn1-history-marker", None).unwrap()["reply"], "BASE_OK");
+    assert_eq!(base_hits.lock().unwrap().as_slice(), &[("base-m1".into(), None)]);
+    assert!(alt_hits.lock().unwrap().is_empty());
+
+    // Hot-save new profile `alt` pointing at second mock server without restarting/modifying Shared.
+    save_provider_profile(&pdir, "alt", &build_profile_env_lines("openai_compat", Some("alt-m1"), Some("sk-alt"), Some(alt_base), None).unwrap()).unwrap();
+    assert_eq!(say("turn2", Some("alt@low")).unwrap()["reply"], "ALT_OK");
+    assert_eq!(alt_hits.lock().unwrap().last(), Some(&("alt-m1".into(), Some("low".into()), true)));
+
+    // Hot-update `alt` on disk to a different model & default effort; next turn picks it up immediately.
+    save_provider_profile(&pdir, "alt", &build_profile_env_lines("openai_compat", Some("alt-m2"), Some("sk-alt"), Some(alt_base), Some("high")).unwrap()).unwrap();
+    assert_eq!(say("turn3", Some("alt")).unwrap()["reply"], "ALT_OK");
+    assert_eq!(alt_hits.lock().unwrap().last(), Some(&("alt-m2".into(), Some("high".into()), true)));
+
+    // Remove `alt` from disk: `model: Some("alt")` falls back cleanly to base provider; invalid effort errors.
+    assert!(remove_provider_profile(&pdir, "alt").unwrap());
+    assert_eq!(say("turn4", Some("alt")).unwrap()["reply"], "BASE_OK");
+    assert_eq!(base_hits.lock().unwrap().last(), Some(&("alt".into(), None)));
+    let err = format!("{:#}", say("turn5", Some("alt@turbo")).unwrap_err());
+    assert!(err.contains("unsupported reasoning effort"), "unexpected err: {err}");
+}
+
+#[test]
+fn proactive_telegram_wake_refuses_deleted_profile_with_zero_llm_calls() {
+    use crate::model::{build_profile_env_lines, save_provider_profile};
+    use std::sync::atomic::AtomicUsize;
+
+    let llm_hits = Arc::new(AtomicUsize::new(0));
+    let lh = llm_hits.clone();
+    let llm_url = spawn_mock_http(move |_, _| {
+        lh.fetch_add(1, Ordering::SeqCst);
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": "LEAKED"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}))
+    });
+
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sent2 = sent.clone();
+    let tg_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let tg_port = tg_l.local_addr().unwrap().port();
+    thread::spawn(move || for mut st in tg_l.incoming().flatten() {
+        let s = sent2.clone();
+        thread::spawn(move || {
+            let mut r = BufReader::new(st.try_clone().unwrap());
+            let (mut first, mut l, mut cl) = (String::new(), String::new(), 0usize);
+            let _ = r.read_line(&mut first);
+            while r.read_line(&mut l).unwrap_or(0) > 0 && !l.trim().is_empty() {
+                if let Some((k, v)) = l.trim().split_once(':') { if k.eq_ignore_ascii_case("content-length") { cl = v.trim().parse().unwrap_or(0); } }
+                l.clear();
+            }
+            let mut buf = vec![0u8; cl];
+            let _ = std::io::Read::read_exact(&mut r, &mut buf);
+            if first.contains("/sendMessage") {
+                if let Ok(v) = serde_json::from_slice::<Value>(&buf) { if let Some(t) = v["text"].as_str() { s.lock().unwrap().push(t.to_owned()); } }
+            }
+            let ok = br#"{"ok":true,"result":{"message_id":1}}"#;
+            let _ = st.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", ok.len()).as_bytes());
+            let _ = st.write_all(ok);
+        });
+    });
+
+    let dir = TempDir::new("yh-wake-delprof");
+    let pdir = dir.join("providers");
+    save_provider_profile(&pdir, "alt", &build_profile_env_lines("anthropic", Some("alt-m1"), Some("sk-alt"), None, None).unwrap()).unwrap();
+
+    let mut shared = Shared::new(dir.to_path_buf(), mock_provider(llm_url, "base-m1"), AgentOptions::default(), "tok".into());
+    shared.providers_dir = pdir.clone();
+    let shared = Arc::new(shared);
+    shared.set_telegram_auth(format!("http://127.0.0.1:{tg_port}"), "T".into());
+    shared.set_telegram_target("telegram", 42, 1);
+    shared.set_telegram_model_state(Some("alt".into()), Some("alt".into()));
+
+    // Externally delete `alt.env`, then trigger proactive wake on `telegram`: must make ZERO LLM calls and notify Telegram.
+    fs::remove_file(pdir.join("alt.env")).unwrap();
+    shared.wake_session("telegram", events::Event::new(events::Origin::Internal, "sched", "private scheduled prompt", vec![]), "Wake".into());
+
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 0, "proactive wake must NOT fall back to base LLM after profile deletion");
+    let msgs = sent.lock().unwrap();
+    assert!(msgs.iter().any(|m| m.contains("Profile 'alt' was removed")), "expected removal error on Telegram, got: {msgs:?}");
 }

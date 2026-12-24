@@ -56,7 +56,11 @@ impl Shared {
 
     fn dispatch_proactive_say(self: &Arc<Self>, sid: &str, text: String, workspace: Option<String>, ack_items: Vec<(PathBuf, String)>, err_label: &str) -> bool {
         let tg = self.resolve_telegram_chat(sid);
-        let model = self.is_telegram_session(sid).then(|| self.telegram_model_override.lock().unwrap().clone()).flatten();
+        let (model, prof) = if self.is_telegram_session(sid) { self.telegram_model_override.lock().unwrap().clone() } else { (None, None) };
+        if let Some(p) = prof.filter(|p| !crate::model::has_saved_profile(&self.providers_dir, p)) {
+            self.deliver_proactive_result(sid, tg, Err(anyhow::anyhow!("Profile '{p}' was removed. Use /model default or /model <profile> to switch.")), err_label);
+            return false;
+        }
         let stop_typing = tg.as_ref().map(|(base, tok, cid)| telegram::start_typing(base, tok, *cid));
         let res = run_say_with_acks(self, sid.to_owned(), text, Vec::new(), None, model, None, false, workspace, None, ack_items);
         if let Some(flag) = stop_typing { flag.store(true, Ordering::Relaxed); }
@@ -245,7 +249,7 @@ fn run_say_with_acks(shared: &Shared, session: String, text: String, images: Vec
 fn run_say_registered(shared: &Shared, paths: &SessionPaths, text: String, images: Vec<String>, clean_parent: Option<String>, model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, cancel: Arc<AtomicBool>, initial_acks: Vec<(PathBuf, String)>) -> Result<Value> {
     if fresh { paths.ensure_dirs()?; paths.reset()?; }
     let mut provider = shared.provider.clone();
-    if let Some(m) = model_ov.as_deref().map(str::trim).filter(|s| !s.is_empty()) { provider = provider.resolve_override(m)?; }
+    if let Some(m) = model_ov.as_deref().map(str::trim).filter(|s| !s.is_empty()) { provider = provider.resolve_override_in(m, &shared.providers_dir, session::env_str)?; }
     let mut opts = shared.options.clone();
     if let Some(cap) = max_rounds { opts.max_rounds = cap.clamp(1, agent::MAX_ALLOWED_ROUNDS); }
     let effective_text = if clean_parent.is_some() { format!("[Subagent worker: complete your task directly in bash; do NOT spawn nested `yohaku chat` subagents, and do NOT modify `$YOHAKU_GLOBAL_MEMORY`, `$YOHAKU_MEMORY_DIR`, or `$YOHAKU_SKILLS`—return findings to your parent.]\n{text}") } else { text };

@@ -43,16 +43,23 @@ cp target/release/yohaku ~/.local/bin/yohaku
 
 Every model request carries a stable per-conversation `CommandCode-Session-Id: yohaku-<session>-<id>` header (persisted in `conversation-id.txt`, rotated on `/reset` and `--fresh`, and shared with the Responses `prompt_cache_key`), satisfying the Command Code Provider API session requirement (`/provider/v1`, enforced from 2026-12-23 00:00 UTC) and improving prompt-cache hits on MOAT (`/inference/v1`); other providers ignore it.
 
-Optional model env vars: `YOHAKU_REASONING_EFFORT` (`low`, `medium`, `high`, `max`, `default`), `YOHAKU_CONTEXT_WINDOW`, `YOHAKU_MAX_OUTPUT_TOKENS`, `YOHAKU_NO_STREAM=1`, `YOHAKU_ATIF_PATH`, and optional per-profile `[meter]` pricing (`YOHAKU_PRICE_IN`, `YOHAKU_PRICE_CACHED`, `YOHAKU_PRICE_OUT`, `YOHAKU_LONG_CTX_THRESHOLD`, `YOHAKU_LONG_CTX_MULT`).
+Optional model env vars: `YOHAKU_REASONING_EFFORT` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `default` — maps to Anthropic extended thinking `budget_tokens` on `anthropic_compat`, and automatically retries without effort if a model rejects reasoning/thinking), `YOHAKU_CONTEXT_WINDOW`, `YOHAKU_MAX_OUTPUT_TOKENS`, `YOHAKU_NO_STREAM=1`, `YOHAKU_ATIF_PATH`, and optional per-profile `[meter]` pricing (`YOHAKU_PRICE_IN`, `YOHAKU_PRICE_CACHED`, `YOHAKU_PRICE_OUT`, `YOHAKU_LONG_CTX_THRESHOLD`, `YOHAKU_LONG_CTX_MULT`).
 
-**Multi-provider profiles & live switching:** store additional `.env` files in `~/.config/yohaku/providers/<name>.env`, then switch per-run or live in Telegram:
+**Multi-provider profiles & live switching:** add named provider profiles (1–64 chars, starting with a letter or digit) in `~/.config/yohaku/providers/<name>.env` (`0700` dirs, `0600` files) via `yohaku model add` (or `/model add` inside CLI chat), then switch mid-conversation without restarting. If an active saved profile is deleted externally, Yohaku refuses to send prompts rather than silently falling back to the base provider:
 
 ```sh
-yohaku chat --model <model[@effort]>                  # Override model / reasoning effort
-yohaku chat --model <profile>[:<model>][@<effort>]     # Switch provider profile (and optional model/effort)
+yohaku model [list|ls]                                   # Show active model & saved provider profiles
+yohaku model add [name]                                  # Interactive wizard (OpenAI, Anthropic, Gemini, Ollama/vLLM, Codex, OpenRouter)
+yohaku model add ollama --protocol ollama --model llama3 # Scripted creation (--protocol, --model, --url, --effort, --api-key-stdin)
+yohaku model rm <name>                                   # Remove a saved provider profile (aliases: remove, delete)
+yohaku chat --model <model[@effort]>                     # Override model / reasoning effort for a run
+yohaku chat --model <profile>[:<model>][@<effort>]       # Switch provider profile (and optional model/effort)
 ```
 
-In Telegram: `/model` (show active), `/model <provider[:model]> [effort]`, `/model @<effort>`, `/model default`.
+Live in **CLI chat** and **Telegram** (keeps the same conversation history across providers):
+- `/model` or `/model list` (`ls`) — show active model & saved profiles
+- `/model <profile|model> [effort]` · `/model @<effort>` · `/model default[:<model>]`
+- CLI chat also supports `/model add [name]` and `/model rm <name>` in-place.
 
 ## Signed-In Browser & Isolated Profiles
 
@@ -125,7 +132,7 @@ Useful env overrides: `YOHAKU_MAX_ROUNDS` (default `1000`, clamped `1`–`10000`
 
 ## Telegram Commands
 
-`/start`, `/help`, `/model [provider[:model] [effort]|@effort|default]`, `/new [name]`, `/use <name>`, `/sessions`, `/memory`, `/consolidate`, `/skills`, `/schedules`, `/secrets`, `/handoff <secret NAME | browser>`, `/reset`, `/stop [session|all]`, `/meter`, `/cdp`
+`/start`, `/help`, `/model [profile|model [effort]|@effort|default]`, `/new [name]`, `/use <name>`, `/sessions`, `/memory`, `/consolidate`, `/skills`, `/schedules`, `/secrets`, `/handoff <secret NAME | browser>`, `/reset`, `/stop [session|all]`, `/meter`, `/cdp`
 
 Distinct Telegram sessions run concurrently without blocking slash commands, and attachments are saved directly into `$YOHAKU_INBOX`.
 
