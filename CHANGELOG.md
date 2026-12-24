@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.4
+
+Live CLI `/model` switching, interactive & scripted `yohaku model` provider profile management, Anthropic extended thinking effort, REPL turn-error survival, and strict cross-provider credential isolation (`4,982` total / `4,571` non-empty prod LOC, `≤ 343` prod LOC/file, `111` tests, `0` new dependencies).
+
+- **Live CLI `/model` & `yohaku model` profile management (`src/main.rs`, `src/setup.rs`, `src/model/profiles.rs`, `src/telegram/mod.rs`, `docs/reference.md`)**:
+  - Added `yohaku model` (`list`/`ls`), `yohaku model add [name]` (interactive wizard for OpenAI, Anthropic, Gemini, Local/Ollama/vLLM/llama.cpp/LiteLLM, Codex, and OpenRouter, plus scripted `--protocol`, `--model`, `--url`, `--effort`, `--api-key-stdin`), and `yohaku model rm <name>` (`remove`/`delete`), writing `0700` config/profile dirs and `0600` profile `.env` files.
+  - Brought live mid-conversation `/model` switching to the terminal REPL (local & daemon modes) with `/model [list|ls]`, `/model <profile|model> [effort]`, `/model @<effort>`, `/model default [effort]`, `/model add [name]`, and `/model rm <name>`, sharing O(1) profile lookup and canonicalized switching with Telegram (`/model list`/`ls` parity, lock-free profile listing, resolved `--model` startup banners, and daemon `Ping` protocol/effort metadata).
+  - Hardened interactive wizards with upfront profile-name validation (1–64 chars, alphanumeric start, reserved-name checks), immediate provider-choice and Base URL validation, and clean Ctrl-D/EOF aborts at every prompt (including hidden secret prompts) without writing partial `.env` files.
+- **Anthropic extended thinking, effort fallback, & REPL resilience (`src/model/mod.rs`, `src/main.rs`)**:
+  - Wired `YOHAKU_REASONING_EFFORT` / `@<effort>` (`none|minimal|low|medium|high|xhigh|max|default`) into Anthropic `/v1/messages` as `thinking: {"type": "enabled", "budget_tokens": ...}` with automatic `max_tokens` headroom, and added automatic single retry without effort when a model returns an unsupported-reasoning HTTP 400/422.
+  - Hardened the interactive `yohaku chat` REPL to survive per-turn API/network errors and clear TTY progress lines cleanly (while preserving non-zero exit in `-p` one-shot mode).
+- **Credential-routing security, deleted-profile privacy guards, & diagnostics (`src/model/`, `src/daemon/`, `src/telegram/`, `src/setup.rs`)**:
+  - Replaced substring URL checks with exact `url::Url::parse` host matching (`api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, `chatgpt.com/backend-api/codex`), gated host `*_API_KEY` fallbacks strictly to official provider hosts (zero leakage into local/third-party endpoints), and enforced fail-fast on keyless `openai_compat` targeting `api.openai.com` or `--url` passed to fixed-endpoint protocols (`gemini`/`codex`).
+  - Added fail-closed deleted-profile guards across CLI REPL, interactive Telegram, and proactive scheduled/event Telegram wakes so externally removing an active profile never silently falls back to the cloud base provider.
+  - Surfaced corrupt UTF-8, empty, bad-protocol, invalid-effort, keyless `openai_compat`, and dangling-symlink `.env` profiles in `yohaku model`, `yohaku doctor`, and profile resolution (blocking dangling-symlink fallthrough).
+
 ## 0.5.3
 
 Autonomous round budget, role-neutral soft checkpoints, graceful execution-disabled wrap-up, late-steer ownership hardening, compat SSE terminal validation, and background memory consolidation fixes (`79` tests, `0` system prompt additions).
