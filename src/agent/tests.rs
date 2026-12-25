@@ -708,3 +708,22 @@ fn parallel_calls_warnings_rollback_cancel_overflow_and_truncation_exhaustion() 
         assert_eq!(ts["state"], "failed");
     }
 }
+
+#[test]
+fn strips_images_on_generic_400_invalid_request_error() {
+    let dir = TempDir::new("yh-gen400-img");
+    let paths = SessionPaths::from_root(&dir, "img-400");
+    paths.ensure_dirs().unwrap();
+    let img_url = "data:image/png;base64,iVBORw0KGgo=";
+    paths.save_history(&[json!({"role": "user", "content": "look", "images": [img_url]})]).unwrap();
+    let url = spawn_mock_http(|_, req| {
+        if serde_json::to_string(&req).unwrap().contains("image_url") {
+            (400, json!({"error": {"message": "The provider rejected this request (type: invalid_request_error, param: messages).", "type": "invalid_request_error"}}))
+        } else {
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": "RECOVERED_NO_IMAGES"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}}))
+        }
+    });
+    let out = run_turn(&ModelClient::new(mock_provider(url, "mock")).unwrap(), &paths, &AgentOptions::default(), "are you having issues?", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(out.reply, "RECOVERED_NO_IMAGES");
+    assert!(paths.load_history().unwrap().iter().all(|m| m.get("images").is_none()));
+}

@@ -321,6 +321,10 @@ fn call_with_recovery(
                         overflow_trims += 1; state.edited_pending = false; state.reasoning.clear(); state.last_good = state.history.clone();
                         paths.save_history(&state.history)?; paths.save_meter(&state.meter)?; continue;
                     }
+                    if stripped_imgs < 2 && api_err.is_transcript_rejection() {
+                        let removed = if stripped_imgs == 0 { model::strip_latest_images_from_history(&mut state.history) } else { model::strip_images_from_history(&mut state.history) };
+                        if removed > 0 { stripped_imgs += 1; paths.save_history(&state.history)?; continue; }
+                    }
                 }
                 return Err(err);
             }

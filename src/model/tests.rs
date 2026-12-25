@@ -868,3 +868,15 @@ fn hardens_profile_names_and_handles_dangling_and_valid_symlinks() {
         assert!(!list_provider_profiles_in(&pdir).iter().any(|n| n == "dangling"));
     }
 }
+
+#[test]
+fn image_detection_requires_valid_magic_bytes_and_rejects_empty_files() {
+    assert_eq!(detect_image_mime_ext(&[], "empty.png", "image/png"), None);
+    assert_eq!(detect_image_mime_ext(b"<html>404</html>", "fake.png", "image/png"), None);
+    assert_eq!(detect_image_mime_ext(b"not-a-jpg", "fake.jpg", "image/jpeg"), None);
+    assert_eq!(encode_image_bytes(&[], "zero.png", ""), None);
+    assert_eq!(detect_image_mime_ext(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a], "x.bin", ""), Some(("image/png", "png")));
+    assert_eq!(detect_image_mime_ext(&[0xff, 0xd8, 0xff, 0xe0], "x.bin", ""), Some(("image/jpeg", "jpg")));
+    assert_eq!(detect_image_mime_ext(b"GIF89a...", "x.bin", ""), Some(("image/gif", "gif")));
+    assert_eq!(detect_image_mime_ext(b"RIFF\x00\x00\x00\x00WEBP", "x.bin", ""), Some(("image/webp", "webp")));
+}

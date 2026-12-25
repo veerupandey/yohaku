@@ -138,14 +138,11 @@ pub(super) fn resolve_images_for_request<'a>(history: &'a [Value], workspace: Op
     }).collect())
 }
 
-pub fn detect_image_mime_ext(bytes: &[u8], name: &str, mime_hint: &str) -> Option<(&'static str, &'static str)> {
-    let lower = name.to_ascii_lowercase();
+pub fn detect_image_mime_ext(bytes: &[u8], _name: &str, _mime_hint: &str) -> Option<(&'static str, &'static str)> {
     if bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47]) { Some(("image/png", "png")) }
     else if bytes.starts_with(&[0xff, 0xd8, 0xff]) { Some(("image/jpeg", "jpg")) }
-    else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") || mime_hint.eq_ignore_ascii_case("image/gif") || lower.ends_with(".gif") { Some(("image/gif", "gif")) }
-    else if (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP") || mime_hint.eq_ignore_ascii_case("image/webp") || lower.ends_with(".webp") { Some(("image/webp", "webp")) }
-    else if lower.ends_with(".png") { Some(("image/png", "png")) }
-    else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { Some(("image/jpeg", "jpg")) }
+    else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { Some(("image/gif", "gif")) }
+    else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" { Some(("image/webp", "webp")) }
     else { None }
 }
 
