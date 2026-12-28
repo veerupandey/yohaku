@@ -191,6 +191,18 @@ impl ProviderConfig {
     pub fn resolve_override_in(&self, spec: &str, dir: &Path, fallback: impl Fn(&str) -> Option<String>) -> Result<Self> {
         apply_override(spec, dir, &fallback, |t| Ok(match t { Some(m) => Self { model: m.into(), ..self.clone() }, None => self.clone() }))
     }
+    /// Strict saved-profile resolver for automatic routing: NEVER falls back to treating a missing profile name
+    /// as a model override on the incumbent provider endpoint.
+    pub fn resolve_saved_profile_strict(spec: &str, dir: &Path, fallback: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let (target, effort_ov) = split_model_spec(spec)?;
+        ensure!(!target.is_empty(), "routing profile name cannot be empty");
+        let mut cfg = load_profile_cfg(target, dir, &fallback)
+            .with_context(|| format!("saved routing profile '{target}' not found in {}", dir.display()))??;
+        let parsed_url = url::Url::parse(&cfg.url).with_context(|| format!("invalid endpoint URL in routing profile '{target}'"))?;
+        ensure!(matches!(parsed_url.scheme(), "http" | "https") && parsed_url.host_str().is_some_and(|h| !h.is_empty()), "invalid endpoint URL host in routing profile '{target}'");
+        if let Some(e) = effort_ov { cfg.effort = (e != "default").then(|| e.to_owned()); }
+        Ok(cfg)
+    }
 }
 
 pub fn list_provider_profiles() -> Vec<String> { list_provider_profiles_in(&providers_dir()) }

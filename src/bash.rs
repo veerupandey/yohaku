@@ -22,9 +22,10 @@ pub struct BashResult {
     #[serde(skip_serializing_if = "Option::is_none")] pub stdout_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")] pub stderr_path: Option<String>,
     pub stdout_bytes: usize, pub stderr_bytes: usize,
+    #[serde(skip)] pub bg_process_alive: bool,
 }
 impl BashResult {
-    fn cancelled(duration_ms: u64) -> Self { Self { exit_code: -1, timed_out: false, cancelled: true, duration_ms, output: String::new(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: 0, stderr_bytes: 0 } }
+    fn cancelled(duration_ms: u64) -> Self { Self { exit_code: -1, timed_out: false, cancelled: true, duration_ms, output: String::new(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: 0, stderr_bytes: 0, bg_process_alive: false } }
 }
 
 struct StreamSink {
@@ -181,6 +182,10 @@ pub fn run_call_in_turn(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, 
         }
         thread::sleep(Duration::from_millis(if start.elapsed() < Duration::from_millis(50) { 2 } else { 15 }));
     };
+    #[cfg(unix)]
+    let bg_process_alive = !timed_out && !was_cancelled && unsafe { libc::kill(-(pid as i32), 0) == 0 };
+    #[cfg(not(unix))]
+    let bg_process_alive = false;
     for h in [out_r, err_r].into_iter().flatten() { let t0 = Instant::now(); while !h.is_finished() && t0.elapsed() < Duration::from_millis(300) { thread::sleep(Duration::from_millis(2)); } }
 
     let (stdout_bytes, stdout_written, stdout_preview) = finalize_sink(&out_sink, &stdout_file);
@@ -200,7 +205,7 @@ pub fn run_call_in_turn(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, 
     let duration_ms = start.elapsed().as_millis() as u64;
     let _ = write_json(&run_dir.join("meta.json"), &json!({"turn_id": turn_id, "call_id": call_id, "exit_code": exit_code, "timed_out": timed_out, "cancelled": was_cancelled, "duration_ms": duration_ms, "stdout_bytes": stdout_bytes, "stdout_persisted_bytes": stdout_written, "stderr_bytes": stderr_bytes, "stderr_persisted_bytes": stderr_written, "stdout_path": stdout_path, "stderr_path": stderr_path, "completed_at_ms": now_ms()}), true);
     prune_old_runs(&paths.runs, env_parse("YOHAKU_MAX_RUN_DIRS", DEFAULT_MAX_RUN_DIRS));
-    Ok(BashResult { exit_code, timed_out, cancelled: was_cancelled, duration_ms, output, truncated_log, stdout_path: truncated.then_some(stdout_path).flatten(), stderr_path: truncated.then_some(stderr_path).flatten(), stdout_bytes, stderr_bytes })
+    Ok(BashResult { exit_code, timed_out, cancelled: was_cancelled, duration_ms, output, truncated_log, stdout_path: truncated.then_some(stdout_path).flatten(), stderr_path: truncated.then_some(stderr_path).flatten(), stdout_bytes, stderr_bytes, bg_process_alive })
 }
 
 fn finalize_sink(sink: &Mutex<StreamSink>, path: &Path) -> (usize, usize, String) {

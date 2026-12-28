@@ -6,6 +6,21 @@ use std::{borrow::Cow, collections::{BTreeMap, HashMap}, fs, io::BufRead, path::
 
 pub const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
+fn sse_api_error(val: &Value) -> anyhow::Error {
+    let body = val.to_string();
+    let lo = body.to_ascii_lowercase();
+    let has = |keys: &[&str]| keys.iter().any(|k| lo.contains(k));
+    let status = val["status"].as_u64().or_else(|| val["code"].as_u64()).filter(|&c| (400..=599).contains(&c)).map(|c| c as u16).unwrap_or_else(|| {
+        if has(super::CONTEXT_HINTS) || lo.contains("invalid_request") { 400 }
+        else if has(super::POLICY_HINTS) { 403 }
+        else if has(super::RATE_LIMIT_HINTS) || lo.contains("resource_exhausted") { 429 }
+        else if has(super::QUOTA_HINTS) { 402 }
+        else if ["invalid_api_key", "unauthorized", "authentication"].iter().any(|k| lo.contains(k)) { 401 }
+        else { 502 }
+    });
+    super::ModelApiError { status, body, retry_after_s: None }.into()
+}
+
 pub(super) fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
     let (mut line, mut content, mut reasoning_content, mut saw_done) = (String::new(), String::new(), String::new(), false);
     let (mut role, mut finish_reason, mut usage) = (String::from("assistant"), None::<String>, None::<Value>);
@@ -17,7 +32,7 @@ pub(super) fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
         let Some(payload) = line.trim().strip_prefix("data:").map(str::trim) else { continue };
         if payload == "[DONE]" { saw_done = true; break; }
         let Ok(chunk) = serde_json::from_str::<Value>(payload) else { continue };
-        if !chunk["error"].is_null() { bail!("compat stream error: {}", chunk["error"]); }
+        if !chunk["error"].is_null() { return Err(sse_api_error(&chunk["error"])); }
         if !chunk["usage"].is_null() { usage = Some(chunk["usage"].clone()); }
         let Some(c0) = chunk["choices"].as_array().and_then(|a| a.first()) else { continue };
         if let Some(fr) = c0["finish_reason"].as_str().filter(|s| !s.is_empty()) { finish_reason = Some(fr.to_owned()); }
@@ -62,8 +77,8 @@ pub(super) fn assemble_responses_sse<R: BufRead>(mut reader: R) -> Result<Value>
         let Ok(ev) = serde_json::from_str::<Value>(payload) else { continue };
         match ev["type"].as_str() {
             Some("response.completed" | "response.incomplete") if !ev["response"].is_null() => return Ok(ev["response"].clone()),
-            Some("response.failed") => bail!("responses stream failed: {}", ev["response"]["error"]),
-            Some("error") => bail!("responses stream error: {}", ev.get("error").filter(|v| !v.is_null()).unwrap_or(&ev)),
+            Some("response.failed") => return Err(sse_api_error(&ev["response"]["error"])),
+            Some("error") => return Err(sse_api_error(ev.get("error").filter(|v| !v.is_null()).unwrap_or(&ev))),
             _ => {}
         }
     }
@@ -73,7 +88,7 @@ pub(super) fn assemble_responses_sse<R: BufRead>(mut reader: R) -> Result<Value>
 pub(super) fn parse_max_output_tokens(raw: Option<&str>) -> Option<u64> { raw.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0) }
 pub(super) fn max_output_tokens() -> Option<u64> { parse_max_output_tokens(env_str("YOHAKU_MAX_OUTPUT_TOKENS").as_deref()) }
 pub(super) fn bash_schema() -> Value { json!({"type": "object", "properties": {"command": {"type": "string"}, "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600}}, "required": ["command"], "additionalProperties": false}) }
-pub(super) fn str_or_uuid(v: &Value) -> String { v.as_str().map_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple()), str::to_owned) }
+pub(super) fn str_or_uuid(v: &Value) -> String { v.as_str().filter(|s| !s.is_empty()).map_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple()), str::to_owned) }
 pub(super) fn parse_json_str(s: Option<&str>) -> Value { s.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_else(|| json!({})) }
 
 fn strip_images(history: &mut [Value], only_latest: bool) -> usize {

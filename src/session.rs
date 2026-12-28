@@ -32,6 +32,11 @@ impl SessionPaths {
     pub fn last_turn_path(&self) -> PathBuf { self.session_dir.join("last-turn.json") }
     pub fn turn_state_path(&self) -> PathBuf { self.session_dir.join("turn-state.json") }
     pub fn conversation_id_path(&self) -> PathBuf { self.session_dir.join("conversation-id.txt") }
+    pub fn provenance_path(&self) -> PathBuf { self.session_dir.join("provenance.json") }
+    pub fn control_path(&self) -> PathBuf { self.session_dir.join("control.json") }
+    pub fn rewind_journal_path(&self) -> PathBuf { self.session_dir.join("rewind-journal.json") }
+    pub fn lock_path(&self) -> PathBuf { self.session_dir.join(".session.lock") }
+    pub fn is_session_owned_workspace(&self) -> bool { self.workspace == self.session_dir.join("workspace") }
 
     pub fn conversation_id(&self) -> String {
         fs::read_to_string(self.conversation_id_path()).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| self.rotate_conversation_id())
@@ -82,6 +87,9 @@ impl SessionPaths {
         write_atomic(&self.memory, b"", false)?;
         let _ = fs::remove_file(self.turn_state_path());
         let _ = fs::remove_file(self.last_turn_path());
+        let _ = fs::remove_file(self.provenance_path());
+        let _ = fs::remove_file(self.control_path());
+        let _ = fs::remove_file(self.rewind_journal_path());
         self.rotate_conversation_id();
         crate::memory::clear_session_cursor(&self.root, &self.session_id);
         self.save_meter(&Meter::default())
@@ -90,28 +98,83 @@ impl SessionPaths {
 
 #[derive(Debug, Clone, Default)]
 pub struct Pricing {
-    pub input_per_m: Option<f64>, pub cached_per_m: Option<f64>, pub output_per_m: Option<f64>,
+    pub input_per_m: Option<f64>, pub cache_write_per_m: Option<f64>, pub cached_per_m: Option<f64>, pub output_per_m: Option<f64>,
     pub long_ctx_threshold: Option<u64>, pub long_ctx_mult: Option<f64>,
 }
-impl Pricing { pub fn is_configured(&self) -> bool { self.input_per_m.is_some() || self.output_per_m.is_some() } }
+impl Pricing {
+    pub fn from_env() -> Self { Self::from_lookup(env_str) }
+
+    pub fn from_lookup(env: impl Fn(&str) -> Option<String>) -> Self {
+        let parse_u64 = |k: &str| env(k).and_then(|s| s.trim().parse::<u64>().ok());
+        let parse_f64 = |k: &str| env(k).and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0);
+        Self {
+            input_per_m: parse_f64("YOHAKU_PRICE_IN"),
+            cache_write_per_m: parse_f64("YOHAKU_PRICE_CACHE_WRITE"),
+            cached_per_m: parse_f64("YOHAKU_PRICE_CACHED"),
+            output_per_m: parse_f64("YOHAKU_PRICE_OUT"),
+            long_ctx_threshold: parse_u64("YOHAKU_LONG_CTX_THRESHOLD"),
+            long_ctx_mult: parse_f64("YOHAKU_LONG_CTX_MULT"),
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.input_per_m.is_some() || self.cache_write_per_m.is_some() || self.cached_per_m.is_some() || self.output_per_m.is_some()
+    }
+
+    /// KV-cache write-to-read asymmetry ratio alpha = c_write / c_cache, clamped to [1.0, 1000.0].
+    pub fn asymmetry_alpha(&self, is_anthropic: bool) -> f64 {
+        let in_rate = self.input_per_m.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0).max(1e-9);
+        let write_rate = self.cache_write_per_m.filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(if is_anthropic { in_rate * 1.25 } else { in_rate });
+        let cached_rate = self.cached_per_m.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(in_rate * 0.10).max(1e-9);
+        let ratio = write_rate / cached_rate;
+        if ratio.is_finite() { ratio.clamp(1.0, 1000.0) } else { 1000.0 }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Meter {
     pub turns: u64, pub model_calls: u64, pub tool_calls: u64, pub input_tokens: u64, pub cached_tokens: u64,
+    #[serde(default)] pub cache_write_tokens: u64,
     pub output_tokens: u64, pub last_context_tokens: u64, pub elapsed_ms: u64, pub estimated_cost_usd: f64,
     #[serde(default)] pub context_edits: u64, #[serde(default)] pub compactions: u64,
 }
 
 impl Meter {
-    pub fn record_model_call(&mut self, input: u64, cached: u64, output: u64, duration_ms: u64) { self.record_model_call_priced(input, cached, output, duration_ms, None); }
+    pub fn record_model_call(&mut self, input: u64, cached: u64, output: u64, duration_ms: u64) { self.record_model_call_for_protocol(input, 0, cached, output, duration_ms, None, false); }
 
     pub fn record_model_call_priced(&mut self, input: u64, cached: u64, output: u64, duration_ms: u64, pricing: Option<&Pricing>) {
-        self.model_calls += 1; self.input_tokens += input; self.cached_tokens += cached;
-        self.output_tokens += output; if input > 0 { self.last_context_tokens = input; } self.elapsed_ms += duration_ms;
+        self.record_model_call_for_protocol(input, 0, cached, output, duration_ms, pricing, false);
+    }
+
+    pub fn record_model_call_full(&mut self, input: u64, cache_write: u64, cached: u64, output: u64, duration_ms: u64, pricing: Option<&Pricing>) {
+        self.record_model_call_for_protocol(input, cache_write, cached, output, duration_ms, pricing, cache_write > 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_model_call_for_protocol(&mut self, input: u64, cache_write: u64, cached: u64, output: u64, duration_ms: u64, pricing: Option<&Pricing>, is_anthropic: bool) {
+        self.model_calls = self.model_calls.saturating_add(1);
+        self.input_tokens = self.input_tokens.saturating_add(input);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(cache_write);
+        self.cached_tokens = self.cached_tokens.saturating_add(cached);
+        self.output_tokens = self.output_tokens.saturating_add(output);
+        if input > 0 { self.last_context_tokens = input; }
+        self.elapsed_ms = self.elapsed_ms.saturating_add(duration_ms);
         if let Some(p) = pricing.filter(|p| p.is_configured()) {
-            let mult = match (p.long_ctx_threshold, p.long_ctx_mult) { (Some(th), Some(m)) if input > th && m > 0.0 => m, _ => 1.0 };
+            let mult = match (p.long_ctx_threshold, p.long_ctx_mult) { (Some(th), Some(m)) if input > th && m.is_finite() && m > 0.0 => m, _ => 1.0 };
             let (in_rate, out_rate) = (p.input_per_m.unwrap_or(0.0), p.output_per_m.unwrap_or(0.0));
-            self.estimated_cost_usd += (input.saturating_sub(cached) as f64 * in_rate * mult + cached as f64 * p.cached_per_m.unwrap_or(in_rate) * mult + output as f64 * out_rate) / 1_000_000.0;
+            let cw_rate = p.cache_write_per_m.unwrap_or(if is_anthropic { in_rate * 1.25 } else { in_rate });
+            let cached_rate = p.cached_per_m.unwrap_or(if is_anthropic { in_rate * 0.10 } else { in_rate });
+            let uncached_plain = input.saturating_sub(cached).saturating_sub(cache_write);
+            let delta = (
+                uncached_plain as f64 * in_rate * mult
+                + cache_write as f64 * cw_rate * mult
+                + cached as f64 * cached_rate * mult
+                + output as f64 * out_rate
+            ) / 1_000_000.0;
+            if delta.is_finite() && delta >= 0.0 && (self.estimated_cost_usd + delta).is_finite() {
+                self.estimated_cost_usd += delta;
+            }
         }
     }
 
@@ -120,8 +183,9 @@ impl Meter {
     pub fn summary_line_with_window(&self, window: u64, msg_count: usize) -> String {
         let ctx = if window > 0 { format!("ctx={}k/{}k({}%)", self.last_context_tokens / 1000, window / 1000, ((self.last_context_tokens as f64 / window as f64) * 100.0).round() as u64) } else { format!("ctx_tok={}", self.last_context_tokens) };
         let msgs = if msg_count > 0 { format!(" msgs={msg_count}") } else { String::new() };
+        let cw = if self.cache_write_tokens > 0 { format!(" cw={}", self.cache_write_tokens) } else { String::new() };
         let cost = if self.estimated_cost_usd > 0.0 { format!(" est_cost=${:.4}", self.estimated_cost_usd) } else { String::new() };
-        let mut s = format!("turns={} calls={} tools={} {ctx}{msgs} total_in={} cached={} out={} wall={:.1}s{cost}", self.turns, self.model_calls, self.tool_calls, self.input_tokens, self.cached_tokens, self.output_tokens, self.elapsed_ms as f64 / 1000.0);
+        let mut s = format!("turns={} calls={} tools={} {ctx}{msgs} total_in={} cached={}{cw} out={} wall={:.1}s{cost}", self.turns, self.model_calls, self.tool_calls, self.input_tokens, self.cached_tokens, self.output_tokens, self.elapsed_ms as f64 / 1000.0);
         if self.context_edits > 0 { s.push_str(&format!(" edits={}", self.context_edits)); }
         if self.compactions > 0 { s.push_str(&format!(" compacts={}", self.compactions)); }
         s
@@ -185,8 +249,11 @@ pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, 
 pub fn random_token() -> String { format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()) }
 
 pub fn write_json<T: Serialize + ?Sized>(path: &Path, val: &T, private: bool) -> Result<()> { write_atomic(path, &serde_json::to_vec_pretty(val)?, private) }
+pub fn write_json_durable<T: Serialize + ?Sized>(path: &Path, val: &T, private: bool) -> Result<()> { write_atomic_inner(path, &serde_json::to_vec_pretty(val)?, private, true) }
 
-pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> { write_atomic_inner(path, bytes, private, false) }
+
+fn write_atomic_inner(path: &Path, bytes: &[u8], private: bool, sync: bool) -> Result<()> {
     use std::io::Write;
     let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
     let mut opts = fs::OpenOptions::new();
@@ -195,8 +262,22 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     if private { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
     #[cfg(not(unix))]
     let _ = private;
-    let res = opts.open(&tmp).and_then(|mut f| f.write_all(bytes).and_then(|()| f.flush())).and_then(|()| fs::rename(&tmp, path));
+    let res = opts.open(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.flush()).and_then(|()| if sync { f.sync_all() } else { Ok(()) }))
+        .and_then(|()| fs::rename(&tmp, path));
     if let Err(err) = res { let _ = fs::remove_file(&tmp); return Err(err).with_context(|| format!("atomic write {}", path.display())); }
+    if sync { sync_parent_dir(path)?; }
+    Ok(())
+}
+
+pub(crate) fn sync_parent_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let f = fs::File::open(dir).with_context(|| format!("open dir {}", dir.display()))?;
+        f.sync_all().with_context(|| format!("sync dir {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -243,7 +324,7 @@ mod tests {
         let s0 = plain.summary_line_with_window(200_000, 12);
         assert!(s0.contains("ctx=100k/200k(50%)") && s0.contains("msgs=12") && !s0.contains("est_cost="));
 
-        let pricing = Pricing { input_per_m: Some(2.5), cached_per_m: Some(0.25), output_per_m: Some(10.0), long_ctx_threshold: Some(272_000), long_ctx_mult: Some(2.0) };
+        let pricing = Pricing { input_per_m: Some(2.5), cache_write_per_m: None, cached_per_m: Some(0.25), output_per_m: Some(10.0), long_ctx_threshold: Some(272_000), long_ctx_mult: Some(2.0) };
         let mut m = Meter::default();
         m.record_model_call_priced(100_000, 0, 0, 100, Some(&pricing));
         assert!((m.estimated_cost_usd - 0.25).abs() < 1e-6);

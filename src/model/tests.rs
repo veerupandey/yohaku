@@ -65,6 +65,12 @@ fn assembles_compat_sse_stream() {
 
     assert!(assemble_compat_sse(std::io::Cursor::new("data: [DONE]\n")).is_err());
     assert!(assemble_compat_sse(std::io::Cursor::new("data: {\"error\":{\"message\":\"upstream drop\"}}\n\ndata: [DONE]\n")).is_err());
+    let sse_ctx = assemble_compat_sse(std::io::Cursor::new("data: {\"error\":{\"message\":\"context budget exhausted\"}}\n\n")).unwrap_err().downcast::<super::ModelApiError>().unwrap();
+    assert!(sse_ctx.status == 400 && sse_ctx.is_context_overflow() && !sse_ctx.is_failover_eligible());
+    let sse_pol = assemble_compat_sse(std::io::Cursor::new("data: {\"error\":{\"message\":\"Blocked by content filter\"}}\n\n")).unwrap_err().downcast::<super::ModelApiError>().unwrap();
+    assert!(sse_pol.status == 403 && sse_pol.is_policy_rejection() && !sse_pol.is_failover_eligible());
+    let sse_rl = assemble_compat_sse(std::io::Cursor::new("data: {\"error\":{\"message\":\"RESOURCE_EXHAUSTED: Quota exceeded for requests per minute\"}}\n\n")).unwrap_err().downcast::<super::ModelApiError>().unwrap();
+    assert!(sse_rl.status == 429 && sse_rl.is_rate_limited() && !sse_rl.is_quota_exhausted());
     let len_only = assemble_compat_sse(std::io::Cursor::new("data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n")).unwrap();
     assert_eq!(len_only["choices"][0]["finish_reason"], "length");
 
@@ -94,8 +100,13 @@ fn assembles_responses_sse_stream() {
     let incomplete = "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"output\":[]}}\n\n";
     assert_eq!(assemble_responses_sse(std::io::Cursor::new(incomplete)).unwrap()["status"], "incomplete");
 
-    let failed = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\n\n";
-    assert!(assemble_responses_sse(std::io::Cursor::new(failed)).is_err());
+    let failed = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"billing_not_active\"}}}\n\n";
+    let resp_q = assemble_responses_sse(std::io::Cursor::new(failed)).unwrap_err().downcast::<super::ModelApiError>().unwrap();
+    assert!(resp_q.status == 402 && resp_q.is_quota_exhausted() && resp_q.is_failover_eligible());
+    for msg in ["spending_limit", "plan_limit", "insufficient_quota"] {
+        let e = assemble_compat_sse(std::io::Cursor::new(format!("data: {{\"error\":{{\"message\":\"{msg}\"}}}}\n\n"))).unwrap_err().downcast::<super::ModelApiError>().unwrap();
+        assert!(e.status == 402 && e.is_quota_exhausted());
+    }
 
     let truncated = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
     assert!(assemble_responses_sse(std::io::Cursor::new(truncated)).is_err());
@@ -879,4 +890,31 @@ fn image_detection_requires_valid_magic_bytes_and_rejects_empty_files() {
     assert_eq!(detect_image_mime_ext(&[0xff, 0xd8, 0xff, 0xe0], "x.bin", ""), Some(("image/jpeg", "jpg")));
     assert_eq!(detect_image_mime_ext(b"GIF89a...", "x.bin", ""), Some(("image/gif", "gif")));
     assert_eq!(detect_image_mime_ext(b"RIFF\x00\x00\x00\x00WEBP", "x.bin", ""), Some(("image/webp", "webp")));
+}
+
+#[test]
+fn anthropic_accounts_for_cache_creation_input_tokens_and_write_pricing() {
+    use super::ModelClient;
+    use crate::{session::{Meter, Pricing}, test_util::spawn_mock_http};
+
+    let url = spawn_mock_http(|_, _| {
+        (200, json!({
+            "content": [{"type": "text", "text": "CACHED_OK"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1_000, "cache_creation_input_tokens": 40_000, "cache_read_input_tokens": 60_000, "output_tokens": 500}
+        }))
+    });
+    let pricing = Pricing { input_per_m: Some(3.0), cache_write_per_m: Some(3.75), cached_per_m: Some(0.30), output_per_m: Some(15.0), long_ctx_threshold: Some(200_000), long_ctx_mult: Some(2.0) };
+    let cfg = ProviderConfig { protocol: Protocol::Anthropic, url, api_key: "sk-ant".into(), model: "claude-test".into(), effort: None, context_window: None, pricing: pricing.clone() };
+    let reply = ModelClient::new(cfg).unwrap().complete_with_workspace("s-cw", "sys", &[json!({"role": "user", "content": "hi"})], None).unwrap();
+    assert_eq!(reply.usage.input_tokens, 101_000);
+    assert_eq!(reply.usage.cache_creation_tokens, 40_000);
+    assert_eq!(reply.usage.cached_tokens, 60_000);
+    assert!((pricing.asymmetry_alpha(true) - 12.5).abs() < 1e-9);
+
+    let mut m = Meter::default();
+    m.record_model_call_full(reply.usage.input_tokens, reply.usage.cache_creation_tokens, reply.usage.cached_tokens, reply.usage.output_tokens, 100, Some(&pricing));
+    // Expected: (1000*3.0 + 40000*3.75 + 60000*0.30 + 500*15.0) / 1e6 = 0.1785
+    assert!((m.estimated_cost_usd - 0.1785).abs() < 1e-9, "got {}", m.estimated_cost_usd);
+    assert_eq!(m.cache_write_tokens, 40_000);
 }

@@ -33,8 +33,8 @@ fn runs_distinct_sessions_concurrently_and_applies_fresh_and_model_override() {
     });
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "default-model"), AgentOptions::default(), "tok".into()));
     let sh1 = shared.clone();
-    let t1 = thread::spawn(move || dispatch(Request::Say { session: "s1".into(), text: "hi 1".into(), images: vec![], parent_session: None, model: Some("fast-model".into()), max_rounds: Some(5), fresh: true, workspace: None, detach: false }, &sh1).unwrap());
-    let t2 = thread::spawn(move || dispatch(Request::Say { session: "s2".into(), text: "hi 2".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false, workspace: None, detach: false }, &shared).unwrap());
+    let t1 = thread::spawn(move || dispatch(Request::Say { session: "s1".into(), text: "hi 1".into(), images: vec![], parent_session: None, model: Some("fast-model".into()), max_rounds: Some(5), fresh: true, workspace: None, detach: false, control: None, route: None, route_mode: None }, &sh1).unwrap());
+    let t2 = thread::spawn(move || dispatch(Request::Say { session: "s2".into(), text: "hi 2".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false, workspace: None, detach: false, control: None, route: None, route_mode: None }, &shared).unwrap());
     assert_eq!(t1.join().unwrap()["reply"], "model=fast-model msgs=2");
     assert_eq!(t2.join().unwrap()["reply"], "model=default-model msgs=2");
 }
@@ -147,7 +147,7 @@ fn mid_turn_steer_is_injected_before_next_model_round() {
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "mock"), AgentOptions::default(), "tok".into()));
     let sh1 = shared.clone();
     let worker = thread::spawn(move || {
-        dispatch(Request::Say { session: "live".into(), text: "audit site".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false, workspace: None, detach: false }, &sh1).unwrap()
+        dispatch(Request::Say { session: "live".into(), text: "audit site".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false, workspace: None, detach: false, control: None, route: None, route_mode: None }, &sh1).unwrap()
     });
 
     for _ in 0..100 { if in_tool.load(Ordering::SeqCst) { break; } thread::sleep(Duration::from_millis(10)); }
@@ -336,7 +336,7 @@ fn detached_turn_survives_eof_propagates_workspace_and_writes_status() {
     assert!(!tail["events"].as_array().unwrap().is_empty());
 
     // Self-targeting --detach must fail cleanly instead of deadlocking.
-    let self_err = spawn_detached_say(&shared, "same".into(), "hi".into(), vec![], Some("same".into()), None, None, false, None);
+    let self_err = spawn_detached_say(&shared, "same".into(), "hi".into(), vec![], Some("same".into()), None, None, false, None, None, None, None);
     assert!(self_err.is_err());
 }
 
@@ -469,8 +469,8 @@ fn concurrent_detached_registration_rejects_duplicate_and_proactive_non_tg_ignor
     let (sh1, sh2) = (shared.clone(), shared.clone());
     let b = Arc::new(std::sync::Barrier::new(2));
     let (b1, b2) = (b.clone(), b.clone());
-    let r1 = thread::spawn(move || { b1.wait(); spawn_detached_say(&sh1, "dup".into(), "a".into(), vec![], None, None, None, false, None) });
-    let r2 = thread::spawn(move || { b2.wait(); spawn_detached_say(&sh2, "dup".into(), "b".into(), vec![], None, None, None, false, None) });
+    let r1 = thread::spawn(move || { b1.wait(); spawn_detached_say(&sh1, "dup".into(), "a".into(), vec![], None, None, None, false, None, None, None, None) });
+    let r2 = thread::spawn(move || { b2.wait(); spawn_detached_say(&sh2, "dup".into(), "b".into(), vec![], None, None, None, false, None, None, None, None) });
     let oks = [r1.join().unwrap().is_ok(), r2.join().unwrap().is_ok()].into_iter().filter(|&x| x).count();
     assert_eq!(oks, 1);
 
@@ -508,7 +508,7 @@ fn late_telegram_steer_during_wrap_up_preserves_first_turn_and_signals_requeue()
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "mock"), AgentOptions::default(), "tok".into()));
     let sh1 = shared.clone();
     let t1 = thread::spawn(move || {
-        dispatch(Request::Say { session: "own".into(), text: "task 1".into(), images: vec![], parent_session: None, model: None, max_rounds: Some(1), fresh: false, workspace: None, detach: false }, &sh1).unwrap()
+        dispatch(Request::Say { session: "own".into(), text: "task 1".into(), images: vec![], parent_session: None, model: None, max_rounds: Some(1), fresh: false, workspace: None, detach: false, control: None, route: None, route_mode: None }, &sh1).unwrap()
     });
     for _ in 0..200 { if wrap_entered.load(Ordering::SeqCst) { break; } thread::sleep(Duration::from_millis(10)); }
     assert!(wrap_entered.load(Ordering::SeqCst));
@@ -549,7 +549,7 @@ fn daemon_hot_reloads_saved_updated_and_removed_provider_profiles() {
     shared.providers_dir = pdir.clone();
 
     let say = |text: &str, model: Option<&str>| {
-        dispatch(Request::Say { session: "hot".into(), text: text.into(), images: vec![], parent_session: None, model: model.map(str::to_owned), max_rounds: Some(2), fresh: false, workspace: None, detach: false }, &shared)
+        dispatch(Request::Say { session: "hot".into(), text: text.into(), images: vec![], parent_session: None, model: model.map(str::to_owned), max_rounds: Some(2), fresh: false, workspace: None, detach: false, control: None, route: None, route_mode: None }, &shared)
     };
 
     // Turn 1: hits base provider before any profile exists on disk.
@@ -630,4 +630,40 @@ fn proactive_telegram_wake_refuses_deleted_profile_with_zero_llm_calls() {
     assert_eq!(llm_hits.load(Ordering::SeqCst), 0, "proactive wake must NOT fall back to base LLM after profile deletion");
     let msgs = sent.lock().unwrap();
     assert!(msgs.iter().any(|m| m.contains("Profile 'alt' was removed")), "expected removal error on Telegram, got: {msgs:?}");
+}
+
+#[test]
+fn daemon_rewind_dry_run_does_not_block_on_active_turn() {
+    let dir = TempDir::new("yh-rw-noblock");
+    let p = SessionPaths::from_root(&dir, "rw");
+    p.ensure_dirs().unwrap();
+    p.save_history(&[
+        json!({"role": "user", "content": "start"}),
+        json!({"role": "assistant", "content": "first"}),
+    ]).unwrap();
+
+    let (entered, release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (e2, r2) = (entered.clone(), release.clone());
+    let url = spawn_mock_http(move |_, _| {
+        e2.store(true, Ordering::SeqCst);
+        while !r2.load(Ordering::SeqCst) { thread::sleep(Duration::from_millis(10)); }
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": "DONE"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}}))
+    });
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "mock"), AgentOptions::default(), "tok".into()));
+    let sh1 = shared.clone();
+    let t = thread::spawn(move || {
+        dispatch(Request::Say { session: "rw".into(), text: "second".into(), images: vec![], parent_session: None, model: None, max_rounds: Some(1), fresh: false, workspace: None, detach: false, control: None, route: None, route_mode: None }, &sh1).unwrap()
+    });
+    for _ in 0..200 { if entered.load(Ordering::SeqCst) { break; } thread::sleep(Duration::from_millis(10)); }
+    assert!(entered.load(Ordering::SeqCst));
+
+    // N1: Dry-run rewind preview must return immediately WITHOUT deadlocking on the active session lock!
+    let preview = dispatch(Request::Rewind { session: "rw".into(), to: Some(2), nogood: None, apply: false }, &shared);
+    // Applying while active must still be refused immediately!
+    let applied_err = dispatch(Request::Rewind { session: "rw".into(), to: Some(2), nogood: None, apply: true }, &shared);
+    release.store(true, Ordering::SeqCst);
+    t.join().unwrap();
+
+    assert!(preview.is_ok() || preview.as_ref().is_err_and(|e| !e.to_string().contains("deadlock")));
+    assert!(applied_err.is_err(), "apply=true while active must be rejected");
 }

@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::{fs, io::{self, BufRead, IsTerminal, Read, Write}, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread, time::Duration};
-use yohaku::{agent::{self, AgentOptions}, chrome_cdp, daemon, events::{self, Event, Origin}, handoff, memory, model::{self, ModelClient, ProviderConfig}, schedule, secrets, session::{self, SessionPaths}, setup};
+use yohaku::{agent::{self, AgentOptions}, chrome_cdp, control, daemon, epuc, events::{self, Event, Origin}, handoff, memory, model::{self, ModelClient, Protocol, ProviderConfig}, schedule, secrets, session::{self, SessionPaths}, setup};
 
 #[derive(Parser)]
 #[command(version, about = "Yohaku — autonomous host agent")]
@@ -19,6 +19,9 @@ enum Command {
         #[arg(short, long, default_value = "default")] session: String, #[arg(short, long)] prompt: Option<String>,
         #[arg(short, long)] image: Vec<PathBuf>, #[arg(long)] fresh: bool, #[arg(long)] model: Option<String>,
         #[arg(long)] max_rounds: Option<usize>, #[arg(long)] workspace: Option<PathBuf>, #[arg(long)] detach: bool, #[arg(long)] json: bool,
+        #[arg(long, value_name = "off|advise")] control: Option<String>,
+        #[arg(long, value_name = "fast,frontier")] route: Option<String>,
+        #[arg(long, value_name = "off|shadow|auto")] route_mode: Option<String>,
     },
     Setup, Service { action: String }, Doctor,
     #[command(about = "Show or manage saved model provider profiles")] Model { #[command(subcommand)] action: Option<ModelAction> },
@@ -42,6 +45,16 @@ enum Command {
     Reset { #[arg(default_value = "default")] session: String },
     Stop { session: Option<String>, #[arg(long)] all: bool },
     Meter { #[arg(default_value = "default")] session: String },
+    #[command(about = "Run EPUC O(T) Monge CHT counterfactual KV-waste & provenance audit")]
+    Audit { #[arg(short, long, default_value = "default")] session: String, #[arg(long)] json: bool },
+    #[command(about = "Inspect or apply a CDTC epistemic-only rewind with learned nogood & World-Reality Axiom")]
+    Rewind {
+        #[arg(short, long, default_value = "default")] session: String,
+        #[arg(long, value_name = "MSG_IDX")] to: Option<usize>,
+        #[arg(long)] nogood: Option<String>,
+        #[arg(long, help = "Apply epistemic rewind to history.json (default is --dry-run)")] apply: bool,
+        #[arg(long)] json: bool,
+    },
     React { emoji: String, #[arg(short, long, env = "YOHAKU_SESSION", default_value = "telegram")] session: String },
     Notify { text: Option<String>, #[arg(short = 'f', long = "file")] files: Vec<PathBuf>, #[arg(short, long, env = "YOHAKU_SESSION", default_value = "telegram")] session: String },
     Schedule { #[command(subcommand)] action: ScheduleAction },
@@ -72,6 +85,10 @@ enum ModelAction {
         #[arg(long, help = "Read API key from stdin")] api_key_stdin: bool,
     },
     #[command(visible_aliases = ["remove", "delete"], about = "Remove a saved provider profile")] Rm { #[arg(help = "Profile name to remove")] name: String },
+    #[command(about = "Show or reset provider credit/quota cooldowns")] Health {
+        #[arg(long, help = "Clear cooldowns after topping up credits")] reset: bool,
+        #[arg(help = "Optional provider name to reset (omitting resets all)")] name: Option<String>,
+    },
 }
 #[derive(Subcommand)]
 enum MemoryAction { Show { #[arg(short, long, default_value = "default")] session: String }, Consolidate { #[arg(short, long)] session: Option<String> } }
@@ -99,9 +116,28 @@ fn main() -> Result<()> {
         Some(Command::Service { action }) => setup::service_cmd(&state_dir, &action),
         Some(Command::Doctor) => setup::run_doctor(&state_dir),
         Some(Command::Model { action }) => match action.unwrap_or(ModelAction::List) {
-            ModelAction::List => { let dm = daemon_ping(&state_dir); println!("{}", setup::format_model_overview(ProviderConfig::from_env().ok().as_ref(), dm.as_ref().and_then(|v| v["model"].as_str()))); Ok(()) }
+            ModelAction::List => { let dm = daemon_ping(&state_dir); println!("{}", setup::format_model_overview_with_health(&state_dir, ProviderConfig::from_env().ok().as_ref(), dm.as_ref().and_then(|v| v["model"].as_str()))); Ok(()) }
             ModelAction::Add { name, protocol, model, url, effort, api_key_stdin } => setup::run_model_add(name.as_deref(), protocol.as_deref(), model.as_deref(), url.as_deref(), effort.as_deref(), api_key_stdin),
             ModelAction::Rm { name } => setup::run_model_remove(&name),
+            ModelAction::Health { reset, name } => {
+                if reset {
+                    let n = control::clear_provider_health(&state_dir, name.as_deref())?;
+                    println!("Cleared {n} provider cooldown(s).");
+                } else {
+                    let health = control::load_provider_health(&state_dir);
+                    let filt = name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                    let items: Vec<_> = health.iter().filter(|(k, _)| filt.is_none_or(|f| { let fk = control::format_health_key(k); fk == f || control::profile_base_name(fk) == f })).collect();
+                    if items.is_empty() { println!("All matching providers healthy (no active credit/quota cooldowns)."); }
+                    else {
+                        let now = session::now_ms();
+                        for (k, c) in items {
+                            let rem_s = c.until_ms.saturating_sub(now) / 1000;
+                            println!("{}: {} ({}s left, fails={})", control::format_health_key(k), c.reason, rem_s, c.fails);
+                        }
+                    }
+                }
+                Ok(())
+            }
         },
         Some(Command::Browser { port, profile, headless, all, json: as_json, target, extra }) => run_browser(&state_dir, port, profile, headless, all, as_json, target, extra),
         Some(Command::Secret { action }) => match action {
@@ -159,6 +195,46 @@ fn main() -> Result<()> {
             println!("{}", if list.is_empty() { "Nothing is running.".into() } else { format!("Stopped: {}", list.join(", ")) }); Ok(())
         }
         Some(Command::Meter { session }) => { let p = SessionPaths::from_root(&state_dir, &session); println!("{}: {}", p.session_id, p.load_meter().summary_line()); Ok(()) }
+        Some(Command::Audit { session, json: as_json }) => {
+            let p = SessionPaths::from_root(&state_dir, &session);
+            let cfg = ProviderConfig::from_env().ok();
+            let pricing = cfg.as_ref().map(|c| c.pricing.clone()).unwrap_or_else(session::Pricing::from_env);
+            let is_ant = cfg.as_ref().is_some_and(|c| c.protocol == Protocol::Anthropic)
+                || matches!(session::env_str("YOHAKU_MODEL_PROTOCOL").as_deref(), Some("anthropic" | "anthropic_compat"));
+            let report = epuc::audit_session(&p, &pricing, is_ant)?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&report)?); }
+            else {
+                println!(
+                    "EPUC Audit ({}) — msgs={} rounds={} alpha={:.1} no_prune_excess={} monge_cht_opt={} potential_savings={:.1}% drawup_u={} cut_idx={} prov_records={} prov_valid={}",
+                    report["session"].as_str().unwrap_or(""),
+                    report["messages"].as_u64().unwrap_or(0),
+                    report["rounds"].as_u64().unwrap_or(0),
+                    report["alpha"].as_f64().unwrap_or(10.0),
+                    report["no_prune_excess_cached_tok_rounds"].as_f64().unwrap_or(0.0),
+                    report["monge_cht_opt_excess_d2"].as_f64().unwrap_or(0.0),
+                    report["potential_excess_savings_pct"].as_f64().unwrap_or(0.0),
+                    report["ultrametric_drawup_u"].as_f64().unwrap_or(0.0),
+                    report["ultrametric_optimal_cut_idx"].as_u64().map_or_else(|| "none".into(), |i| i.to_string()),
+                    report["provenance_records"].as_u64().unwrap_or(0),
+                    report["provenance_valid"].as_bool().unwrap_or(false),
+                );
+            }
+            Ok(())
+        }
+        Some(Command::Rewind { session, to, nogood, apply, json: as_json }) => {
+            let out = if daemon_ping(&state_dir).is_some() {
+                daemon::call(&state_dir, &json!({"action": "rewind", "session": session, "to": to, "nogood": nogood, "apply": apply}))?
+            } else {
+                control::rewind_session(&SessionPaths::from_root(&state_dir, &session), to, nogood.as_deref(), apply)?
+            };
+            if as_json { println!("{}", serde_json::to_string_pretty(&out)?); }
+            else if apply {
+                println!("Rewound session '{}' to msg #{} (dropped {} msgs, residual_taint={}).", out["session"].as_str().unwrap_or(""), out["cut_msg"].as_u64().unwrap_or(0), out["dropped_msgs"].as_u64().unwrap_or(0), out["residual_taint"].as_str().unwrap_or("clean"));
+            } else {
+                println!("Dry-run rewind for '{}': proposed cut msg #{} (would drop {} msgs, owner_floor={}, residual_taint={}). Pass --apply to commit epistemic rewind.", out["session"].as_str().unwrap_or(""), out["cut_msg"].as_u64().unwrap_or(0), out["would_drop_msgs"].as_u64().unwrap_or(0), out["owner_floor"].as_u64().unwrap_or(0), out["residual_taint"].as_str().unwrap_or("clean"));
+            }
+            Ok(())
+        }
         Some(Command::Cdp) => { println!("{}", chrome_cdp::discover(Some(&state_dir), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref()).map_or_else(|| "No active Chrome CDP endpoint found.".into(), |ep| format!("ws:   {}\nhttp: {}", ep.ws_url, ep.http_url))); Ok(()) }
         Some(Command::React { emoji, session }) => { println!("{}", daemon::call(&state_dir, &json!({"action": "react", "session": session, "emoji": emoji}))?); Ok(()) }
         Some(Command::Notify { text, files, session }) => {
@@ -181,10 +257,10 @@ fn main() -> Result<()> {
             }
         },
         Some(Command::Serve { port, no_telegram }) => daemon::serve(state_dir, port, ProviderConfig::from_env()?, options, !no_telegram),
-        Some(Command::Chat { session, prompt, image, fresh, model, max_rounds, workspace, detach, json }) => run_chat(&state_dir, &session, prompt, &image, fresh, model.as_deref(), max_rounds, workspace, detach, json, &options),
+        Some(Command::Chat { session, prompt, image, fresh, model, max_rounds, workspace, detach, json, control: ctrl_arg, route, route_mode }) => run_chat(&state_dir, &session, prompt, &image, fresh, model.as_deref(), max_rounds, workspace, detach, json, ctrl_arg.as_deref(), route.as_deref(), route_mode.as_deref(), &options),
         None => {
             if daemon_ping(&state_dir).is_none() && ProviderConfig::from_env().is_err() { setup::run_setup(&state_dir)?; session::load_config_env(); }
-            run_chat(&state_dir, "default", None, &[], false, None, None, None, false, false, &options)
+            run_chat(&state_dir, "default", None, &[], false, None, None, None, false, false, None, None, None, &options)
         }
     }
 }
@@ -248,7 +324,8 @@ fn run_handoff(state_dir: &Path, mode: &str, name: Option<String>, opts: Vec<Str
 #[allow(clippy::too_many_arguments)]
 fn run_chat(
     state_dir: &Path, session_name: &str, prompt: Option<String>, images: &[PathBuf], fresh: bool,
-    model_ov: Option<&str>, max_rounds: Option<usize>, workspace: Option<PathBuf>, detach: bool, as_json: bool, options: &AgentOptions,
+    model_ov: Option<&str>, max_rounds: Option<usize>, workspace: Option<PathBuf>, detach: bool, as_json: bool,
+    ctrl_arg: Option<&str>, route_arg: Option<&str>, route_mode_arg: Option<&str>, options: &AgentOptions,
 ) -> Result<()> {
     let image_urls: Vec<String> = images.iter().map(|p| {
         let b = fs::read(p).with_context(|| format!("read {}", p.display()))?;
@@ -260,6 +337,18 @@ fn run_chat(
     let mut local_client = daemon_info.is_none().then(|| -> Result<_> { ModelClient::new(ProviderConfig::from_env_with_override(active_model.as_deref())?) }).transpose()?;
     let mut local_opts = options.clone();
     if let Some(cap) = max_rounds { local_opts.max_rounds = cap.clamp(1, agent::MAX_ALLOWED_ROUNDS); }
+    let eff_ctrl = ctrl_arg.map(str::to_owned).or_else(|| session::env_str("YOHAKU_CONTROL"));
+    let has_client_route = route_arg.is_some() || route_mode_arg.is_some()
+        || session::env_str("YOHAKU_ROUTE").is_some() || session::env_str("YOHAKU_ROUTE_FAST").is_some()
+        || session::env_str("YOHAKU_ROUTE_FRONTIER").is_some() || session::env_str("YOHAKU_ROUTE_MODE").is_some();
+    if eff_ctrl.is_some() { local_opts.control_mode = control::parse_control_mode(eff_ctrl.as_deref()); }
+    if has_client_route { local_opts.route_policy = control::RoutePolicy::from_args(route_arg, route_mode_arg); }
+    let eff_route = has_client_route.then(|| local_opts.route_policy.to_wire_route()).flatten();
+    let eff_route_mode = has_client_route.then_some(match local_opts.route_policy.mode {
+        control::RouteMode::Auto => "auto",
+        control::RouteMode::Shadow => "shadow",
+        control::RouteMode::Off => "off",
+    });
     let ws_override = workspace.map(abs_path).transpose()?.or_else(|| session::env_str("YOHAKU_WORKSPACE").map(PathBuf::from));
     let ws_str = ws_override.as_ref().map(|p| p.display().to_string());
     let paths = SessionPaths::from_root_with_workspace(state_dir, session_name, ws_override);
@@ -283,13 +372,28 @@ fn run_chat(
                     eprint!("\r\x1b[2K"); let _ = io::stderr().flush();
                 })
             });
-            let res = daemon::call(state_dir, &json!({"action": "say", "session": paths.session_id, "text": text, "images": imgs, "parent_session": parent_session, "model": model_spec, "max_rounds": max_rounds, "fresh": do_fresh, "workspace": ws_str, "detach": detach}));
+            let res = daemon::call(state_dir, &json!({"action": "say", "session": paths.session_id, "text": text, "images": imgs, "parent_session": parent_session, "model": model_spec, "max_rounds": max_rounds, "fresh": do_fresh, "workspace": ws_str, "detach": detach, "control": eff_ctrl, "route": eff_route, "route_mode": eff_route_mode}));
             done.store(true, Ordering::Relaxed);
             if let Some(h) = spin { let _ = h.join(); }
             res
         } else {
+            let _session_lock = control::acquire_session_lock(&paths, 2_000)?;
             if do_fresh { paths.reset()?; }
-            let res = agent::run_turn(client.context("missing local provider")?, &paths, &local_opts, text, &imgs, &cancel, |s| {
+            let mut turn_opts = local_opts.clone();
+            let routed_client;
+            let active_client = if model_spec.is_none() && parent_session.is_none() && !text.starts_with("[Scheduled task:") && turn_opts.route_policy.is_active() {
+                let base_cfg = client.context("missing local provider")?.config();
+                let sel = control::select_turn_provider(base_cfg, &paths, &model::providers_dir(), None, &turn_opts.route_policy, turn_opts.max_rounds);
+                turn_opts.active_tier = sel.active_tier;
+                turn_opts.active_spec = sel.active_spec;
+                turn_opts.profile_key = sel.profile_key;
+                turn_opts.failover_specs = sel.failover_specs;
+                turn_opts.providers_dir = Some(model::providers_dir());
+                turn_opts.provider_epoch_suffix = sel.provider_epoch_suffix;
+                routed_client = ModelClient::new(sel.provider)?;
+                &routed_client
+            } else { client.context("missing local provider")? };
+            let res = agent::run_turn(active_client, &paths, &turn_opts, text, &imgs, &cancel, |s| {
                 if is_tty { eprint!("\r\x1b[2K[{s}]"); let _ = io::stderr().flush(); }
             });
             if is_tty { eprint!("\r\x1b[2K"); let _ = io::stderr().flush(); }

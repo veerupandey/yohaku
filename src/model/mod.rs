@@ -19,16 +19,34 @@ use wire::{
 };
 
 #[derive(Debug, Clone)]
-pub struct ModelApiError { pub status: u16, pub body: String }
+pub struct ModelApiError { pub status: u16, pub body: String, pub retry_after_s: Option<u64> }
 impl fmt::Display for ModelApiError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "Model API error ({}): {}", self.status, self.body) } }
 impl std::error::Error for ModelApiError {}
 
+pub(super) const CONTEXT_HINTS: &[&str] = &["context_length_exceeded", "context_length", "maximum context", "prompt is too long", "exceeded the model's context", "input token count", "context window", "too many tokens", "context budget"];
+pub(super) const POLICY_HINTS: &[&str] = &["policy", "safety", "content_filter", "content filter", "moderation", "violation", "prohibited", "refused", "blocked"];
+pub(super) const RATE_LIMIT_HINTS: &[&str] = &["per minute", "per_minute", "per-minute", "per second", "per_second", "per-second", "requests per", "requests_per", "tokens per", "tokens_per", "rate_limit", "rate limit", "too_many_requests", "too many requests"];
+pub(super) const QUOTA_HINTS: &[&str] = &["insufficient_quota", "quota_exceeded", "quota exceeded", "billing_hard_limit", "project_spend_limit", "organization_spend_limit", "api_key_spend_limit", "spend_limit", "spending_limit", "credit balance", "insufficient credit", "out of credit", "payment required", "usage_limit_reached", "exceeded your current quota", "plan_limit", "billing_not_active"];
+
 impl ModelApiError {
     fn has(&self, keys: &[&str]) -> bool { let b = self.body.to_ascii_lowercase(); keys.iter().any(|k| b.contains(k)) }
-    pub fn is_context_overflow(&self) -> bool { self.status == 413 || self.has(&["context_length_exceeded", "maximum context length", "prompt is too long", "exceeded the model's context", "input token count", "context window", "too many tokens"]) }
+    pub fn is_context_overflow(&self) -> bool { self.status == 413 || (matches!(self.status, 400 | 422) && self.has(CONTEXT_HINTS)) }
     pub fn is_image_error(&self) -> bool { matches!(self.status, 400 | 422) && self.has(&["image", "vision", "multimodal", "invalid_image"]) }
     pub fn is_reasoning_error(&self) -> bool { matches!(self.status, 400 | 422) && self.has(&["reasoning", "encrypted", "thinking", "signature", "thought"]) }
-    pub fn is_transcript_rejection(&self) -> bool { matches!(self.status, 400 | 422) && !self.is_context_overflow() && !self.has(&["authentication", "api_key", "unauthorized", "permission", "rate_limit", "quota", "model_not_found"]) }
+    pub fn is_policy_rejection(&self) -> bool { matches!(self.status, 400 | 403) && self.has(POLICY_HINTS) }
+    pub fn is_quota_exhausted(&self) -> bool {
+        if self.status == 402 { return true; }
+        if !matches!(self.status, 400 | 401 | 403 | 429) || self.is_context_overflow() || self.is_policy_rejection() { return false; }
+        if self.status == 429 && self.has(RATE_LIMIT_HINTS) { return false; }
+        self.has(QUOTA_HINTS)
+    }
+    pub fn is_rate_limited(&self) -> bool { self.status == 429 && !self.is_quota_exhausted() }
+    pub fn is_auth_error(&self) -> bool { self.status == 401 || (self.status == 403 && !self.is_policy_rejection() && !self.is_quota_exhausted()) }
+    pub fn is_failover_eligible(&self) -> bool {
+        !self.is_context_overflow() && !self.is_image_error() && !self.is_reasoning_error() && !self.is_policy_rejection()
+            && (self.is_quota_exhausted() || self.is_rate_limited() || self.is_auth_error() || matches!(self.status, 502 | 503 | 504 | 529))
+    }
+    pub fn is_transcript_rejection(&self) -> bool { matches!(self.status, 400 | 422) && !self.is_context_overflow() && !self.is_quota_exhausted() && !self.is_policy_rejection() && !self.has(&["authentication", "api_key", "unauthorized", "permission", "rate_limit", "quota", "model_not_found"]) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,8 +104,7 @@ impl ProviderConfig {
         };
         let effort = env("YOHAKU_REASONING_EFFORT").as_deref().map(validate_effort).transpose()?.flatten().map(str::to_owned);
         let parse_u64 = |k: &str| env(k).and_then(|s| s.trim().parse::<u64>().ok());
-        let parse_f64 = |k: &str| env(k).and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0);
-        let pricing = Pricing { input_per_m: parse_f64("YOHAKU_PRICE_IN"), cached_per_m: parse_f64("YOHAKU_PRICE_CACHED"), output_per_m: parse_f64("YOHAKU_PRICE_OUT"), long_ctx_threshold: parse_u64("YOHAKU_LONG_CTX_THRESHOLD"), long_ctx_mult: parse_f64("YOHAKU_LONG_CTX_MULT") };
+        let pricing = Pricing::from_lookup(&env);
         Ok(Self { protocol, url, api_key, model, effort, context_window: parse_u64("YOHAKU_CONTEXT_WINDOW").filter(|&n| n >= 4_000), pricing })
     }
 }
@@ -95,7 +112,7 @@ impl ProviderConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall { pub id: String, pub name: String, pub arguments: Value }
 #[derive(Debug, Clone, Default)]
-pub struct Usage { pub input_tokens: u64, pub cached_tokens: u64, pub output_tokens: u64, pub duration_ms: u64 }
+pub struct Usage { pub input_tokens: u64, pub cache_creation_tokens: u64, pub cached_tokens: u64, pub output_tokens: u64, pub duration_ms: u64 }
 #[derive(Debug, Clone)]
 pub struct ModelReply { pub text: String, pub tool_calls: Vec<ToolCall>, pub reasoning: Vec<Value>, pub usage: Usage, pub truncated: bool }
 pub struct ModelClient { config: ProviderConfig, http: &'static Client }
@@ -152,9 +169,8 @@ impl ModelClient {
             match req.send() {
                 Ok(resp) => {
                     let status = resp.status();
-                    if let Some(ra) = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok()) {
-                        sleep_s = ra.clamp(1, 30);
-                    }
+                    let retry_after_s = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
+                    if let Some(ra) = retry_after_s { sleep_s = ra.clamp(1, 30); }
                     let is_sse = stream.is_some() && (is_codex_url(&self.config.url)
                         || resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream")));
                     if status.is_success() {
@@ -166,12 +182,15 @@ impl ModelClient {
                         };
                         match parsed {
                             Ok(val) => return Ok(val),
+                            Err(err) if err.downcast_ref::<ModelApiError>().is_some_and(|e| e.is_quota_exhausted() || e.is_policy_rejection() || e.is_auth_error() || e.is_context_overflow()) => return Err(err),
                             Err(err) if stream.is_some() && attempt < 3 => { last_err = Some(err); }
                             Err(err) => return Err(err),
                         }
                     } else {
-                        let err: anyhow::Error = ModelApiError { status: status.as_u16(), body: resp.text().unwrap_or_default() }.into();
-                        if !matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 520 | 522 | 524) || attempt == 3 { return Err(err); }
+                        let api_err = ModelApiError { status: status.as_u16(), body: resp.text().unwrap_or_default(), retry_after_s };
+                        let retryable = !api_err.is_quota_exhausted() && matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 520 | 522 | 524);
+                        let err: anyhow::Error = api_err.into();
+                        if !retryable || attempt == 3 { return Err(err); }
                         last_err = Some(err);
                     }
                 }
@@ -206,7 +225,7 @@ impl ModelClient {
         }
         Ok(ModelReply {
             text: msg["content"].as_str().unwrap_or("").into(), tool_calls: calls, reasoning,
-            usage: Usage { input_tokens: p["usage"]["prompt_tokens"].as_u64().unwrap_or(0), cached_tokens: p["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0), output_tokens: p["usage"]["completion_tokens"].as_u64().unwrap_or(0), duration_ms: 0 },
+            usage: Usage { input_tokens: p["usage"]["prompt_tokens"].as_u64().unwrap_or(0), cache_creation_tokens: 0, cached_tokens: p["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0), output_tokens: p["usage"]["completion_tokens"].as_u64().unwrap_or(0), duration_ms: 0 },
             truncated,
         })
     }
@@ -236,7 +255,7 @@ impl ModelClient {
         }
         Ok(ModelReply {
             text: text.join("\n"), tool_calls: calls, reasoning,
-            usage: Usage { input_tokens: p["usage"]["input_tokens"].as_u64().unwrap_or(0), cached_tokens: p["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0), output_tokens: p["usage"]["output_tokens"].as_u64().unwrap_or(0), duration_ms: 0 },
+            usage: Usage { input_tokens: p["usage"]["input_tokens"].as_u64().unwrap_or(0), cache_creation_tokens: 0, cached_tokens: p["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0), output_tokens: p["usage"]["output_tokens"].as_u64().unwrap_or(0), duration_ms: 0 },
             truncated: p["status"].as_str() == Some("incomplete"),
         })
     }
@@ -260,7 +279,11 @@ impl ModelClient {
                 _ => {}
             }
         }
-        let (input, cached) = (p["usage"]["input_tokens"].as_u64().unwrap_or(0), p["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0));
-        Ok(ModelReply { text: text.join("\n"), tool_calls: calls, reasoning, usage: Usage { input_tokens: input + cached, cached_tokens: cached, output_tokens: p["usage"]["output_tokens"].as_u64().unwrap_or(0), duration_ms: 0 }, truncated: p["stop_reason"].as_str() == Some("max_tokens") })
+        let (input, cache_create, cached) = (
+            p["usage"]["input_tokens"].as_u64().unwrap_or(0),
+            p["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0),
+            p["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0),
+        );
+        Ok(ModelReply { text: text.join("\n"), tool_calls: calls, reasoning, usage: Usage { input_tokens: input.saturating_add(cache_create).saturating_add(cached), cache_creation_tokens: cache_create, cached_tokens: cached, output_tokens: p["usage"]["output_tokens"].as_u64().unwrap_or(0), duration_ms: 0 }, truncated: p["stop_reason"].as_str() == Some("max_tokens") })
     }
 }

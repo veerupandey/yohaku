@@ -165,7 +165,7 @@ impl TelegramBot {
                 let _ = self.send_text(chat_id, &format!("Profile '{p}' was removed. Use /model default or /model <profile> to switch."), msg_id);
                 return Ok(());
             }
-            let res = daemon::dispatch(Request::Say { session: session.to_owned(), text: prompt, images, parent_session: None, model, max_rounds: None, fresh: false, workspace: None, detach: false }, &self.shared)?;
+            let res = daemon::dispatch(Request::Say { session: session.to_owned(), text: prompt, images, parent_session: None, model, max_rounds: None, fresh: false, workspace: None, detach: false, control: None, route: None, route_mode: None }, &self.shared)?;
             if let Some(reply) = res["reply"].as_str().filter(|s| !s.trim().is_empty()) { let _ = self.send_text(chat_id, reply, msg_id); }
             let files = str_array(&res["files"]);
             if !files.is_empty() { send_files_api(&self.api_base, &self.token, chat_id, &files, msg_id)?; }

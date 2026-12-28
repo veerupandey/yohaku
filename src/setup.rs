@@ -56,6 +56,21 @@ pub fn run_setup(state_dir: &Path) -> Result<()> {
 }
 
 pub fn format_model_overview(active: Option<&ProviderConfig>, fallback: Option<&str>) -> String { format_model_overview_in(&model::providers_dir(), active, fallback) }
+pub fn format_model_overview_with_health(state_dir: &Path, active: Option<&ProviderConfig>, fallback: Option<&str>) -> String {
+    let mut out = format_model_overview_in(&model::providers_dir(), active, fallback);
+    let health = crate::control::load_provider_health(state_dir);
+    if !health.is_empty() {
+        let now = session::now_ms();
+        out.push_str("\nCooldowns (auto-failover):");
+        for (k, c) in health {
+            let rem_s = c.until_ms.saturating_sub(now) / 1000;
+            let rem = if rem_s >= 60 { format!("{}m", rem_s.div_ceil(60)) } else { format!("{rem_s}s") };
+            let fk = crate::control::format_health_key(&k);
+            let _ = write!(out, "\n  - {fk}: {} ({rem} left; run `yohaku model health --reset {fk}` to clear)", c.reason);
+        }
+    }
+    out
+}
 pub fn format_model_overview_in(dir: &Path, active: Option<&ProviderConfig>, fallback: Option<&str>) -> String {
     let mut out = active.map_or_else(|| format!("Active: {}", fallback.unwrap_or("not configured (`yohaku setup`)")), |c| format!("Active: {}", fmt_provider(c)));
     let profiles = model::summarize_provider_profiles(dir);

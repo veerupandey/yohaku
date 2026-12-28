@@ -1,4 +1,4 @@
-use crate::{bash, memory, model, secrets, session::{floor_char_boundary, now_ms, read_json, write_atomic, write_json, Meter, SessionPaths}};
+use crate::{bash, epuc::{ProvenanceLedger, Taint}, memory, model::{self, Protocol}, secrets, session::{floor_char_boundary, now_ms, read_json, write_atomic, write_json, Meter, SessionPaths}};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}};
@@ -47,13 +47,24 @@ fn recover_call_receipt(paths: &SessionPaths, exec_scope: Option<&str>, call_id:
     Some(json!({"recovered_from_run": true, "exit_code": meta["exit_code"], "timed_out": meta["timed_out"], "cancelled": meta["cancelled"], "duration_ms": meta["duration_ms"], "output": output, "stdout_path": meta["stdout_path"], "stderr_path": meta["stderr_path"]}).to_string())
 }
 
-pub(super) fn attach_in_turn_reasoning(history: &[Value], reasoning: &HashMap<String, Vec<Value>>) -> Option<Vec<Value>> {
+pub(super) type ReasoningMap = HashMap<String, (Protocol, String, Vec<Value>)>;
+
+pub(super) fn attach_in_turn_reasoning(history: &[Value], reasoning: &ReasoningMap, active_proto: Protocol, active_model: &str) -> Option<Vec<Value>> {
     if reasoning.is_empty() { return None; }
     let mut out = history.to_vec();
-    for msg in out.iter_mut().filter(|m| m["role"].as_str() == Some("assistant")) {
-        if let Some(blocks) = msg["tool_calls"].as_array().and_then(|a| a.first()).and_then(|c| c["id"].as_str()).and_then(|id| reasoning.get(id)) {
-            if let Some(obj) = msg.as_object_mut() { obj.insert("reasoning".into(), Value::Array(blocks.clone())); }
+    let mut claimed: HashSet<String> = HashSet::new();
+    // Walk newest-to-oldest and claim ALL call IDs of each assistant message so reused IDs never bind to older turns.
+    for msg in out.iter_mut().rev().filter(|m| m["role"].as_str() == Some("assistant")) {
+        let Some(arr) = msg["tool_calls"].as_array() else { continue; };
+        let ids: Vec<String> = arr.iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect();
+        if ids.is_empty() { continue; }
+        let hit = ids.iter().find_map(|id| (!claimed.contains(id)).then(|| reasoning.get(id)).flatten());
+        if let Some((p, m, blocks)) = hit {
+            if *p == active_proto && m == active_model {
+                if let Some(obj) = msg.as_object_mut() { obj.insert("reasoning".into(), Value::Array(blocks.clone())); }
+            }
         }
+        for id in ids { claimed.insert(id); }
     }
     Some(out)
 }
@@ -63,6 +74,7 @@ pub(super) fn adopt_history_edit(
     paths: &SessionPaths, history: &mut Vec<Value>, saved_hash: u64, before_bytes: usize, before_len: usize,
     in_flight: Value, results: &[(String, String)], secret_needles: &[String],
     edited_pending: &mut bool, meter: &mut Meter,
+    reasoning: &mut ReasoningMap, provenance: Option<&mut ProvenanceLedger>,
 ) -> (Option<String>, Vec<Value>) {
     let Ok(raw) = fs::read(&paths.history) else { return (None, Vec::new()); };
     if memory::fnv1a_64(&raw) == saved_hash { return (None, Vec::new()); }
@@ -72,6 +84,7 @@ pub(super) fn adopt_history_edit(
     match parsed {
         Ok(mut reloaded) => {
             memory::redact_history_with_needles(&mut reloaded, secret_needles);
+            let lcp = history.iter().zip(&reloaded).take_while(|(a, b)| a == b).count();
             let after_bytes = serde_json::to_vec_pretty(&reloaded).map(|b| b.len()).unwrap_or(raw.len());
             let ids: HashSet<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
             let edited_len = reloaded.len();
@@ -82,13 +95,45 @@ pub(super) fn adopt_history_edit(
                     .filter(|m| !(m["role"].as_str() == Some("tool") && m["tool_call_id"].as_str().is_some_and(|id| ids.contains(id))))
                     .collect()
             } else { reloaded.push(in_flight); Vec::new() };
+
+            let orig_calls: HashMap<&str, (&str, &Value)> = history.iter()
+                .filter(|m| m["role"].as_str() == Some("assistant"))
+                .flat_map(|m| m["tool_calls"].as_array().into_iter().flatten())
+                .filter_map(|c| Some((c["id"].as_str()?, (c["name"].as_str().unwrap_or(""), &c["arguments"]))))
+                .collect();
+            let surviving_call_ids: HashSet<String> = reloaded.iter()
+                .filter(|m| m["role"].as_str() == Some("assistant"))
+                .flat_map(|m| m["tool_calls"].as_array().into_iter().flatten())
+                .filter_map(|c| {
+                    let id = c["id"].as_str()?;
+                    let (orig_name, orig_args) = orig_calls.get(id)?;
+                    (*orig_name == c["name"].as_str().unwrap_or("") && *orig_args == &c["arguments"]).then(|| id.to_owned())
+                })
+                .collect();
+            reasoning.retain(|k, _| surviving_call_ids.contains(k));
+
+            let prov_enabled = provenance.is_some();
+            let prov_note = if let Some(prov) = provenance {
+                let prior_taint = prov.sync_history(history);
+                let (_labels, owner_cov, synthesized) = prov.project_edit(&reloaded, &extra, lcp, prior_taint);
+                if let Err(e) = prov.save_out_of_band(paths) { eprintln!("provenance save failed: {e:#}"); }
+                (owner_cov < 1.0 || (prior_taint == Taint::Tainted && synthesized > 0))
+                    .then(|| format!(" [epuc provenance: epistemic_cov={:.0}% taint={:?}]", owner_cov * 100.0, prior_taint))
+            } else { None };
+
             *history = reloaded;
             *edited_pending = true;
-            meter.context_edits += 1;
+            meter.context_edits = meter.context_edits.saturating_add(1);
             if meter.last_context_tokens > 0 && before_bytes > 0 {
                 meter.last_context_tokens = ((meter.last_context_tokens as f64) * (after_bytes as f64 / before_bytes as f64)).round() as u64;
             }
-            (Some(format!("[harness] loaded your edited history.json ({before_len} -> {edited_len} items).")), extra)
+            let mut note = if prov_enabled {
+                format!("[harness] loaded your edited history.json ({before_len} -> {edited_len} items; lcp={lcp}).")
+            } else {
+                format!("[harness] loaded your edited history.json ({before_len} -> {edited_len} items).")
+            };
+            if let Some(pn) = prov_note { note.push_str(&pn); }
+            (Some(note), extra)
         }
         Err(err) => {
             let _ = paths.save_history(history);

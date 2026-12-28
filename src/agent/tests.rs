@@ -727,3 +727,177 @@ fn strips_images_on_generic_400_invalid_request_error() {
     assert_eq!(out.reply, "RECOVERED_NO_IMAGES");
     assert!(paths.load_history().unwrap().iter().all(|m| m.get("images").is_none()));
 }
+
+#[test]
+fn epuc_cdtc_advisories_provenance_and_disabled_equivalence() {
+    let dir = TempDir::new("yh-epuc-cdtc");
+    let ok_cmd = if cfg!(windows) { "Write-Output ok" } else { "echo ok" }.to_owned();
+    let opts_adv = AgentOptions { control_mode: crate::control::ControlMode::Advise, ..AgentOptions::default() };
+
+    // 1. Default OFF mode: zero sidecars, zero epuc[/cdtc[ tags, zero bg_process_alive JSON leak.
+    let p_off = SessionPaths::from_root(&dir, "ctrl-off");
+    p_off.ensure_dirs().unwrap();
+    let seen_off: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (so, c_off) = (seen_off.clone(), ok_cmd.clone());
+    let url_off = spawn_mock_http(move |step, req| {
+        so.lock().unwrap().push(serde_json::to_string(&req).unwrap());
+        if step == 0 { (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "o0", "type": "function", "function": {"name": "bash", "arguments": json!({"command": c_off}).to_string()}}]}}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}})) }
+        else { (200, json!({"choices": [{"message": {"role": "assistant", "content": "OFF_OK"}}], "usage": {"prompt_tokens": 150, "completion_tokens": 5}})) }
+    });
+    let opts_off = AgentOptions { control_mode: crate::control::ControlMode::Off, route_policy: crate::control::RoutePolicy::default(), ..AgentOptions::default() };
+    assert_eq!(run_turn(&ModelClient::new(mock_provider(url_off, "mock")).unwrap(), &p_off, &opts_off, "plain", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap().reply, "OFF_OK");
+    assert!(!p_off.control_path().exists() && !p_off.provenance_path().exists() && !p_off.root.join(".epuc-key").exists());
+    let off_req = &seen_off.lock().unwrap()[1];
+    assert!(!off_req.contains("cdtc[") && !off_req.contains("epuc[") && !off_req.contains("bg_process_alive"));
+
+    // 2. Advise mode: pre-cliff cushion, CDTC 1-UIP conflict advisory, rewind, audit, and reset cleanup.
+    let p_adv = SessionPaths::from_root(&dir, "ctrl-adv");
+    p_adv.ensure_dirs().unwrap();
+    let seen_adv: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sa = seen_adv.clone();
+    let url_adv = spawn_mock_http(move |step, req| {
+        sa.lock().unwrap().push(serde_json::to_string(&req).unwrap());
+        match step {
+            0 => {
+                let c1 = if cfg!(windows) { "Set-Content -Path a.rs -Value 'v1'" } else { "printf v1 > a.rs" };
+                let c2 = if cfg!(windows) { "Add-Content -Path a.rs -Value 'v2'" } else { "printf v2 >> a.rs" };
+                (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "p1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": c1}).to_string()}},
+                    {"id": "p2", "type": "function", "function": {"name": "bash", "arguments": json!({"command": c2}).to_string()}}
+                ]}}], "usage": {"prompt_tokens": 97_000, "prompt_tokens_details": {"cached_tokens": 90_000}, "completion_tokens": 20}}))
+            }
+            1 | 2 => {
+                let fail_cmd = if cfg!(windows) { "Write-Output 'E0502 borrow on a.rs'; exit 1" } else { "echo 'E0502 borrow on a.rs'; exit 1" };
+                (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": format!("f{step}"), "type": "function", "function": {"name": "bash", "arguments": json!({"command": fail_cmd}).to_string()}}]}}], "usage": {"prompt_tokens": 97_500 + step as u64 * 500, "prompt_tokens_details": {"cached_tokens": 90_000}, "completion_tokens": 20}}))
+            }
+            _ => (200, json!({"choices": [{"message": {"role": "assistant", "content": "ADV_OK"}}], "usage": {"prompt_tokens": 99_000, "completion_tokens": 10}})),
+        }
+    });
+    let mut cfg = mock_provider(url_adv, "mock");
+    cfg.pricing = session::Pricing { input_per_m: Some(2.5), cache_write_per_m: None, cached_per_m: Some(0.25), output_per_m: Some(10.0), long_ctx_threshold: Some(100_000), long_ctx_mult: Some(2.0) };
+    assert_eq!(run_turn(&ModelClient::new(cfg).unwrap(), &p_adv, &opts_adv, "Fix a.rs", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap().reply, "ADV_OK");
+    let reqs_adv = seen_adv.lock().unwrap();
+    assert!(reqs_adv[1].contains("epuc[") && reqs_adv[1].contains("cliff_in=") && reqs_adv[1].contains("cdtc[") && reqs_adv[1].contains("df=1"));
+    assert!(reqs_adv.iter().any(|s| s.contains("[cdtc] Conflict DAG 1-UIP cut at msg #1")));
+    assert_eq!(crate::control::rewind_session(&p_adv, None, None, true).unwrap()["cut_msg"], 1);
+    assert_eq!(crate::epuc::audit_session(&p_adv, &session::Pricing::default(), false).unwrap()["provenance_valid"], true);
+    p_adv.reset().unwrap();
+    assert!(!p_adv.control_path().exists() && !p_adv.provenance_path().exists());
+
+    // 3. Corrupt-history recovery persists Owner protection, reused reasoning stays isolated, and alpha clamps finite.
+    let p_ext = session::Pricing { input_per_m: Some(1.0), cache_write_per_m: Some(1e308), cached_per_m: Some(1e-9), output_per_m: None, long_ctx_threshold: None, long_ctx_mult: None };
+    assert!((1.0..=1000.0).contains(&p_ext.asymmetry_alpha(true)));
+    let p_rec = SessionPaths::from_root(&dir, "rec");
+    p_rec.ensure_dirs().unwrap();
+    fs::write(&p_rec.history, "{broken json").unwrap();
+    let url_rec = spawn_mock_http(|_, _| (200, json!({"choices": [{"message": {"role": "assistant", "content": "OK"}}], "usage": {"prompt_tokens": 50, "completion_tokens": 5}})));
+    run_turn(&ModelClient::new(mock_provider(url_rec, "mock")).unwrap(), &p_rec, &opts_adv, "Keep my recovered rule", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert!(crate::control::rewind_session(&p_rec, Some(0), None, false).is_err());
+
+    let mut rmap = HashMap::new();
+    rmap.insert("c1".into(), (crate::model::Protocol::OpenAiCompat, "m".into(), vec![json!({"type": "text", "text": "OLD_COT"})]));
+    let hist = vec![
+        json!({"role": "user", "content": "go"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {}}, {"id": "c2", "name": "bash", "arguments": {}}]}),
+        json!({"role": "tool", "tool_call_id": "c1", "content": "1"}), json!({"role": "tool", "tool_call_id": "c2", "content": "2"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {}}]}),
+        json!({"role": "tool", "tool_call_id": "c1", "content": "3"}),
+    ];
+    let attached = attach_in_turn_reasoning(&hist, &rmap, crate::model::Protocol::OpenAiCompat, "m").unwrap();
+    assert!(attached[4].get("reasoning").is_some() && attached[1].get("reasoning").is_none());
+}
+
+#[test]
+fn mid_turn_credit_failover_http_sse_and_off_shadow_isolation() {
+    use crate::model::{build_profile_env_lines, save_provider_profile};
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = TempDir::new("yh-midturn-fo");
+    let paths = SessionPaths::from_root(&dir, "fo");
+    paths.ensure_dirs().unwrap();
+    let pdir = dir.join("providers");
+
+    // 1. Primary runs round 1 with reasoning, then hits HTTP 402 credit exhaustion on round 2 (no retry waste -> instant failover).
+    let p1_calls = Arc::new(AtomicUsize::new(0));
+    let (p1c, ok_cmd) = (p1_calls.clone(), if cfg!(windows) { "Write-Output ok" } else { "echo ok" }.to_owned());
+    let p1_url = spawn_mock_http(move |step, _| {
+        p1c.fetch_add(1, Ordering::SeqCst);
+        if step == 0 {
+            (200, json!({"choices": [{"message": {
+                "role": "assistant", "content": "", "reasoning_content": "P1_SECRET_COT",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": ok_cmd}).to_string()}}]
+            }}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}}))
+        } else { (402, json!({"error": {"message": "insufficient credit balance"}})) }
+    });
+    let p2_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let p2s = p2_seen.clone();
+    let p2_url = spawn_mock_http(move |_, req| {
+        p2s.lock().unwrap().push(serde_json::to_string(&req).unwrap());
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": "FAILOVER_P2_OK"}}], "usage": {"prompt_tokens": 120, "completion_tokens": 10}}))
+    });
+    save_provider_profile(&pdir, "p1", &build_profile_env_lines("openai_compat", Some("m1"), Some("sk-1"), Some(p1_url.strip_suffix("/chat/completions").unwrap()), None).unwrap()).unwrap();
+    save_provider_profile(&pdir, "p2", &build_profile_env_lines("openai_compat", Some("m2"), Some("sk-2"), Some(p2_url.strip_suffix("/chat/completions").unwrap()), None).unwrap()).unwrap();
+
+    let pol = crate::control::RoutePolicy::from_args(Some("p1|p2"), Some("auto"));
+    let base = mock_provider("http://127.0.0.1:1/v1/chat/completions", "base");
+    let sel = crate::control::select_turn_provider(&base, &paths, &pdir, None, &pol, 10);
+    let opts = AgentOptions {
+        control_mode: crate::control::ControlMode::Advise, route_policy: pol, active_tier: sel.active_tier,
+        active_spec: sel.active_spec, profile_key: sel.profile_key, provider_epoch_suffix: sel.provider_epoch_suffix,
+        failover_specs: sel.failover_specs, providers_dir: Some(pdir.clone()), ..AgentOptions::default()
+    };
+    let mut events = Vec::new();
+    let out = run_turn(&ModelClient::new(sel.provider).unwrap(), &paths, &opts, "run job", &[], &Arc::new(AtomicBool::new(false)), |e| events.push(e.to_owned())).unwrap();
+    assert_eq!((out.reply.as_str(), p1_calls.load(Ordering::SeqCst)), ("FAILOVER_P2_OK", 2));
+    assert!(events.iter().any(|e| e.contains("failover -> p2 (quota_exhausted)")));
+    assert!(!p2_seen.lock().unwrap()[0].contains("P1_SECRET_COT"));
+    assert_eq!(crate::control::load_provider_health(&paths.root).get("profile:p1").map(|c| c.reason.as_str()), Some("quota_exhausted"));
+
+    // 2. B2: SSE HTTP-200 streaming quota error fails fast on 1st attempt and fails over cleanly!
+    let sse_l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let sse_port = sse_l.local_addr().unwrap().port();
+    let sse_hits = Arc::new(AtomicUsize::new(0));
+    let sh = sse_hits.clone();
+    std::thread::spawn(move || for mut st in sse_l.incoming().flatten() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        sh.fetch_add(1, Ordering::SeqCst);
+        let mut r = BufReader::new(st.try_clone().unwrap());
+        let (mut l, mut cl) = (String::new(), 0usize);
+        while r.read_line(&mut l).unwrap_or(0) > 0 && !l.trim().is_empty() {
+            if let Some((k, v)) = l.trim().split_once(':') { if k.eq_ignore_ascii_case("content-length") { cl = v.trim().parse().unwrap_or(0); } }
+            l.clear();
+        }
+        let mut b = vec![0u8; cl]; let _ = r.read_exact(&mut b);
+        let body = "data: {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"credit balance depleted\"}}\n\n";
+        let _ = st.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+    });
+    save_provider_profile(&pdir, "psse", &build_profile_env_lines("openai_compat", Some("ms"), Some("sk-s"), Some(&format!("http://127.0.0.1:{sse_port}/v1")), None).unwrap()).unwrap();
+    let p_sse = SessionPaths::from_root(&dir, "sse");
+    p_sse.ensure_dirs().unwrap();
+    let pol_sse = crate::control::RoutePolicy::from_args(Some("psse|p2"), Some("auto"));
+    let sel_sse = crate::control::select_turn_provider(&base, &p_sse, &pdir, None, &pol_sse, 5);
+    let opts_sse = AgentOptions {
+        control_mode: crate::control::ControlMode::Advise, route_policy: pol_sse, active_tier: sel_sse.active_tier,
+        active_spec: sel_sse.active_spec, profile_key: sel_sse.profile_key, provider_epoch_suffix: sel_sse.provider_epoch_suffix,
+        failover_specs: sel_sse.failover_specs, providers_dir: Some(pdir.clone()), ..AgentOptions::default()
+    };
+    let out_sse = run_turn(&ModelClient::new(sel_sse.provider).unwrap(), &p_sse, &opts_sse, "stream", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!((out_sse.reply.as_str(), sse_hits.load(Ordering::SeqCst)), ("FAILOVER_P2_OK", 1));
+
+    // 3. Shadow & Off modes (even with failover_specs populated): quota error NEVER fails over and NEVER writes provider-health.json!
+    let d_iso = TempDir::new("yh-iso-fo");
+    let p_iso = SessionPaths::from_root(&d_iso, "iso");
+    p_iso.ensure_dirs().unwrap();
+    let q_url = spawn_mock_http(|_, _| (402, json!({"error": {"message": "insufficient credit balance"}})));
+    for mode_str in ["shadow", "off"] {
+        let opts_iso = AgentOptions {
+            route_policy: crate::control::RoutePolicy::from_args(Some("p1|p2"), Some(mode_str)),
+            active_spec: Some("p1".into()),
+            failover_specs: vec![(crate::control::Tier::Fast, "p2".into())],
+            providers_dir: Some(pdir.clone()),
+            ..AgentOptions::default()
+        };
+        assert!(run_turn(&ModelClient::new(mock_provider(q_url.clone(), "m")).unwrap(), &p_iso, &opts_iso, "hi", &[], &Arc::new(AtomicBool::new(false)), |_| {}).is_err());
+        assert!(crate::control::load_provider_health(&p_iso.root).is_empty());
+    }
+}

@@ -32,9 +32,11 @@ pub enum Request {
         #[serde(default)] parent_session: Option<String>, #[serde(default)] model: Option<String>,
         #[serde(default)] max_rounds: Option<usize>, #[serde(default)] fresh: bool,
         #[serde(default)] workspace: Option<String>, #[serde(default)] detach: bool,
+        #[serde(default)] control: Option<String>, #[serde(default)] route: Option<String>, #[serde(default)] route_mode: Option<String>,
     },
     Stop { #[serde(default)] session: String, #[serde(default)] all: bool },
     Reset { session: String },
+    Rewind { session: String, #[serde(default)] to: Option<usize>, #[serde(default)] nogood: Option<String>, #[serde(default)] apply: bool },
     Consolidate { #[serde(default)] session: Option<String> },
     React { session: String, emoji: String },
     Notify { session: String, #[serde(default)] text: String, #[serde(default)] files: Vec<String> },
@@ -259,8 +261,8 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Shared>) -> Result<()> 
                 }
                 Request::Ask { session, question, options, ttl } => shared.start_ask(&session, question, options, ttl),
                 Request::Emit { session, source, text, files } => shared.emit_external_event(&session, source, text, files),
-                Request::Say { session, text, images, parent_session, model, max_rounds, fresh, workspace, detach: true } => {
-                    spawn_detached_say(shared, session, text, images, parent_session, model, max_rounds, fresh, workspace)
+                Request::Say { session, text, images, parent_session, model, max_rounds, fresh, workspace, detach: true, control, route, route_mode } => {
+                    spawn_detached_say(shared, session, text, images, parent_session, model, max_rounds, fresh, workspace, control, route, route_mode)
                 }
                 other => dispatch_with_cancel(other, shared, cancel_ov),
             };
@@ -327,7 +329,22 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
             paths.ensure_dirs()?; paths.reset()?;
             Ok(json!({ "session": paths.session_id, "reset": true }))
         }
-        Request::Say { session, text, images, parent_session, model, max_rounds, fresh, workspace, .. } => run_say(shared, session, text, images, parent_session, model, max_rounds, fresh, workspace, external_cancel),
+        Request::Rewind { session, to, nogood, apply } => {
+            let paths = SessionPaths::from_root(&shared.state_dir, &session);
+            if !apply {
+                return crate::control::rewind_session(&paths, to, nogood.as_deref(), false);
+            }
+            if shared.active_cancels.lock().unwrap().contains_key(&paths.session_id) {
+                bail!("session '{}' is currently running; stop it first before rewinding", paths.session_id);
+            }
+            let lock = shared.session_lock(&paths.session_id);
+            let _g = lock.lock().unwrap();
+            if shared.active_cancels.lock().unwrap().contains_key(&paths.session_id) {
+                bail!("session '{}' is currently running; stop it first before rewinding", paths.session_id);
+            }
+            crate::control::rewind_session(&paths, to, nogood.as_deref(), true)
+        }
+        Request::Say { session, text, images, parent_session, model, max_rounds, fresh, workspace, control, route, route_mode, .. } => run_say(shared, session, text, images, parent_session, model, max_rounds, fresh, workspace, control, route, route_mode, external_cancel),
     }
 }
 

@@ -81,7 +81,7 @@ pub fn archive_and_trim_history(paths: &SessionPaths, history: &mut Vec<Value>, 
             }
         }
     }
-    meter.compactions += 1;
+    meter.compactions = meter.compactions.saturating_add(1);
     Ok(true)
 }
 
@@ -199,6 +199,7 @@ fn consolidate_with_max_rounds(state_dir: &Path, base_provider: &ProviderConfig,
         "[Background memory consolidation ({trigger})]\nReview:\n{}\n\n\
          Extract durable preferences, corrections, facts, or recurring workflows via bash. \
          Keep `$YOHAKU_GLOBAL_MEMORY` a concise index (<4 KB), put deeper notes in `$YOHAKU_MEMORY_DIR`, \
+         anchor re-condensed facts to original archive/run paths (depth-1 witnesses to prevent multi-hop drift), \
          and create/patch playbooks in `$YOHAKU_SKILLS`.{prune_note} Never store secrets. Reply in 1–3 plain lines.",
         lines.join("\n")
     );
@@ -238,16 +239,27 @@ fn consolidate_with_max_rounds(state_dir: &Path, base_provider: &ProviderConfig,
         let lock_arc = shared.map(|s| s.session_lock(&sid));
         let _guard = lock_arc.as_ref().map(|m| m.lock().unwrap());
         let p = SessionPaths::from_root(state_dir, &sid);
+        let Ok(_proc_lock) = crate::control::acquire_session_lock(&p, 0) else { continue };
         let Ok(cur_raw) = fs::read(&p.history) else { continue };
         if fnv1a_64(&cur_raw) != before_hash { continue; }
         let archive = p.session_dir.join(format!("history.archive.{}.json", now_ms()));
-        if let Ok(mut orig) = serde_json::from_slice::<Vec<Value>>(&cur_raw) {
+        let orig_msgs = serde_json::from_slice::<Vec<Value>>(&cur_raw).ok();
+        if let Some(mut orig) = orig_msgs.clone() {
             redact_history_with_needles(&mut orig, &secret_needles);
             let _ = write_json(&archive, &orig, false).or_else(|_| write_atomic(&archive, &cur_raw, false));
         }
         write_atomic(&p.history, &pruned_bytes, false)?;
+        if p.provenance_path().exists() {
+            let mut prov = crate::epuc::ProvenanceLedger::load_or_new(&p);
+            let orig_slice = orig_msgs.as_deref().unwrap_or(&[]);
+            let prior_taint = prov.sync_history(orig_slice);
+            let lcp = orig_slice.iter().zip(&msgs).take_while(|(a, b)| a == b).count();
+            let _ = prov.project_edit(&msgs, &[], lcp, prior_taint);
+            let _ = prov.save_out_of_band(&p);
+        }
+        crate::control::notify_external_history_rewrite(&p);
         let mut meter = p.load_meter();
-        meter.context_edits += 1;
+        meter.context_edits = meter.context_edits.saturating_add(1);
         if meter.last_context_tokens > 0 && before_bytes > 0 {
             meter.last_context_tokens = ((meter.last_context_tokens as f64) * (pruned_bytes.len() as f64 / before_bytes as f64).min(1.0)).round() as u64;
         }
