@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.5
+
+Credit/quota-aware multi-pool routing with instant mid-turn failover, Epistemic Prefix-Ultrametric Control (EPUC), Conflict-Driven Trajectory Control (CDTC) with safe epistemic rewind, and image magic-byte hardening (`7,531` prod LOC, `127` tests, `0` new dependencies).
+
+- **Credit/quota-aware multi-pool routing & instant mid-turn failover (`src/control.rs`, `src/model/mod.rs`, `src/model/wire.rs`, `src/agent/mod.rs`, `src/main.rs`, `src/daemon/wake.rs`, `src/setup.rs`)**:
+  - Added ordered fast and frontier provider pools (`YOHAKU_ROUTE_FAST`, `YOHAKU_ROUTE_FRONTIER`, `YOHAKU_ROUTE`, `--route a|b,c|d`, `YOHAKU_ROUTE_MODE=off|shadow|auto`) with client-to-daemon route forwarding and zero-friction mid-turn failover in `auto` mode.
+  - Unified HTTP and streaming SSE error classifiers (`CONTEXT_HINTS`, `POLICY_HINTS`, `RATE_LIMIT_HINTS`, `QUOTA_HINTS`) across `assemble_compat_sse` and `assemble_responses_sse`: hard billing/credit/spend-limit errors (`402`, `insufficient_quota`, `billing_not_active`, `spending_limit`, `plan_limit`, etc.) and auth errors fast-fail on attempt 1 and cool down account-scoped `profile:<base>` keys, while per-minute rate limits (`429 RESOURCE_EXHAUSTED`) cool down model-scoped `spec:<exact>` keys, and context overflows / policy rejections never trigger cross-provider failover.
+  - Persisted cross-provider cooldowns in `flock`-locked `provider-health.json` (`0600`, fail-closed on lock failure) with global earliest-expiring half-open probes when all pools are cooled, reasoning-state reset + session-ID rotation + pricing update on mid-turn swaps, cooldown display in `yohaku model list`, and `yohaku model health [--reset] [name]`.
+- **Epistemic Prefix-Ultrametric Control (`src/epuc.rs`) & Conflict-Driven Trajectory Control (`src/control.rs`, `src/agent/`, `src/bash.rs`, `src/session.rs`, `src/daemon/`)**:
+  - Added pure-Rust EPUC primitives: Halley-converged Lambert W₋₁ jump-aware pre-cliff cache cushion & q-renewal TTL, O(n) ultrametric drawup, O(T) `u128`-safe Monge CHT cache auditor (`yohaku audit`), bounded SHA-256/HMAC out-of-band provenance lattice (`provenance.json`), and depth-8 Binary CTW stall gate.
+  - Added CDTC (`YOHAKU_CONTROL=off|advise`, zero prompt-cache impact): bounded workspace evidence ledger (`control.json`, `0600`), dominator 1-UIP conflict analysis, conditional nogoods invalidated on file/state changes, Dixit–Pindyck Puiseux hysteresis turn-boundary routing between fast and frontier pools, and crash-safe journaled epistemic rewind (`yohaku rewind`) protected by kernel-managed reentrant `flock` session locks and fail-closed Owner/event provenance guards.
+- **Image validation & recovery (`src/model/wire.rs`, `src/agent/mod.rs`)**:
+  - Required valid image magic bytes during media detection and extended generic HTTP 400 recovery to strip rejected image attachments cleanly before retrying.
+
 ## 0.5.4
 
 Live CLI `/model` switching, interactive & scripted `yohaku model` provider profile management, Anthropic extended thinking effort, REPL turn-error survival, and strict cross-provider credential isolation (`4,982` total / `4,571` non-empty prod LOC, `≤ 343` prod LOC/file, `111` tests, `0` new dependencies).
