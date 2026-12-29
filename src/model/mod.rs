@@ -255,14 +255,45 @@ impl ModelClient {
         }
         Ok(ModelReply {
             text: text.join("\n"), tool_calls: calls, reasoning,
-            usage: Usage { input_tokens: p["usage"]["input_tokens"].as_u64().unwrap_or(0), cache_creation_tokens: 0, cached_tokens: p["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0), output_tokens: p["usage"]["output_tokens"].as_u64().unwrap_or(0), duration_ms: 0 },
+            usage: Usage {
+                input_tokens: p["usage"]["input_tokens"].as_u64().unwrap_or(0),
+                cache_creation_tokens: p["usage"]["input_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0),
+                cached_tokens: p["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+                output_tokens: p["usage"]["output_tokens"].as_u64().unwrap_or(0),
+                duration_ms: 0,
+            },
             truncated: p["status"].as_str() == Some("incomplete"),
         })
     }
 
     fn call_anthropic(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>) -> Result<ModelReply> {
         let mut messages = to_anthropic_msgs(history);
-        if let Some(b) = messages.last_mut().and_then(|m| m["content"].as_array_mut()).and_then(|a| a.last_mut()) { b["cache_control"] = json!({"type": "ephemeral"}); }
+        // If a transient harness note ([harness...] / [harness:...]) was merged into the last user message,
+        // anchor a breakpoint on the persistent block immediately preceding it so the cached prefix survives.
+        if let Some(arr) = messages.last_mut().and_then(|m| m["content"].as_array_mut()) {
+            let last_is_transient = arr.last().and_then(|b| b["text"].as_str()).is_some_and(|t| t.starts_with("[harness:") || t.starts_with("[harness]"));
+            if last_is_transient && arr.len() >= 2 {
+                let before_last = arr.len() - 1;
+                if let Some(b) = arr[..before_last].iter_mut().rev().find(|x| !matches!(x["type"].as_str(), Some("thinking" | "redacted_thinking"))) {
+                    b["cache_control"] = json!({"type": "ephemeral"});
+                }
+            }
+        }
+        // Anthropic 20-block lookback guard: when the trailing assistant+user round adds >= 16 blocks,
+        // anchor a breakpoint on the prior turn's last message (len - 3) so warm KV lookup hits at 0-block
+        // distance regardless of parallel batch size (total <= 4 breakpoints: system + anchor + pre-transient + last).
+        let tail_blocks: usize = messages.iter().rev().take(2).filter_map(|m| m["content"].as_array().map(Vec::len)).sum();
+        if tail_blocks >= 16 {
+            let anchor = if messages.len() >= 3 { Some(messages.len() - 3) } else if messages.len() == 2 { Some(0) } else { None };
+            if let Some(idx) = anchor {
+                if let Some(b) = messages[idx]["content"].as_array_mut().and_then(|a| a.iter_mut().rev().find(|x| !matches!(x["type"].as_str(), Some("thinking" | "redacted_thinking")))) {
+                    b["cache_control"] = json!({"type": "ephemeral"});
+                }
+            }
+        }
+        if let Some(b) = messages.last_mut().and_then(|m| m["content"].as_array_mut()).and_then(|a| a.iter_mut().rev().find(|x| !matches!(x["type"].as_str(), Some("thinking" | "redacted_thinking")))) {
+            b["cache_control"] = json!({"type": "ephemeral"});
+        }
         let budget = effort.and_then(|e| match e {
             "minimal" => Some(1024u64), "low" => Some(2048), "medium" => Some(8192), "high" => Some(16384), "xhigh" | "max" => Some(32768), _ => None,
         });

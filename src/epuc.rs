@@ -187,6 +187,96 @@ pub fn offline_monge_cht(deltas: &[u64], residuals: &[u64], alpha: f64, lag_d: u
     dp[u_max]
 }
 
+/// Cache-aware per-group compaction parameters (tokens, removable tokens, expected risk penalty).
+#[derive(Clone, Copy, Debug)]
+pub struct GroupCost { pub tokens: f64, pub removable: f64, pub risk: f64 }
+
+/// Exact O(n)-time, O(1)-space Cache-Aware Optimal Suffix Sweep:
+/// Compaction subset U with earliest cut k = min U rewrites surviving suffix tokens at penalty
+/// (omega - alpha) and earns alpha*H per removed token over H >= 1 future calls:
+///   G(U) = -(omega - alpha)*S_k + sum_{i in U} ((alpha*H + (omega - alpha))*r_i - risk_i)
+/// Returns Some((best_cut_idx, best_gain)) iff best_gain strictly exceeds numerical break-even tolerance.
+pub fn optimal_cache_sweep(groups: &[GroupCost], alpha_read: f64, omega_write: f64, horizon: f64) -> Option<(usize, f64)> {
+    if groups.is_empty() || !alpha_read.is_finite() || !omega_write.is_finite() || !horizon.is_finite() || horizon < 1.0
+        || groups.iter().any(|g| !g.tokens.is_finite() || !g.removable.is_finite() || !g.risk.is_finite()) {
+        return None;
+    }
+    let a = alpha_read.max(0.0);
+    let write_pen = (omega_write.max(0.0) - a).max(0.0);
+    let rem_mult = a * horizon + write_pen;
+    let (mut suf_tok, mut suf_pos, mut best_gain, mut best_k) = (0.0_f64, 0.0_f64, 0.0_f64, None);
+    for (k, g) in groups.iter().enumerate().rev() {
+        let tok = g.tokens.max(0.0);
+        let rem = g.removable.clamp(0.0, tok);
+        let v_k = rem_mult * rem - g.risk.max(0.0);
+        suf_tok += tok;
+        let gain = v_k + suf_pos - write_pen * suf_tok;
+        let tol = 1e-9 * (1.0 + suf_tok * rem_mult + suf_pos.abs());
+        if gain > best_gain.max(tol) { best_gain = gain; best_k = Some(k); }
+        if v_k > 0.0 { suf_pos += v_k; }
+    }
+    best_k.map(|k| (k, best_gain))
+}
+
+/// Two-Write Square-Root Law: optimal generational compaction flush period
+/// m* = sqrt(2 * (omega - alpha) * nursery_rounds / (alpha * dead_frac)).
+/// Returns 1.0 when rewrite penalty is zero; returns +inf when read rent is zero with positive rewrite cost.
+pub fn generational_flush_period(alpha_read: f64, omega_write: f64, nursery_rounds: f64, dead_frac: f64) -> f64 {
+    if !alpha_read.is_finite() || !omega_write.is_finite() || !nursery_rounds.is_finite() || !dead_frac.is_finite() {
+        return f64::INFINITY;
+    }
+    let a = alpha_read.max(0.0);
+    let write_pen = (omega_write.max(0.0) - a).max(0.0);
+    if write_pen <= 0.0 { return 1.0; }
+    if a <= 0.0 || dead_frac <= 0.0 || nursery_rounds <= 0.0 { return f64::INFINITY; }
+    ((2.0 * write_pen * nursery_rounds) / (a * dead_frac)).sqrt().max(1.0)
+}
+
+/// 2-Competitive Online TCP-Ack / Ski-Rental flush trigger: flush once cumulative dead-token
+/// read rent `alpha_read * dead_tok_rounds` reaches the one-time rewrite cost.
+pub fn should_generational_flush(dead_tok_rounds: f64, alpha_read: f64, rewrite_cost: f64) -> bool {
+    dead_tok_rounds.is_finite() && alpha_read.is_finite() && rewrite_cost.is_finite()
+        && dead_tok_rounds > 0.0 && alpha_read > 0.0 && rewrite_cost >= 0.0
+        && alpha_read * dead_tok_rounds >= rewrite_cost
+}
+
+/// Empirical Beta-Bernoulli survival-analysis remaining-round horizon (Beta(3, 12) prior:
+/// exact finite posterior-predictive expected remaining calls = 1 + 12 / (3 - 1) = 7.0).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SurvivalHorizon { #[serde(default)] pub completions: u32, #[serde(default)] pub continuations: u32 }
+
+impl SurvivalHorizon {
+    pub fn observe_continue(&mut self) { self.continuations = self.continuations.saturating_add(1); }
+    pub fn observe_complete(&mut self) { self.completions = self.completions.saturating_add(1); }
+
+    fn posterior_ab(self) -> (f64, f64) { (3.0 + f64::from(self.completions), 12.0 + f64::from(self.continuations)) }
+
+    /// Exact Beta-Bernoulli posterior-predictive truncated expected remaining calls:
+    /// S_0 = 1, S_{k+1} = S_k * (b + k) / (a + b + k), E[min(N, H)] = sum_{k=0}^{H-1} S_k.
+    pub fn expected_remaining(self, hard_cap: usize) -> f64 {
+        let cap = hard_cap.max(1);
+        let (a, b) = self.posterior_ab();
+        let (mut s, mut sum) = (1.0_f64, 0.0_f64);
+        for k in 0..cap {
+            sum += s;
+            s *= (b + k as f64) / (a + b + k as f64);
+            if s < 1e-12 { break; }
+        }
+        sum.clamp(1.0, cap as f64)
+    }
+
+    /// Conservative (+1 sigma upper-hazard plug-in) remaining calls to prevent over-pruning or premature switches.
+    pub fn conservative_remaining(self, hard_cap: usize) -> usize {
+        let cap = hard_cap.max(1);
+        let (a, b) = self.posterior_ab();
+        let n = a + b;
+        let mean = a / n;
+        let std = ((a * b) / (n * n * (n + 1.0))).sqrt();
+        let h_cons = (mean + std).clamp(1e-4, 0.95);
+        (crate::control::truncated_geom_moments(h_cons, cap).0.round() as usize).clamp(1, cap)
+    }
+}
+
 // ---- Bounded Out-of-Band Product Lattice Provenance (Authority x Taint) ----
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -667,10 +757,9 @@ impl EpucEngine {
         self.ctw.update_bytes(&build_round_witness_digest(&specs, ws_hash));
 
         let q = if self.ttl_trials >= 2 { (self.ttl_hits as f64 + 1.0) / (self.ttl_trials as f64 + 2.0) } else { 0.95 };
-        let truly_cold = self.cache_ratio < 0.05;
         let kv = if !self.cache_observed { format!("kv=init(a={:.1})", self.alpha) }
             else if self.cache_hot { format!("kv=hot({:.0}%,a={:.1})", self.cache_ratio * 100.0, self.alpha) }
-            else if truly_cold { format!("kv=cold(free_prune,a={:.1})", self.alpha) }
+            else if self.cache_ratio < 0.05 { format!("kv=cold(a={:.1})", self.alpha) }
             else { format!("kv=partial({:.0}%,a={:.1})", self.cache_ratio * 100.0, self.alpha) };
         let (mut parts, mut advisory) = (vec![kv], None);
 
@@ -684,9 +773,6 @@ impl EpucEngine {
                 let hint = if u > 0.0 && k < history.len() { format!("; optimal suffix sweep starts at msg #{k} in $YOHAKU_HISTORY.") } else { "; condense stale messages in $YOHAKU_HISTORY.".into() };
                 advisory = Some(format!("[epuc] Context ({}k) entered jump-aware pre-cliff cushion ({}k below {}k {:.1}x cliff){hint}", self.last_in / 1000, cushion / 1000, th / 1000, mult));
             }
-        }
-        if advisory.is_none() && self.ttl_trials >= 2 && !self.cache_hot && truly_cold && self.last_in >= 32_000 {
-            advisory = Some(format!("[epuc] KV cache is cold (hit={:.0}%): pruning stale messages in $YOHAKU_HISTORY now has zero cache-invalidation penalty (instant Round-1 ROI).", self.cache_ratio * 100.0));
         }
         let sr_bits = self.ctw.sr_bits();
         parts.push(format!("ctw_sr={sr_bits:.1}b"));
@@ -727,6 +813,13 @@ pub fn audit_session(paths: &SessionPaths, pricing: &Pricing, is_anthropic: bool
     let no_prune: f64 = r_e.iter().enumerate().map(|(i, &d)| (d as f64) * (r_e.len().saturating_sub(i + 2) as f64)).sum();
     let monge_opt = offline_monge_cht(&r_e, &r_d, alpha, 2);
     let (drawup_u, cut_k) = ultrametric_drawup(&msg_e, &msg_d, alpha, 0.05);
+    let (alpha_read, omega_write, _) = pricing.normalized_rates(is_anthropic);
+    let ctrl_horizon = if paths.control_path().exists() {
+        let st = crate::control::ControlState::load_or_default(paths);
+        if st.corrupt { SurvivalHorizon::default() } else { st.horizon }
+    } else { SurvivalHorizon::default() };
+    let groups: Vec<GroupCost> = msg_e.iter().zip(&msg_d).map(|(&e, &d)| GroupCost { tokens: (e + d) as f64, removable: e as f64, risk: 0.0 }).collect();
+    let sweep = optimal_cache_sweep(&groups, alpha_read, omega_write, ctrl_horizon.expected_remaining(1000));
     let prov_path = paths.provenance_path();
     let (prov_n, prov_valid, prov_err) = if !prov_path.exists() { (0, true, None) } else {
         match read_session_mac_key(paths).zip(read_json::<ProvenanceFile>(&prov_path)) {
@@ -739,6 +832,8 @@ pub fn audit_session(paths: &SessionPaths, pricing: &Pricing, is_anthropic: bool
         "no_prune_excess_cached_tok_rounds": no_prune.round(), "monge_cht_opt_excess_d2": monge_opt.round(),
         "potential_excess_savings_pct": if no_prune > 0.0 { ((1.0 - monge_opt / no_prune) * 100.0).clamp(0.0, 100.0) } else { 0.0 },
         "ultrametric_drawup_u": drawup_u.round(), "ultrametric_optimal_cut_idx": if drawup_u > 0.0 && cut_k < history.len() { json!(cut_k) } else { Value::Null },
+        "optimal_cache_sweep_cut": sweep.map(|(k, _)| json!(k)).unwrap_or(Value::Null),
+        "optimal_cache_sweep_gain": sweep.map(|(_, g)| g.round()).unwrap_or(0.0),
         "provenance_records": prov_n, "provenance_valid": prov_valid, "provenance_error": prov_err,
         "pending_rewind_journal": paths.rewind_journal_path().is_file(),
         "control": crate::control::audit_control_summary(paths),
@@ -852,5 +947,65 @@ mod tests {
         assert!(ProvenanceLedger::load_or_new(&paths).tampered);
         paths.reset().unwrap();
         assert!(!paths.provenance_path().exists());
+    }
+
+    #[test]
+    fn optimal_cache_sweep_matches_exhaustive_2n_oracle_plus_generational_and_survival() {
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
+        for case in 0..50usize {
+            let n = 1 + (case % 11);
+            let alpha = 0.05 + ((next() % 25) as f64) * 0.01;
+            let omega = alpha + ((next() % 130) as f64) * 0.01;
+            let horizon = 1.0 + (next() % 25) as f64;
+            let groups: Vec<GroupCost> = (0..n).map(|_| {
+                let tok = 50.0 + (next() % 4000) as f64;
+                let rem = if next() % 3 == 0 { 0.0 } else { ((next() % 101) as f64 / 100.0) * tok };
+                let risk = (next() % 800) as f64;
+                GroupCost { tokens: tok, removable: rem, risk }
+            }).collect();
+            // Exhaustive 2^n physical baseline-minus-compacted evaluation:
+            let base_cost: f64 = groups.iter().map(|g| alpha * horizon * g.tokens).sum();
+            let mut best_bf = 0.0_f64;
+            for mask in 1usize..(1usize << n) {
+                let k = mask.trailing_zeros() as usize;
+                let mut cost = 0.0_f64;
+                for (i, g) in groups.iter().enumerate() {
+                    if i < k {
+                        cost += alpha * horizon * g.tokens;
+                    } else if (mask & (1usize << i)) != 0 {
+                        cost += (omega + alpha * (horizon - 1.0)) * (g.tokens - g.removable) + g.risk;
+                    } else {
+                        cost += (omega + alpha * (horizon - 1.0)) * g.tokens;
+                    }
+                }
+                best_bf = best_bf.max(base_cost - cost);
+            }
+            let got = optimal_cache_sweep(&groups, alpha, omega, horizon);
+            if best_bf <= 1e-9 {
+                assert!(got.is_none() || got.unwrap().1 <= 1e-7, "case {case}: expected None/0, got {got:?}");
+            } else {
+                let (_, g_val) = got.expect("positive brute-force gain must be found");
+                assert!((g_val - best_bf).abs() <= 1e-6 * (1.0 + best_bf), "case {case}: sweep={g_val} bf={best_bf}");
+            }
+        }
+        // Exact break-even (gain = 0) must return None, and NaN fields must be rejected:
+        assert!(optimal_cache_sweep(&[GroupCost { tokens: 138.0, removable: 90.0, risk: 0.0 }, GroupCost { tokens: 32.0, removable: 0.0, risk: 0.0 }], 0.1, 1.0, 8.0).is_none());
+        assert!(optimal_cache_sweep(&[GroupCost { tokens: 100.0, removable: 90.0, risk: f64::NAN }], 0.1, 1.0, 8.0).is_none());
+        // Two-Write Square-Root Law & 2-competitive online ski-rental trigger:
+        assert!((generational_flush_period(0.1, 1.25, 2.0, 0.5) - (2.0 * 1.15 * 2.0 / 0.05_f64).sqrt()).abs() < 1e-12);
+        assert!(generational_flush_period(0.1, 1.25, 2.0, 0.0).is_infinite());
+        assert!(generational_flush_period(0.0, 1.25, 2.0, 0.5).is_infinite());
+        assert_eq!(generational_flush_period(0.1, 0.1, 2.0, 0.5), 1.0);
+        assert!(should_generational_flush(1200.0, 0.1, 115.0) && !should_generational_flush(1100.0, 0.1, 115.0));
+        // SurvivalHorizon Beta(3, 12) prior -> exact posterior-predictive mean = 7.0; responds to continuations & completions:
+        let mut sh = SurvivalHorizon::default();
+        assert!((sh.expected_remaining(1000) - 7.0).abs() < 0.05, "got {}", sh.expected_remaining(1000));
+        assert!((2..=5).contains(&sh.conservative_remaining(1000)));
+        let c0 = sh.conservative_remaining(1000);
+        for _ in 0..20 { sh.observe_continue(); }
+        assert!(sh.conservative_remaining(1000) > c0);
+        for _ in 0..30 { sh.observe_complete(); }
+        assert!(sh.conservative_remaining(1000) <= c0);
     }
 }

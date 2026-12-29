@@ -553,9 +553,13 @@ fn wraps_up_cleanly_at_hard_cap_and_rejects_rogue_wrap_up_calls() {
     assert!(serde_json::to_string(&captured[0]).unwrap().contains("Last tool round (1/1)"));
     let wrap_msgs = captured[1]["messages"].as_array().unwrap();
     let tool_msg = wrap_msgs.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == "c1").expect("tool output");
-    let tool_json: Value = serde_json::from_str(tool_msg["content"].as_str().unwrap().split("\n[meter]").next().unwrap()).unwrap();
-    assert_eq!(tool_json["exit_code"], 0);
-    assert!(tool_json["output"].as_str().unwrap().contains("step-one-ok"));
+    let raw_tool = tool_msg["content"].as_str().unwrap().split("\n[meter]").next().unwrap();
+    if let Ok(tool_json) = serde_json::from_str::<Value>(raw_tool) {
+        assert_eq!(tool_json["exit_code"], 0);
+        assert!(tool_json["output"].as_str().unwrap().contains("step-one-ok"));
+    } else {
+        assert!(raw_tool.starts_with("exit=0 ") && raw_tool.contains("step-one-ok"), "unexpected compact tool receipt: {raw_tool}");
+    }
     assert_eq!(wrap_msgs.last().unwrap()["role"], "user");
     assert!(wrap_msgs.last().unwrap()["content"].as_str().unwrap().contains("Tool execution has ended for this turn"));
 
@@ -634,8 +638,8 @@ fn parallel_calls_warnings_rollback_cancel_overflow_and_truncation_exhaustion() 
     let r1_msgs = captured[1]["messages"].as_array().unwrap();
     let tool_msgs_r1: Vec<&str> = r1_msgs.iter().filter(|m| m["role"] == "tool").filter_map(|m| m["content"].as_str()).collect();
     assert_eq!(tool_msgs_r1.len(), 2);
-    assert!(!tool_msgs_r1[0].contains("5 tool rounds remain"));
-    assert!(tool_msgs_r1[1].contains("5 tool rounds remain") && tool_msgs_r1[1].contains("round=1/6 remaining=5 turn_tools=2"));
+    assert!(!tool_msgs_r1[0].contains("[meter]") && !tool_msgs_r1[0].contains("5 tool rounds remain"));
+    assert!(tool_msgs_r1[1].contains("[meter]") && tool_msgs_r1[1].contains("5 tool rounds remain") && tool_msgs_r1[1].contains("round=1/6 remaining=5 turn_tools=2"));
     let r5_last = captured[5]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
     assert!(r5_last.contains("Last tool round remaining"));
 
@@ -795,9 +799,13 @@ fn epuc_cdtc_advisories_provenance_and_disabled_equivalence() {
     assert_eq!(run_turn(&ModelClient::new(cfg).unwrap(), &p_adv, &opts_adv, "Fix a.rs", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap().reply, "ADV_OK");
     let reqs_adv = seen_adv.lock().unwrap();
     assert!(reqs_adv[1].contains("epuc[") && reqs_adv[1].contains("cliff_in=") && reqs_adv[1].contains("cdtc[") && reqs_adv[1].contains("df=1"));
+    assert!(!reqs_adv[1].contains("free_prune"), "unsound free_prune label must be removed");
     assert!(reqs_adv.iter().any(|s| s.contains("[cdtc] Conflict DAG 1-UIP cut at msg #1")));
     assert_eq!(crate::control::rewind_session(&p_adv, None, None, true).unwrap()["cut_msg"], 1);
-    assert_eq!(crate::epuc::audit_session(&p_adv, &session::Pricing::default(), false).unwrap()["provenance_valid"], true);
+    let audit = crate::epuc::audit_session(&p_adv, &session::Pricing::default(), false).unwrap();
+    assert_eq!(audit["provenance_valid"], true);
+    assert!(audit.get("optimal_cache_sweep_gain").is_some());
+    assert!(audit["control"].get("survival_expected_remaining").is_some());
     p_adv.reset().unwrap();
     assert!(!p_adv.control_path().exists() && !p_adv.provenance_path().exists());
 
@@ -917,4 +925,51 @@ fn mid_turn_credit_failover_http_sse_and_off_shadow_isolation() {
         assert!(run_turn(&ModelClient::new(mock_provider(q_url.clone(), "m")).unwrap(), &p_iso, &opts_iso, "hi", &[], &Arc::new(AtomicBool::new(false)), |_| {}).is_err());
         assert!(crate::control::load_provider_health(&p_iso.root).is_empty());
     }
+}
+
+#[test]
+fn prefetch_parses_raw_python_traceback_and_respects_control_off_and_last_round() {
+    let dir = TempDir::new("yh-pf-e2e");
+    let py_err_cmd = if cfg!(windows) {
+        "Write-Output 'Traceback (most recent call last):'; Write-Output '  File \"src/app.py\", line 2, in run'; exit 1"
+    } else {
+        "printf 'Traceback (most recent call last):\\n  File \"src/app.py\", line 2, in run\\n'; exit 1"
+    };
+    let run_case = |name: &str, mode: crate::control::ControlMode, route: crate::control::RoutePolicy, max_rounds: usize| -> String {
+        let p = SessionPaths::from_root(&dir, name);
+        p.ensure_dirs().unwrap();
+        fs::create_dir_all(p.workspace.join("src")).unwrap();
+        fs::write(p.workspace.join("src/app.py"), "def run():\n    return 1 / 0  # PREFETCH_MARKER_42\n").unwrap();
+        let reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let r2 = reqs.clone();
+        let cmd = py_err_cmd.to_owned();
+        let url = spawn_mock_http(move |step, req| {
+            r2.lock().unwrap().push(serde_json::to_string(&req).unwrap());
+            if step == 0 {
+                (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "py1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}}]}}], "usage": {"prompt_tokens": 5000, "completion_tokens": 20}}))
+            } else {
+                (200, json!({"choices": [{"message": {"role": "assistant", "content": "DONE"}}], "usage": {"prompt_tokens": 5200, "completion_tokens": 10}}))
+            }
+        });
+        let opts = AgentOptions { control_mode: mode, route_policy: route, max_rounds, checkpoint_rounds: 0, ..AgentOptions::default() };
+        run_turn(&ModelClient::new(mock_provider(url, "mock")).unwrap(), &p, &opts, "debug", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        let req1 = reqs.lock().unwrap()[1].clone();
+        req1
+    };
+
+    // 1. Control=Off even with RouteMode=Shadow -> NEVER runs prefetch.
+    let off_req = run_case("pf-off", crate::control::ControlMode::Off, crate::control::RoutePolicy::from_args(Some("fast"), Some("shadow")), 5);
+    assert!(!off_req.contains("[prefetch ") && !off_req.contains("PREFETCH_MARKER_42"));
+
+    // 2. Control=Advise on last round (max_rounds=1, remaining=0) -> NEVER prefetches when no tool round remains.
+    let last_req = run_case("pf-last", crate::control::ControlMode::Advise, crate::control::RoutePolicy::default(), 1);
+    assert!(!last_req.contains("[prefetch ") && !last_req.contains("PREFETCH_MARKER_42"));
+
+    // 3. Control=Advise with remaining > 0 -> parses raw Python File "src/app.py", line 2 and injects scrubbed read-only span!
+    // Try up to 4 sessions in case one hits the 10% deterministic randomized holdout.
+    let any_prefetched = (0..4).any(|i| {
+        let adv_req = run_case(&format!("pf-adv-{i}"), crate::control::ControlMode::Advise, crate::control::RoutePolicy::default(), 5);
+        adv_req.contains("[prefetch src/app.py:L1-L2") && adv_req.contains("PREFETCH_MARKER_42")
+    });
+    assert!(any_prefetched, "Advise mode with remaining > 0 must prefetch raw Python traceback locator");
 }

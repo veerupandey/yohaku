@@ -918,3 +918,56 @@ fn anthropic_accounts_for_cache_creation_input_tokens_and_write_pricing() {
     assert!((m.estimated_cost_usd - 0.1785).abs() < 1e-9, "got {}", m.estimated_cost_usd);
     assert_eq!(m.cache_write_tokens, 40_000);
 }
+
+#[test]
+fn responses_cache_write_tokens_and_anthropic_20_block_breakpoint_guard() {
+    use super::ModelClient;
+    use crate::test_util::spawn_mock_http;
+    use std::sync::{Arc, Mutex};
+
+    // 1. OpenAI Responses API parses input_tokens_details.cache_write_tokens into cache_creation_tokens (both streaming and YOHAKU_NO_STREAM=1).
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || if let Ok((mut st, _)) = l.accept() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let mut r = BufReader::new(st.try_clone().unwrap());
+        let (mut line, mut cl) = (String::new(), 0usize);
+        while r.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+            if let Some((k, v)) = line.trim().split_once(':') { if k.eq_ignore_ascii_case("content-length") { cl = v.trim().parse().unwrap_or(0); } }
+            line.clear();
+        }
+        let mut b = vec![0u8; cl]; let _ = r.read_exact(&mut b);
+        let req: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+        let resp_json = json!({"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "OK"}]}], "usage": {"input_tokens": 5000, "output_tokens": 20, "input_tokens_details": {"cached_tokens": 3000, "cache_write_tokens": 1200}}});
+        let (ctype, body) = if req["stream"].as_bool() == Some(true) {
+            ("text/event-stream", format!("event: response.completed\ndata: {}\n\n", json!({"type": "response.completed", "response": resp_json})))
+        } else {
+            ("application/json", resp_json.to_string())
+        };
+        let _ = st.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+    });
+    let cfg_r = ProviderConfig { protocol: Protocol::OpenAiResponses, url: format!("http://127.0.0.1:{port}/v1/responses"), api_key: "sk-o".into(), model: "gpt-test".into(), effort: None, context_window: None, pricing: Default::default() };
+    let rep_r = ModelClient::new(cfg_r).unwrap().complete_with_workspace("s-r", "sys", &[json!({"role": "user", "content": "hi"})], None).unwrap();
+    assert_eq!((rep_r.usage.input_tokens, rep_r.usage.cached_tokens, rep_r.usage.cache_creation_tokens), (5000, 3000, 1200));
+
+    // 2. Anthropic 20-block lookback guard adds a second breakpoint on messages[len-3] when a large parallel batch (>=16 blocks) arrives, keeping total breakpoints <= 3.
+    let captured: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let cap2 = captured.clone();
+    let url_a = spawn_mock_http(move |_, req| {
+        *cap2.lock().unwrap() = Some(req);
+        (200, json!({"content": [{"type": "text", "text": "OK"}], "stop_reason": "end_turn", "usage": {"input_tokens": 100, "output_tokens": 5}}))
+    });
+    let mut hist = vec![json!({"role": "user", "content": "initial prompt"})];
+    let calls: Vec<serde_json::Value> = (0..10).map(|i| json!({"id": format!("c{i}"), "name": "bash", "arguments": {"command": "echo hi"}})).collect();
+    hist.push(json!({"role": "assistant", "content": "", "tool_calls": calls}));
+    for i in 0..10 { hist.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": "exit=0 1ms stdout=3 stderr=0\nhi\n"})); }
+    let cfg_a = ProviderConfig { protocol: Protocol::Anthropic, url: url_a, api_key: "sk-a".into(), model: "claude-test".into(), effort: None, context_window: None, pricing: Default::default() };
+    ModelClient::new(cfg_a).unwrap().complete_with_workspace("s-a", "sys", &hist, None).unwrap();
+    let req = captured.lock().unwrap().clone().unwrap();
+    let msgs = req["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 3);
+    assert!(msgs[0]["content"][0].get("cache_control").is_some(), "prior-turn anchor messages[len-3] must receive cache_control");
+    assert!(msgs[2]["content"].as_array().unwrap().last().unwrap().get("cache_control").is_some(), "last block must receive cache_control");
+    let total_cc = serde_json::to_string(&req).unwrap().matches("\"cache_control\"").count();
+    assert_eq!(total_cc, 3, "system + anchor + last = 3 breakpoints <= 4 limit");
+}

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.1
+
+Mathematical Token-Economics Engine ("Less Tokens, More Work") — Lossless Marginal Receipt Coding, single-batch telemetry, Anthropic 20-block lookback & transient-note breakpoint guards, OpenAI Responses `cache_write_tokens` accounting, exact O(n) Cache-Aware Optimal Suffix Sweep, Beta(3, 12) Survival-Analysis Horizon, Two-Write Generational Flush Law, and Rhys–Picard s–t Min-Cut Speculative Read-Prefetch (`7,431` raw / `6,825` non-blank prod LOC, `132` tests, `0` new dependencies, `0` prompt words added).
+
+- **Lossless Marginal Receipt Coding & Single-Batch Telemetry (`src/bash.rs`, `src/memory.rs`, `src/agent/mod.rs`)**:
+  - Emits compact unescaped text (`exit=0 <ms>ms stdout=<n> stderr=<m>\n<out>`) for clean untruncated successes whenever estimated tokens strictly shrink by `>= 4` tokens and no `stdout_path`/`stderr_path`, bare `\r`, C1/zero-width/line-separator controls, or forged `[meter]`/`[harness`/`[prefetch`/`[epuc]`/`[cdtc]` markers appear (Windows CRLF preserved; opt-out via `YOHAKU_COMPACT_RECEIPTS=0|off|false`), while keeping canonical JSON for ATIF, EPUC, and CDTC.
+  - Emits `[meter]` once on the final tool call of each parallel batch (`idx == last_idx`) instead of duplicating it across every tool message, and parses compact `exit=<N>` headers during MTR compaction.
+- **KV-Cache Accounting & Protocol Guards (`src/session.rs`, `src/model/mod.rs`)**:
+  - Unified protocol-aware `Pricing::effective_rates()` and `Pricing::normalized_rates()` `(alpha_read, omega_write, beta_out)` across metering and optimization, preserving explicit zero rates.
+  - Added OpenAI Responses `input_tokens_details.cache_write_tokens` accounting (`cache_creation_tokens`) and Anthropic prompt-cache breakpoint guards: persistent-prefix breakpoint before merged transient harness notes plus a `len - 3` prior-turn anchor whenever a trailing round adds `>= 16` blocks (staying within Anthropic's 4-breakpoint limit).
+- **Cache-Aware Optimal Suffix Sweep, Survival Horizon, & Generational Laws (`src/epuc.rs`, `src/control.rs`)**:
+  - Added exact O(n)-time, O(1)-space `optimal_cache_sweep()` (verified against exhaustive 2ⁿ oracles with scale-aware break-even tolerance), `generational_flush_period()` (Two-Write Square-Root Law), `should_generational_flush()` (2-competitive online ski-rental trigger), and exact `Beta(3, 12)` posterior-predictive `SurvivalHorizon` (replacing hardcoded `max_rounds = 1000` in CDTC backjump ROI, Dixit–Pindyck routing bands, and `yohaku audit`).
+  - Removed the unsound `kv=cold(free_prune)` / zero-penalty pruning claim after already-warmed cold calls.
+- **Rhys–Picard s–t Min-Cut Speculative Read-Prefetch (`src/diag.rs`, `src/agent/mod.rs`, `src/control.rs`, `src/secrets.rs`)**:
+  - Added pure-Rust `PrefetchEngine` (strictly gated on `YOHAKU_CONTROL != off`, `YOHAKU_PREFETCH != 0|off|false`, and `remaining > 0`): exact Dinic max-flow / s–t min-cut solver (`rhys_picard_min_cut`) with exact byte-bounded subset fallback, rank-preserving pattern learning persisted in `control.json`, and unbiased uncensored 10% holdout observation (including turn-end misses).
+  - Enforces workspace-canonical path containment, raw + canonical segment-level sensitive-file denylisting, `O_NOFOLLOW | O_NONBLOCK` + `nlink == 1` + bounded `Read::take`, outward line-windowing from the failing line with exact emitted `L{lo}-L{hi}` headers, and fresh turn-start ∪ live secret redaction (including CRLF/LF multiline variants across `Redactor::from_map()` and `needles()`).
+
 ## 0.6.0
 
 3-Wave mathematical & low-level runtime upgrade — single-pass all-phase streaming secret redaction, kernel-exact non-stalling pipe capture (`KCC-B1`), Monotonic Transactional Transcript Recovery (`MTR`), generation-fenced provider probe leases & schedules, target-fenced browser handoff, and Exit-Conditioned Streaming Diagnostic Matching (`EC-SDM+`) (`6,882` raw / `6,315` non-blank prod LOC, `128` tests, `0` new dependencies, `0` prompt words added).

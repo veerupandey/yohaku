@@ -454,12 +454,13 @@ pub struct ControlState {
     #[serde(default)] pub last_alpha: f64, #[serde(default)] pub last_h_rem: usize,
     pub next_nogood_id: u64, #[serde(default)] pub strikes_by_key: HashMap<String, u32>,
     pub rounds: VecDeque<RoundEvidence>, pub nogoods: VecDeque<ConditionalNogood>,
-    pub router: RouterState, #[serde(skip)] pub corrupt: bool,
+    pub router: RouterState, #[serde(default)] pub horizon: crate::epuc::SurvivalHorizon,
+    #[serde(default)] pub prefetch_masks: Vec<u8>, #[serde(skip)] pub corrupt: bool,
 }
 
 impl Default for ControlState {
     fn default() -> Self {
-        Self { version: 1, history_generation: 1, total_rounds: 0, residual_taint: Taint::Clean, last_ctw_sr_bits: 0.0, last_ctw_stall: false, last_alpha: 10.0, last_h_rem: 20, next_nogood_id: 1, strikes_by_key: HashMap::new(), rounds: VecDeque::new(), nogoods: VecDeque::new(), router: RouterState::default(), corrupt: false }
+        Self { version: 1, history_generation: 1, total_rounds: 0, residual_taint: Taint::Clean, last_ctw_sr_bits: 0.0, last_ctw_stall: false, last_alpha: 10.0, last_h_rem: 20, next_nogood_id: 1, strikes_by_key: HashMap::new(), rounds: VecDeque::new(), nogoods: VecDeque::new(), router: RouterState::default(), horizon: crate::epuc::SurvivalHorizon::default(), prefetch_masks: Vec::new(), corrupt: false }
     }
 }
 
@@ -940,7 +941,7 @@ pub fn select_turn_provider(
     let (theta_up, theta_down) = match (&fast_pick, &front_pick) {
         (Some((_, fc, _)), Some((_, hc, _))) => dixit_pindyck_bands(
             l_tok, eff_rate(&fc.pricing, 0.20), fc.pricing.asymmetry_alpha(fc.protocol == Protocol::Anthropic), fresh_cache_ratio(&st.router.fast_cache, &pkey_of(fc), now),
-            eff_rate(&hc.pricing, 1.00), hc.pricing.asymmetry_alpha(hc.protocol == Protocol::Anthropic), fresh_cache_ratio(&st.router.frontier_cache, &pkey_of(hc), now), max_rounds,
+            eff_rate(&hc.pricing, 1.00), hc.pricing.asymmetry_alpha(hc.protocol == Protocol::Anthropic), fresh_cache_ratio(&st.router.frontier_cache, &pkey_of(hc), now), st.horizon.conservative_remaining(max_rounds),
         ),
         _ => (0.75, 0.25),
     };
@@ -1083,9 +1084,11 @@ impl ControlEngine {
         let mut_cnt = deltas.len();
 
         self.state.total_rounds = self.state.total_rounds.saturating_add(1);
+        self.state.horizon.observe_continue();
+        let eff_h = self.state.horizon.conservative_remaining(h_rem);
         self.state.residual_taint = self.state.residual_taint.max(round_taint);
         self.state.last_ctw_sr_bits = ctw_sr_bits; self.state.last_ctw_stall = ctw_stall;
-        self.state.last_alpha = alpha; self.state.last_h_rem = h_rem.max(1);
+        self.state.last_alpha = alpha; self.state.last_h_rem = eff_h;
         self.state.rounds.push_back(RoundEvidence {
             round: self.state.total_rounds, msg_start, msg_end: history.len(), history_generation: self.state.history_generation,
             tokens_at_start, taint: round_taint, mutated_files: deltas, referenced_files: referenced,
@@ -1095,7 +1098,7 @@ impl ControlEngine {
         self.state.update_difficulty(&receipts, mut_cnt, ctw_sr_bits, any_trunc || deltas_trunc, edit_reverted);
         if let Some(snap) = &self.last_snap { self.state.prune_nogoods(&paths.workspace, snap, self.hash_content, &ok_actions); }
 
-        let proposal = self.state.propose_backjump(prov, history, ctw_sr_bits, ctw_stall, alpha, cur_tokens, h_rem);
+        let proposal = self.state.propose_backjump(prov, history, ctw_sr_bits, ctw_stall, alpha, cur_tokens, eff_h);
         let tier_lbl = self.active_tier.map_or("incumbent", |t| match t { Tier::Fast => "fast", Tier::Frontier => "frontier" });
         let tag = format!(
             "cdtc[u={:.2} tier={tier_lbl}{}{}]", self.state.router.difficulty,
@@ -1108,6 +1111,7 @@ impl ControlEngine {
         (Some(tag), advisory)
     }
 
+    pub fn observe_turn_complete(&mut self) { if self.enabled { self.state.horizon.observe_complete(); } }
     pub fn persist(&self, paths: &SessionPaths) { if self.enabled { let _ = self.state.save(paths); } }
 }
 
@@ -1257,6 +1261,7 @@ pub fn audit_control_summary(paths: &SessionPaths) -> Value {
         "enabled": true, "corrupt": false, "history_generation": st.history_generation, "rounds_tracked": st.rounds.len(),
         "active_nogoods": st.nogoods.len(), "residual_taint": st.residual_taint, "router_active_tier": st.router.active,
         "router_difficulty": (st.router.difficulty * 1000.0).round() / 1000.0, "router_switches": st.router.switches,
+        "survival_expected_remaining": (st.horizon.expected_remaining(1000) * 10.0).round() / 10.0,
         "last_route_decision": st.router.last_decision, "proposed_cut_msg": proposal.as_ref().map(|p| p.msg_cut),
     })
 }

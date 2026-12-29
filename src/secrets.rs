@@ -201,6 +201,18 @@ impl AcMatcher {
 #[derive(Clone)]
 pub struct Redactor { raw_ac: AcMatcher, dec_ac: AcMatcher, max_b64_span: usize, max_hex_span: usize }
 
+fn secret_variants(secrets: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for val in secrets.values().filter(|v| v.len() >= 4) {
+        out.push(val.clone());
+        if val.contains("\r\n") {
+            let lf = val.replace("\r\n", "\n");
+            if lf.len() >= 4 { out.push(lf); }
+        }
+    }
+    out
+}
+
 impl Redactor {
     fn from_matchers(raw_ac: AcMatcher, dec_ac: AcMatcher) -> Self {
         let max_b64_span = if dec_ac.max_len > 0 { ((dec_ac.max_len * 4) / 3).saturating_mul(2).saturating_add(256) } else { 0 };
@@ -210,12 +222,12 @@ impl Redactor {
 
     pub fn from_map(secrets: &BTreeMap<String, String>) -> Self {
         let (mut raw_pats, mut dec_pats): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
-        for val in secrets.values().filter(|v| v.len() >= 4) {
+        for val in secret_variants(secrets) {
             raw_pats.push(val.as_bytes().to_vec());
             dec_pats.push(val.as_bytes().to_vec());
             let enc: String = url::form_urlencoded::byte_serialize(val.as_bytes()).collect();
-            if enc != *val { raw_pats.push(enc.into_bytes()); }
-            if let Ok(js) = serde_json::to_string(val) {
+            if enc != val { raw_pats.push(enc.into_bytes()); }
+            if let Ok(js) = serde_json::to_string(&val) {
                 let inner = js.trim_matches('"');
                 if inner != val && inner.len() >= 4 { raw_pats.push(inner.as_bytes().to_vec()); }
             }
@@ -415,18 +427,18 @@ impl RedactorStream {
 
 pub fn needles(secrets: &BTreeMap<String, String>) -> Vec<String> {
     let mut list = Vec::new();
-    for val in secrets.values().filter(|v| v.len() >= 4) {
-        list.push(val.clone());
+    for val in secret_variants(secrets) {
         let enc: String = url::form_urlencoded::byte_serialize(val.as_bytes()).collect();
-        if enc != *val { list.push(enc); }
+        if enc != val { list.push(enc); }
         let b64 = base64::engine::general_purpose::STANDARD.encode(val.as_bytes());
         if b64.len() >= 6 { list.push(b64); }
         let b64u = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(val.as_bytes());
         if b64u.len() >= 6 { list.push(b64u); }
-        if let Ok(js) = serde_json::to_string(val) {
+        if let Ok(js) = serde_json::to_string(&val) {
             let inner = js.trim_matches('"');
             if inner != val && inner.len() >= 4 { list.push(inner.to_owned()); }
         }
+        list.push(val);
     }
     list.sort_by_key(|b| std::cmp::Reverse(b.len()));
     list.dedup();

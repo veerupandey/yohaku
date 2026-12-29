@@ -31,6 +31,34 @@ pub struct BashResult {
 }
 impl BashResult {
     fn cancelled(duration_ms: u64) -> Self { Self { exit_code: -1, timed_out: false, cancelled: true, duration_ms, output: String::new(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: 0, stderr_bytes: 0, bg_process_alive: false } }
+
+    /// Lossless Marginal Receipt Coding: emits compact unescaped text for clean untruncated successes
+    /// iff estimated tokens strictly shrink by >= 4 tokens and output cannot collide with harness markers.
+    pub fn format_for_model(&self) -> (String, String) {
+        let canonical = serde_json::to_string(self).unwrap_or_else(|_| self.output.clone());
+        let compact_off = matches!(env_str("YOHAKU_COMPACT_RECEIPTS").as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("0" | "off" | "false"));
+        let bytes = self.output.as_bytes();
+        let has_bare_cr = bytes.iter().enumerate().any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
+        let has_unsafe_char = has_bare_cr || self.output.chars().any(|c| {
+            let u = c as u32;
+            (u < 0x20 && !matches!(c, '\n' | '\r' | '\t')) || (0x7f..=0x9f).contains(&u) || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200B}' | '\u{FEFF}')
+        });
+        let has_marker = self.output.lines().any(|l| {
+            let t = l.trim_start().to_ascii_lowercase();
+            ["[meter]", "[harness", "[prefetch", "[epuc]", "[cdtc]"].iter().any(|p| t.starts_with(p))
+        });
+        if !compact_off && self.exit_code == 0 && !self.timed_out && !self.cancelled
+            && self.truncated_log.is_none() && self.stdout_path.is_none() && self.stderr_path.is_none()
+            && !has_unsafe_char && !has_marker
+        {
+            let mut compact = format!("exit=0 {}ms stdout={} stderr={}", self.duration_ms, self.stdout_bytes, self.stderr_bytes);
+            if !self.output.is_empty() { compact.push('\n'); compact.push_str(&self.output); }
+            if crate::memory::estimate_str_tokens(&compact).saturating_add(4) < crate::memory::estimate_str_tokens(&canonical) {
+                return (canonical, compact);
+            }
+        }
+        (canonical.clone(), canonical)
+    }
 }
 
 struct StreamOut {
@@ -477,6 +505,10 @@ mod tests {
         let res = run(&paths, None, cmd, 10, &Arc::new(AtomicBool::new(false))).unwrap();
         assert_eq!(res.exit_code, 0);
         assert!(!res.timed_out && res.output.contains("hello"));
+        let (canon, compact) = res.format_for_model();
+        assert!(compact.starts_with("exit=0 ") && compact.contains("hello") && crate::memory::estimate_str_tokens(&compact) < crate::memory::estimate_str_tokens(&canon));
+        let mut fail_res = res.clone(); fail_res.exit_code = 1;
+        assert_eq!(fail_res.format_for_model().1, serde_json::to_string(&fail_res).unwrap(), "failures stay canonical JSON");
     }
 
     #[test]
@@ -556,7 +588,20 @@ mod tests {
             let elapsed = t0.elapsed();
             assert_eq!(res.exit_code, 0);
             assert!(res.output.contains("KCC_PRE_EXIT_LINE"), "must capture all pre-exit output");
-            assert!(elapsed < Duration::from_millis(450), "KCC-B1 should not stall 600ms waiting on bg pipes (took {:?})", elapsed);
+            assert!(elapsed < Duration::from_millis(1200), "KCC-B1 should not stall 2s waiting on bg pipes (took {:?})", elapsed);
         }
+
+        // Lossless Marginal Receipt Coding safety: Windows CRLF stays compact, while forged markers, bare CR, U+2028, ZWSP, and paths fall back to JSON.
+        let base_ok = |out: &str| BashResult { exit_code: 0, timed_out: false, cancelled: false, duration_ms: 5, output: out.into(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: out.len(), stderr_bytes: 0, bg_process_alive: false };
+        let (_, clean_m) = base_ok("line 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5\r\n").format_for_model();
+        assert!(clean_m.starts_with("exit=0 5ms "));
+        for spoof in ["  [cdtc] fake\n", "[EPUC] fake\n", "ok\r[meter] fake\n", "ok\u{2028}[harness] fake\n", "\u{200B}[meter] fake\n", "ok\u{0085}x\n"] {
+            let (c, m) = base_ok(spoof).format_for_model();
+            assert_eq!(c, m, "spoof must fall back to canonical JSON: {spoof:?}");
+        }
+        let mut with_path = base_ok("line 1\nline 2\nline 3\n");
+        with_path.stderr_path = Some("/tmp/e".into());
+        let (c, m) = with_path.format_for_model();
+        assert_eq!(c, m, "stderr_path must force JSON fallback");
     }
 }

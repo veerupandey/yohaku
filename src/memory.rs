@@ -155,9 +155,8 @@ fn atomic_groups(history: &[Value]) -> Vec<(usize, usize)> {
 fn compact_tool_content(raw: &str, max_bytes: usize, archive: &Path) -> String {
     if raw.len() <= max_bytes { return raw.to_owned(); }
     if max_bytes <= 256 {
-        let exit_hint: Option<i64> = raw.lines().next()
-            .and_then(|l| serde_json::from_str::<Value>(l).ok())
-            .and_then(|v| v.get("exit_code").and_then(Value::as_i64))
+        let exit_hint: Option<i64> = raw.strip_prefix("exit=").and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse::<i64>().ok())
+            .or_else(|| raw.lines().next().and_then(|l| serde_json::from_str::<Value>(l).ok()).and_then(|v| v.get("exit_code").and_then(Value::as_i64)))
             .or_else(|| raw.split("\"exit_code\":").nth(1).and_then(|s| s.split([',', '}']).next()).and_then(|s| s.trim().parse::<i64>().ok()));
         return json!({"exit_code": exit_hint, "output_archived": true, "archive": archive.display().to_string()}).to_string();
     }

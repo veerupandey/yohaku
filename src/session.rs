@@ -121,13 +121,34 @@ impl Pricing {
         self.input_per_m.is_some() || self.cache_write_per_m.is_some() || self.cached_per_m.is_some() || self.output_per_m.is_some()
     }
 
+    /// Protocol-aware effective `(input, cache_write, cached, output)` rates per 1M tokens,
+    /// shared between metering and optimization (preserving explicit zero rates).
+    pub fn effective_rates(&self, is_anthropic: bool) -> (f64, f64, f64, f64) {
+        let in_r = self.input_per_m.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+        let cw_r = self.cache_write_per_m.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(if is_anthropic { in_r * 1.25 } else { in_r });
+        let cached_r = self.cached_per_m.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(if is_anthropic { in_r * 0.10 } else { in_r });
+        let out_r = self.output_per_m.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+        (in_r, cw_r, cached_r, out_r)
+    }
+
+    /// Normalized `(alpha_read, omega_write, beta_out)` relative to ordinary input price `1.0`.
+    pub fn normalized_rates(&self, is_anthropic: bool) -> (f64, f64, f64) {
+        if !self.is_configured() {
+            return (0.10, if is_anthropic { 1.25 } else { 1.0 }, 5.0);
+        }
+        let (in_raw, cw_raw, cached_raw, out_raw) = self.effective_rates(is_anthropic);
+        let in_r = if in_raw > 0.0 { in_raw } else { 1.0 };
+        let alpha = (cached_raw / in_r).clamp(0.0, 1.0);
+        let omega = (cw_raw / in_r).clamp(0.0, 5.0);
+        let beta = if out_raw > 0.0 { (out_raw / in_r).clamp(1.0, 50.0) } else { 5.0 };
+        (alpha, omega, beta)
+    }
+
     /// KV-cache write-to-read asymmetry ratio alpha = c_write / c_cache, clamped to [1.0, 1000.0].
     pub fn asymmetry_alpha(&self, is_anthropic: bool) -> f64 {
-        let in_rate = self.input_per_m.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0).max(1e-9);
-        let write_rate = self.cache_write_per_m.filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(if is_anthropic { in_rate * 1.25 } else { in_rate });
-        let cached_rate = self.cached_per_m.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(in_rate * 0.10).max(1e-9);
-        let ratio = write_rate / cached_rate;
+        let (alpha, omega, _) = self.normalized_rates(is_anthropic);
+        if omega <= 0.0 { return 1.0; }
+        let ratio = omega / alpha.max(1e-9);
         if ratio.is_finite() { ratio.clamp(1.0, 1000.0) } else { 1000.0 }
     }
 }
@@ -162,9 +183,7 @@ impl Meter {
         self.elapsed_ms = self.elapsed_ms.saturating_add(duration_ms);
         if let Some(p) = pricing.filter(|p| p.is_configured()) {
             let mult = match (p.long_ctx_threshold, p.long_ctx_mult) { (Some(th), Some(m)) if input > th && m.is_finite() && m > 0.0 => m, _ => 1.0 };
-            let (in_rate, out_rate) = (p.input_per_m.unwrap_or(0.0), p.output_per_m.unwrap_or(0.0));
-            let cw_rate = p.cache_write_per_m.unwrap_or(if is_anthropic { in_rate * 1.25 } else { in_rate });
-            let cached_rate = p.cached_per_m.unwrap_or(if is_anthropic { in_rate * 0.10 } else { in_rate });
+            let (in_rate, cw_rate, cached_rate, out_rate) = p.effective_rates(is_anthropic);
             let uncached_plain = input.saturating_sub(cached).saturating_sub(cache_write);
             let delta = (
                 uncached_plain as f64 * in_rate * mult

@@ -73,6 +73,7 @@ struct TurnState {
     last_good_provenance: Option<ProvenanceLedger>,
     image_cache: HashMap<String, String>, edited_pending: bool, edit_reverted_this_round: bool,
     atif: Option<AtifWriter>, epuc: Option<EpucEngine>, control: ControlEngine,
+    prefetch: Option<crate::diag::PrefetchEngine>,
     failover_client: Option<ModelClient>, active_spec: Option<String>, admission_gen: Option<u64>,
     failover_specs: VecDeque<(Tier, String)>, providers_dir: PathBuf, outbound_conv_id: String,
 }
@@ -168,11 +169,15 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
         Some(suf) => format!("{conv_id}-{suf}"),
         None => conv_id.clone(),
     };
+    let (alpha_read, omega_write, beta_out) = model.config().pricing.normalized_rates(is_anthropic);
+    let prefetch_off = matches!(session::env_str("YOHAKU_PREFETCH").as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("0" | "off" | "false"));
+    let prefetch = (options.control_mode != ControlMode::Off && !prefetch_off)
+        .then(|| crate::diag::PrefetchEngine::new(paths.workspace.clone(), alpha_read, omega_write, beta_out, &control.state.prefetch_masks));
     let last_good_provenance = epuc.as_ref().map(|e| e.provenance.clone());
     let mut state = TurnState {
         last_good: history.clone(), history, meter,
         reasoning: HashMap::new(), last_good_reasoning: HashMap::new(), last_good_provenance,
-        image_cache: HashMap::new(), edited_pending: false, edit_reverted_this_round: false, atif, epuc, control,
+        image_cache: HashMap::new(), edited_pending: false, edit_reverted_this_round: false, atif, epuc, control, prefetch,
         failover_client: None, active_spec: options.active_spec.clone(), admission_gen: options.admission_gen,
         failover_specs: options.failover_specs.iter().cloned().collect(),
         providers_dir: options.providers_dir.clone().unwrap_or_else(model::providers_dir),
@@ -227,6 +232,11 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
                 if let Err(e) = ep.provenance.save_out_of_band(paths) { eprintln!("provenance save failed: {e:#}"); }
             }
             paths.save_history(&state.history)?;
+            if let Some(pf) = &mut state.prefetch {
+                pf.observe_next_round(&[]);
+                state.control.state.prefetch_masks = pf.history_masks();
+            }
+            state.control.observe_turn_complete();
             state.control.persist(paths);
             paths.save_meter(&state.meter)?;
             write_turn_state(paths, &conv_id, &turn_id, "completed", round_no, &[], &[], &[]);
@@ -265,34 +275,40 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
         on_event(&format!("running {} tool call(s) (round {round_no})", call_ids.len()));
 
         if chrome.is_none() { chrome = chrome_cdp::discover(Some(&paths.root), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref()); }
-        let exec_results: Vec<(String, String, bool)> = std::thread::scope(|scope| {
-            let (tx, rx) = mpsc::channel::<(usize, String, String, bool)>();
+        type ExecItem = (String, String, String, String, bool, i32);
+        let exec_results: Vec<ExecItem> = std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel::<(usize, ExecItem)>();
             for (idx, call) in reply.tool_calls.iter().enumerate() {
                 let (c, tx, exec_scope) = (chrome.clone(), tx.clone(), format!("{turn_id}-r{round_no}-i{idx}"));
                 scope.spawn(move || {
-                    let (out, bg) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_call(paths, c.as_ref(), &exec_scope, call, cancelled)))
-                        .unwrap_or_else(|_| (json!({"error": "tool thread panicked"}).to_string(), false));
-                    let _ = tx.send((idx, call.id.clone(), out, bg));
+                    let (canon, model_out, raw_out, bg, ec) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_call(paths, c.as_ref(), &exec_scope, call, cancelled)))
+                        .unwrap_or_else(|_| { let e = json!({"error": "tool thread panicked"}).to_string(); (e.clone(), e, String::new(), false, -1) });
+                    let _ = tx.send((idx, (call.id.clone(), canon, model_out, raw_out, bg, ec)));
                 });
             }
             drop(tx);
-            let mut ordered: Vec<Option<(String, String, bool)>> = vec![None; reply.tool_calls.len()];
+            let mut ordered: Vec<Option<ExecItem>> = vec![None; reply.tool_calls.len()];
             let (mut done_ids, mut pending_ids) = (Vec::new(), call_ids.clone());
-            for (idx, id, out, bg) in rx {
-                done_ids.push(id.clone()); pending_ids.retain(|x| x != &id);
+            for (idx, item) in rx {
+                done_ids.push(item.0.clone()); pending_ids.retain(|x| x != &item.0);
                 write_turn_state(paths, &conv_id, &turn_id, "running", round_no, &call_ids, &done_ids, &pending_ids);
-                ordered[idx] = Some((id, out, bg));
+                ordered[idx] = Some(item);
             }
-            ordered.into_iter().zip(&reply.tool_calls).map(|(opt, call)| opt.unwrap_or_else(|| (call.id.clone(), json!({"error": "tool thread panicked"}).to_string(), false))).collect()
+            ordered.into_iter().zip(&reply.tool_calls).map(|(opt, call)| opt.unwrap_or_else(|| {
+                let e = json!({"error": "tool thread panicked"}).to_string(); (call.id.clone(), e.clone(), e, String::new(), false, -1)
+            })).collect()
         });
-        let any_bg_alive = exec_results.iter().any(|(_, _, bg)| *bg);
-        let results: Vec<(String, String)> = exec_results.into_iter().map(|(id, out, _)| (id, out)).collect();
+        let any_bg_alive = exec_results.iter().any(|(_, _, _, _, bg, _)| *bg);
+        let canonical_results: Vec<(String, String)> = exec_results.iter().map(|(id, canon, _, _, _, _)| (id.clone(), canon.clone())).collect();
+        let mut model_results: Vec<(String, String)> = exec_results.iter().map(|(id, _, model_out, _, _, _)| (id.clone(), model_out.clone())).collect();
+        let raw_outputs: Vec<&str> = exec_results.iter().map(|(_, _, _, raw_out, _, _)| raw_out.as_str()).collect();
+        let exit_codes: Vec<i32> = exec_results.iter().map(|(_, _, _, _, _, ec)| *ec).collect();
 
         state.meter.tool_calls = state.meter.tool_calls.saturating_add(reply.tool_calls.len() as u64);
-        if let Some(w) = &mut state.atif { w.record_agent(&reply, reason_txt.as_deref(), &secrets::redact_with_needles(&reply.text, &secret_needles), Some(&results), &secret_map, &state.meter); }
+        if let Some(w) = &mut state.atif { w.record_agent(&reply, reason_txt.as_deref(), &secrets::redact_with_needles(&reply.text, &secret_needles), Some(&canonical_results), &secret_map, &state.meter); }
 
         let (edit_note, extra_after) = adopt_history_edit(
-            paths, &mut state.history, saved_hash, saved_bytes.len(), before_len, in_flight, &results,
+            paths, &mut state.history, saved_hash, saved_bytes.len(), before_len, in_flight, &canonical_results,
             &secret_needles, &mut state.edited_pending, &mut state.meter, &mut state.reasoning,
             state.epuc.as_mut().map(|e| &mut e.provenance),
         );
@@ -308,7 +324,7 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
         if is_checkpoint { on_event(&format!("checkpoint (round {round_no}/{max_rounds}, elapsed {turn_elapsed}, tools {turn_tools})")); }
 
         let (epuc_tag, epuc_adv, cdtc_tag, cdtc_adv) = if let Some(ep) = state.epuc.as_mut() {
-            let round_calls: Vec<(&str, &str)> = reply.tool_calls.iter().zip(&results)
+            let round_calls: Vec<(&str, &str)> = reply.tool_calls.iter().zip(&canonical_results)
                 .map(|(c, (_, out))| (c.arguments["command"].as_str().unwrap_or(""), out.as_str()))
                 .collect();
             let ws_hash = state.control.step_snapshot(&paths.workspace);
@@ -322,16 +338,40 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
             (Some(rep.meter_tag), rep.advisory, ctag, cadv)
         } else { (None, None, None, None) };
 
+        if let Some(pf) = &mut state.prefetch {
+            let cmds: Vec<&str> = reply.tool_calls.iter().map(|c| c.arguments["command"].as_str().unwrap_or("")).collect();
+            pf.observe_next_round(&cmds);
+            if remaining > 0 {
+                let failed_outs: Vec<(usize, &str)> = raw_outputs.iter().zip(&exit_codes).enumerate()
+                    .filter_map(|(i, (&raw, &ec))| (ec != 0 && !raw.is_empty()).then_some((i, raw))).collect();
+                if !failed_outs.is_empty() {
+                    let h_est = state.control.state.horizon.expected_remaining(remaining);
+                    let (fresh_map, fresh_redactor) = secrets::resolve_with_redactor(&paths.root);
+                    let eff_redactor = if fresh_map == secret_map { fresh_redactor } else {
+                        let mut merged = secret_map.clone();
+                        for (k, v) in fresh_map { merged.insert(format!("__fresh_{k}"), v); }
+                        secrets::redactor_for_map(&merged)
+                    };
+                    for (call_idx, block) in pf.prefetch_for_round(&turn_id, round_no, &failed_outs, tokens_before_round, h_est, &eff_redactor) {
+                        if let Some((_, content)) = model_results.get_mut(call_idx) {
+                            content.push('\n'); content.push_str(&block);
+                        }
+                    }
+                }
+            }
+            state.control.state.prefetch_masks = pf.history_masks();
+        }
+
         let mut meter_line = format!(
             "round={round_no}/{max_rounds} remaining={remaining} turn_tools={turn_tools} turn_elapsed={turn_elapsed} {}",
-            state.meter.summary_line_with_window(ctx_window, state.history.len() + results.len() + extra_after.len() + observed.len()),
+            state.meter.summary_line_with_window(ctx_window, state.history.len() + model_results.len() + extra_after.len() + observed.len()),
         );
         if let Some(t) = &epuc_tag { meter_line.push(' '); meter_line.push_str(t); }
         if let Some(t) = &cdtc_tag { meter_line.push(' '); meter_line.push_str(t); }
-        let last_idx = results.len().saturating_sub(1);
-        for (idx, (call_id, content)) in results.into_iter().enumerate() {
-            let mut base = format!("{content}\n[meter] {meter_line}");
+        let last_idx = model_results.len().saturating_sub(1);
+        for (idx, (call_id, mut base)) in model_results.into_iter().enumerate() {
             if idx == last_idx {
+                base.push_str("\n[meter] "); base.push_str(&meter_line);
                 if let Some(n) = &budget_note { base.push('\n'); base.push_str(n); }
                 if let Some(adv) = &epuc_adv { base.push('\n'); base.push_str(adv); }
                 if let Some(cadv) = &cdtc_adv { base.push('\n'); base.push_str(cadv); }
@@ -519,6 +559,10 @@ fn call_with_recovery(
                                             state.outbound_conv_id = format!("{base_conv_id}-fo-{}", next_spec.replace([':', '@'], "-"));
                                             *ctx_window = cfg.context_window.unwrap_or_else(|| memory::context_window_for_model(&cfg.model));
                                             if let Some(ep) = &mut state.epuc { ep.switch_pricing(&cfg.pricing, cfg.protocol == Protocol::Anthropic); }
+                                            if let Some(pf) = &mut state.prefetch {
+                                                let (ar, ow, bo) = cfg.pricing.normalized_rates(cfg.protocol == Protocol::Anthropic);
+                                                pf.set_rates(ar, ow, bo);
+                                            }
                                             state.control.active_tier = Some(next_tier);
                                             state.control.state.router.active = next_tier;
                                             state.control.profile_key = Some(format!("{:?}|{}|{}", cfg.protocol, cfg.url, cfg.model));
@@ -597,11 +641,21 @@ fn call_with_recovery(
     bail!("model call failed after recovery attempts")
 }
 
-fn execute_call(paths: &SessionPaths, chrome: Option<&chrome_cdp::ChromeEndpoints>, turn_id: &str, call: &ToolCall, cancelled: &Arc<AtomicBool>) -> (String, bool) {
-    if call.name != "bash" { return (json!({"error": format!("unknown tool '{}'; only 'bash' is available", call.name)}).to_string(), false); }
-    let Some(command) = call.arguments["command"].as_str() else { return (json!({"error": "missing required string argument 'command'"}).to_string(), false); };
+fn execute_call(paths: &SessionPaths, chrome: Option<&chrome_cdp::ChromeEndpoints>, turn_id: &str, call: &ToolCall, cancelled: &Arc<AtomicBool>) -> (String, String, String, bool, i32) {
+    if call.name != "bash" {
+        let e = json!({"error": format!("unknown tool '{}'; only 'bash' is available", call.name)}).to_string();
+        return (e.clone(), e, String::new(), false, -1);
+    }
+    let Some(command) = call.arguments["command"].as_str() else {
+        let e = json!({"error": "missing required string argument 'command'"}).to_string();
+        return (e.clone(), e, String::new(), false, -1);
+    };
     match bash::run_call_in_turn(paths, chrome, Some(turn_id), &call.id, command, call.arguments["timeout_s"].as_u64().unwrap_or(120), cancelled) {
-        Ok(res) => { let bg = res.bg_process_alive; (serde_json::to_string(&res).unwrap_or(res.output), bg) }
-        Err(err) => (json!({"error": format!("{err:#}")}).to_string(), false),
+        Ok(res) => {
+            let (bg, ec) = (res.bg_process_alive, res.exit_code);
+            let (canon, model_text) = res.format_for_model();
+            (canon, model_text, res.output, bg, ec)
+        }
+        Err(err) => { let e = json!({"error": format!("{err:#}")}).to_string(); (e.clone(), e, String::new(), false, -1) }
     }
 }
