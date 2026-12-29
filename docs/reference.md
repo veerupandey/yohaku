@@ -62,18 +62,15 @@ Live in **CLI chat** and **Telegram** (keeps the same conversation history acros
 - `/model <profile|model> [effort]` · `/model @<effort>` · `/model default[:<model>]`
 - CLI chat also supports `/model add [name]` and `/model rm <name>` in-place.
 
-**Multi-pool credit/quota routing & trajectory control:** configure ordered fast and frontier provider pools so Yohaku automatically routes turns via hysteresis and fails over mid-turn when a provider runs out of credits or hits rate limits (`YOHAKU_ROUTE_MODE=auto`), while `YOHAKU_CONTROL=advise` enables non-invasive EPUC/CDTC advisories and provenance tracking:
+**Multi-pool credit/quota routing & instant mid-turn failover:** configure ordered fast and frontier provider pools so Yohaku automatically routes turns via hysteresis and fails over mid-turn when a provider runs out of credits or hits rate limits (`YOHAKU_ROUTE_MODE=auto`):
 
 ```sh
 # In ~/.config/yohaku/config.env
-YOHAKU_CONTROL=advise
 YOHAKU_ROUTE_FAST=cmd,codex,openai,gemini
 YOHAKU_ROUTE_FRONTIER=codex:gpt-6.3-astra,openai:gpt-6.3-astra,gemini:gemini-4-neon
 YOHAKU_ROUTE_MODE=auto
 
-yohaku chat --route fast1|fast2,frontier1|frontier2 -p "Investigate flaky test"
-yohaku audit [-s <session>] [--json]                     # Prefix-cache & EPUC trajectory audit
-yohaku rewind [-s <session>] [--to <idx>] [--apply] [--json] # Provenance-safe epistemic rewind (dry-run by default)
+yohaku chat --route 'fast1|fast2,frontier1|frontier2' --route-mode auto -p "Investigate flaky test"
 ```
 
 ## Signed-In Browser & Isolated Profiles
@@ -171,5 +168,5 @@ Each session lives in `~/.local/share/yohaku/sessions/<session>/` (`%LOCALAPPDAT
 | `runs/<call-id>/` | `YOHAKU_RUN_DIR` | Immutable per-call redacted `stdout`, `stderr`, `meta.json`, and `observe.json` artifacts |
 | `media/` | — | Content-addressed immutable image snapshots recorded via `yohaku see` |
 | `events/` | — | Durable per-session wake event spool (`yohaku emit`, `handoff ask`, schedules) |
-| `control.json` / `provenance.json` | — | Bounded CDTC evidence/nogood ledger & HMAC-authenticated EPUC provenance state (`0600`) |
+| `control.json` | — | Compact adaptive router state (`0600`; created only when multi-pool routing is configured) |
 | `../provider-health.json` | — | `flock`-locked provider credit/quota/rate-limit cooldown ledger (`0600`) |

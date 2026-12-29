@@ -970,4 +970,23 @@ fn responses_cache_write_tokens_and_anthropic_20_block_breakpoint_guard() {
     assert!(msgs[2]["content"].as_array().unwrap().last().unwrap().get("cache_control").is_some(), "last block must receive cache_control");
     let total_cc = serde_json::to_string(&req).unwrap().matches("\"cache_control\"").count();
     assert_eq!(total_cc, 3, "system + anchor + last = 3 breakpoints <= 4 limit");
+
+    // 3. Large parallel batch (>=16 blocks) + trailing [harness] transient note places exactly 4 breakpoints (system + len-3 + pre-transient + last), never > 4.
+    hist.push(json!({"role": "user", "content": "[harness] Tool execution has ended for this turn."}));
+    let captured_tr: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let cap_tr2 = captured_tr.clone();
+    let url_a2 = spawn_mock_http(move |_, req| {
+        *cap_tr2.lock().unwrap() = Some(req);
+        (200, json!({"content": [{"type": "text", "text": "OK"}], "stop_reason": "end_turn", "usage": {"input_tokens": 100, "output_tokens": 5}}))
+    });
+    let cfg_a2 = ProviderConfig { protocol: Protocol::Anthropic, url: url_a2, api_key: "sk-a".into(), model: "claude-test".into(), effort: None, context_window: None, pricing: Default::default() };
+    ModelClient::new(cfg_a2).unwrap().complete_with_workspace("s-a2", "sys", &hist, None).unwrap();
+    let req2 = captured_tr.lock().unwrap().clone().unwrap();
+    let msgs2 = req2["messages"].as_array().unwrap();
+    let last_blocks = msgs2[2]["content"].as_array().unwrap();
+    assert!(msgs2[0]["content"][0].get("cache_control").is_some(), "len-3 anchor must have cache_control");
+    assert!(last_blocks[last_blocks.len() - 2].get("cache_control").is_some(), "pre-transient block must have cache_control");
+    assert!(last_blocks.last().unwrap().get("cache_control").is_some(), "last block must have cache_control");
+    let total_cc2 = serde_json::to_string(&req2).unwrap().matches("\"cache_control\"").count();
+    assert_eq!(total_cc2, 4, "system + anchor + pre-transient + last = 4 breakpoints (max Anthropic limit)");
 }

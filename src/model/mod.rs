@@ -135,28 +135,32 @@ impl ModelClient {
         self.complete_with_cache(session_id, system, history, workspace, None)
     }
 
-    fn call_once(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>) -> Result<ModelReply> {
+    fn call_once(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>, fast_failover: bool) -> Result<ModelReply> {
         match self.config.protocol {
-            Protocol::OpenAiResponses => self.call_responses(session_id, system, history, effort),
-            Protocol::OpenAiCompat => self.call_compat(session_id, system, history, effort),
-            Protocol::Anthropic => self.call_anthropic(session_id, system, history, effort),
+            Protocol::OpenAiResponses => self.call_responses(session_id, system, history, effort, fast_failover),
+            Protocol::OpenAiCompat => self.call_compat(session_id, system, history, effort, fast_failover),
+            Protocol::Anthropic => self.call_anthropic(session_id, system, history, effort, fast_failover),
         }
     }
 
     pub fn complete_with_cache(&self, session_id: &str, system: &str, history: &[Value], workspace: Option<&Path>, image_cache: Option<&mut HashMap<String, String>>) -> Result<ModelReply> {
+        self.complete_with_options(session_id, system, history, workspace, image_cache, false)
+    }
+
+    pub fn complete_with_options(&self, session_id: &str, system: &str, history: &[Value], workspace: Option<&Path>, image_cache: Option<&mut HashMap<String, String>>, fast_failover: bool) -> Result<ModelReply> {
         let resolved = resolve_images_for_request(history, workspace, image_cache);
         let start = Instant::now();
         let has_reasoning = resolved.iter().any(|m| m["reasoning"].as_array().is_some_and(|a| !a.is_empty()));
-        let mut reply = match self.call_once(session_id, system, &resolved, self.config.effort.as_deref()) {
+        let mut reply = match self.call_once(session_id, system, &resolved, self.config.effort.as_deref(), fast_failover) {
             Ok(r) => r,
-            Err(e) if self.config.effort.is_some() && !has_reasoning && e.downcast_ref::<ModelApiError>().is_some_and(ModelApiError::is_reasoning_error) => self.call_once(session_id, system, &resolved, None)?,
+            Err(e) if self.config.effort.is_some() && !has_reasoning && e.downcast_ref::<ModelApiError>().is_some_and(ModelApiError::is_reasoning_error) => self.call_once(session_id, system, &resolved, None, fast_failover)?,
             Err(e) => return Err(e),
         };
         reply.usage.duration_ms = start.elapsed().as_millis() as u64;
         Ok(reply)
     }
 
-    fn post(&self, session_id: &str, body: &Value, anthropic: bool, stream: Option<SseAssembler>) -> Result<Value> {
+    fn post(&self, session_id: &str, body: &Value, anthropic: bool, stream: Option<SseAssembler>, fast_failover: bool) -> Result<Value> {
         let (mut last_err, sid) = (None, conversation_id(session_id));
         for attempt in 1..=3u32 {
             let client = if stream.is_some() { http_model_stream() } else { self.http };
@@ -182,13 +186,13 @@ impl ModelClient {
                         };
                         match parsed {
                             Ok(val) => return Ok(val),
-                            Err(err) if err.downcast_ref::<ModelApiError>().is_some_and(|e| e.is_quota_exhausted() || e.is_policy_rejection() || e.is_auth_error() || e.is_context_overflow()) => return Err(err),
+                            Err(err) if err.downcast_ref::<ModelApiError>().is_some_and(|e| e.is_quota_exhausted() || e.is_policy_rejection() || e.is_auth_error() || e.is_context_overflow() || (fast_failover && e.is_failover_eligible())) => return Err(err),
                             Err(err) if stream.is_some() && attempt < 3 => { last_err = Some(err); }
                             Err(err) => return Err(err),
                         }
                     } else {
                         let api_err = ModelApiError { status: status.as_u16(), body: resp.text().unwrap_or_default(), retry_after_s };
-                        let retryable = !api_err.is_quota_exhausted() && matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 520 | 522 | 524);
+                        let retryable = !(api_err.is_quota_exhausted() || (fast_failover && api_err.is_failover_eligible())) && matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 520 | 522 | 524);
                         let err: anyhow::Error = api_err.into();
                         if !retryable || attempt == 3 { return Err(err); }
                         last_err = Some(err);
@@ -201,7 +205,7 @@ impl ModelClient {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("model HTTP request failed")))
     }
 
-    fn call_compat(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>) -> Result<ModelReply> {
+    fn call_compat(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>, fast_failover: bool) -> Result<ModelReply> {
         let mut messages = Vec::with_capacity(history.len() + 1);
         messages.push(json!({"role": "system", "content": system}));
         messages.extend(history.iter().map(to_compat_msg));
@@ -210,8 +214,8 @@ impl ModelClient {
         if let Some(max_tok) = max_output_tokens() { body["max_tokens"] = json!(max_tok); }
         let p = if env_str("YOHAKU_NO_STREAM").as_deref() != Some("1") {
             body["stream"] = json!(true); body["stream_options"] = json!({"include_usage": true});
-            self.post(session_id, &body, false, Some(assemble_compat_sse))?
-        } else { self.post(session_id, &body, false, None)? };
+            self.post(session_id, &body, false, Some(assemble_compat_sse), fast_failover)?
+        } else { self.post(session_id, &body, false, None, fast_failover)? };
         let choice = p["choices"].get(0).context("missing choices[0]")?;
         let (msg, truncated) = (&choice["message"], choice["finish_reason"].as_str() == Some("length"));
         let (mut calls, mut reasoning) = (Vec::new(), Vec::new());
@@ -230,7 +234,7 @@ impl ModelClient {
         })
     }
 
-    fn call_responses(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>) -> Result<ModelReply> {
+    fn call_responses(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>, fast_failover: bool) -> Result<ModelReply> {
         let mut input = Vec::with_capacity(history.len());
         for msg in history { to_responses_items(msg, &mut input); }
         let mut body = json!({"model": self.config.model, "instructions": system, "prompt_cache_key": conversation_id(session_id), "input": input, "tools": [{"type": "function", "name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}]});
@@ -240,9 +244,9 @@ impl ModelClient {
         else if let Some(max_tok) = max_output_tokens() { body["max_output_tokens"] = json!(max_tok); }
         let p = if is_codex || env_str("YOHAKU_NO_STREAM").as_deref() != Some("1") {
             body["stream"] = json!(true);
-            self.post(session_id, &body, false, Some(assemble_responses_sse))?
+            self.post(session_id, &body, false, Some(assemble_responses_sse), fast_failover)?
         } else {
-            self.post(session_id, &body, false, None)?
+            self.post(session_id, &body, false, None, fast_failover)?
         };
         let (mut text, mut calls, mut reasoning) = (Vec::new(), Vec::new(), Vec::new());
         for item in p["output"].as_array().into_iter().flatten() {
@@ -266,7 +270,12 @@ impl ModelClient {
         })
     }
 
-    fn call_anthropic(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>) -> Result<ModelReply> {
+    fn call_anthropic(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>, fast_failover: bool) -> Result<ModelReply> {
+        fn mark_last_cacheable(blocks: &mut [Value]) {
+            if let Some(b) = blocks.iter_mut().rev().find(|x| !matches!(x["type"].as_str(), Some("thinking" | "redacted_thinking"))) {
+                b["cache_control"] = json!({"type": "ephemeral"});
+            }
+        }
         let mut messages = to_anthropic_msgs(history);
         // If a transient harness note ([harness...] / [harness:...]) was merged into the last user message,
         // anchor a breakpoint on the persistent block immediately preceding it so the cached prefix survives.
@@ -274,9 +283,7 @@ impl ModelClient {
             let last_is_transient = arr.last().and_then(|b| b["text"].as_str()).is_some_and(|t| t.starts_with("[harness:") || t.starts_with("[harness]"));
             if last_is_transient && arr.len() >= 2 {
                 let before_last = arr.len() - 1;
-                if let Some(b) = arr[..before_last].iter_mut().rev().find(|x| !matches!(x["type"].as_str(), Some("thinking" | "redacted_thinking"))) {
-                    b["cache_control"] = json!({"type": "ephemeral"});
-                }
+                mark_last_cacheable(&mut arr[..before_last]);
             }
         }
         // Anthropic 20-block lookback guard: when the trailing assistant+user round adds >= 16 blocks,
@@ -286,21 +293,17 @@ impl ModelClient {
         if tail_blocks >= 16 {
             let anchor = if messages.len() >= 3 { Some(messages.len() - 3) } else if messages.len() == 2 { Some(0) } else { None };
             if let Some(idx) = anchor {
-                if let Some(b) = messages[idx]["content"].as_array_mut().and_then(|a| a.iter_mut().rev().find(|x| !matches!(x["type"].as_str(), Some("thinking" | "redacted_thinking")))) {
-                    b["cache_control"] = json!({"type": "ephemeral"});
-                }
+                if let Some(arr) = messages[idx]["content"].as_array_mut() { mark_last_cacheable(arr); }
             }
         }
-        if let Some(b) = messages.last_mut().and_then(|m| m["content"].as_array_mut()).and_then(|a| a.iter_mut().rev().find(|x| !matches!(x["type"].as_str(), Some("thinking" | "redacted_thinking")))) {
-            b["cache_control"] = json!({"type": "ephemeral"});
-        }
+        if let Some(arr) = messages.last_mut().and_then(|m| m["content"].as_array_mut()) { mark_last_cacheable(arr); }
         let budget = effort.and_then(|e| match e {
             "minimal" => Some(1024u64), "low" => Some(2048), "medium" => Some(8192), "high" => Some(16384), "xhigh" | "max" => Some(32768), _ => None,
         });
         let max_tok = max_output_tokens().unwrap_or(8192).max(budget.map_or(0, |b| b + 4096));
         let mut body = json!({"model": self.config.model, "max_tokens": max_tok, "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}], "messages": messages, "tools": [{"name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "input_schema": bash_schema()}]});
         if let Some(b) = budget { body["thinking"] = json!({"type": "enabled", "budget_tokens": b}); }
-        let p = self.post(session_id, &body, true, None)?;
+        let p = self.post(session_id, &body, true, None, fast_failover)?;
         let (mut text, mut calls, mut reasoning) = (Vec::new(), Vec::new(), Vec::new());
         for block in p["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {

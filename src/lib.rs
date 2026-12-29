@@ -4,7 +4,6 @@ pub mod chrome_cdp;
 pub mod control;
 pub mod daemon;
 pub mod diag;
-pub mod epuc;
 pub mod events;
 pub mod handoff;
 pub mod memory;

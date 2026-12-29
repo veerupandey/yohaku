@@ -62,7 +62,7 @@ impl Shared {
             return false;
         }
         let stop_typing = tg.as_ref().map(|(base, tok, cid)| telegram::start_typing(base, tok, *cid));
-        let res = run_say_with_acks(self, sid.to_owned(), text, Vec::new(), None, model, None, false, workspace, None, None, None, None, ack_items);
+        let res = run_say_with_acks(self, sid.to_owned(), text, Vec::new(), None, model, None, false, workspace, None, None, None, ack_items);
         if let Some(flag) = stop_typing { flag.store(true, Ordering::Relaxed); }
         let ok = res.as_ref().is_ok_and(|v| v["cancelled"].as_bool() != Some(true));
         self.deliver_proactive_result(sid, tg, res, err_label);
@@ -224,12 +224,12 @@ pub(super) fn spawn_disconnect_watcher(stream: &TcpStream, shared: &Arc<Shared>,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_say(shared: &Shared, session: String, text: String, images: Vec<String>, parent_session: Option<String>, model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, workspace: Option<String>, control: Option<String>, route: Option<String>, route_mode: Option<String>, external_cancel: Option<Arc<AtomicBool>>) -> Result<Value> {
-    run_say_with_acks(shared, session, text, images, parent_session, model_ov, max_rounds, fresh, workspace, control, route, route_mode, external_cancel, Vec::new())
+pub(super) fn run_say(shared: &Shared, session: String, text: String, images: Vec<String>, parent_session: Option<String>, model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, workspace: Option<String>, route: Option<String>, route_mode: Option<String>, external_cancel: Option<Arc<AtomicBool>>) -> Result<Value> {
+    run_say_with_acks(shared, session, text, images, parent_session, model_ov, max_rounds, fresh, workspace, route, route_mode, external_cancel, Vec::new())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_say_with_acks(shared: &Shared, session: String, text: String, images: Vec<String>, parent_session: Option<String>, model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, workspace: Option<String>, control: Option<String>, route: Option<String>, route_mode: Option<String>, external_cancel: Option<Arc<AtomicBool>>, ack_items: Vec<(PathBuf, String)>) -> Result<Value> {
+fn run_say_with_acks(shared: &Shared, session: String, text: String, images: Vec<String>, parent_session: Option<String>, model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, workspace: Option<String>, route: Option<String>, route_mode: Option<String>, external_cancel: Option<Arc<AtomicBool>>, ack_items: Vec<(PathBuf, String)>) -> Result<Value> {
     let paths = SessionPaths::from_root_with_workspace(&shared.state_dir, &session, workspace.map(PathBuf::from));
     let lock = shared.session_lock(&paths.session_id);
     let _g = lock.lock().unwrap();
@@ -240,18 +240,17 @@ fn run_say_with_acks(shared: &Shared, session: String, text: String, images: Vec
         return Ok(serde_json::to_value(agent::TurnOutput { session: paths.session_id.clone(), reply: "Stopped.".into(), files: Vec::new(), meter: paths.load_meter(), cancelled: true, stopped_reason: Some("cancelled".into()) })?);
     }
     let _turn_guard = shared.register_turn(&paths.session_id, clean_parent.as_deref(), cancel.clone())?;
-    let val = run_say_registered(shared, &paths, text, images, clean_parent, model_ov, max_rounds, fresh, control, route, route_mode, cancel, ack_items)?;
+    let val = run_say_registered(shared, &paths, text, images, clean_parent, model_ov, max_rounds, fresh, route, route_mode, cancel, ack_items)?;
     let _ = write_json(&paths.last_turn_path(), &val, true);
     Ok(val)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_say_registered(shared: &Shared, paths: &SessionPaths, text: String, images: Vec<String>, clean_parent: Option<String>, model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, control: Option<String>, route: Option<String>, route_mode: Option<String>, cancel: Arc<AtomicBool>, initial_acks: Vec<(PathBuf, String)>) -> Result<Value> {
+fn run_say_registered(shared: &Shared, paths: &SessionPaths, text: String, images: Vec<String>, clean_parent: Option<String>, model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, route: Option<String>, route_mode: Option<String>, cancel: Arc<AtomicBool>, initial_acks: Vec<(PathBuf, String)>) -> Result<Value> {
     let _session_lock = crate::control::acquire_session_lock(paths, 2_000)?;
     if fresh { paths.ensure_dirs()?; paths.reset()?; }
     let mut opts = shared.options.clone();
     if let Some(cap) = max_rounds { opts.max_rounds = cap.clamp(1, agent::MAX_ALLOWED_ROUNDS); }
-    if control.is_some() { opts.control_mode = crate::control::parse_control_mode(control.as_deref()); }
     if route.is_some() || route_mode.is_some() { opts.route_policy = crate::control::RoutePolicy::from_args(route.as_deref(), route_mode.as_deref()); }
     let effective_text = if clean_parent.is_some() { format!("[Subagent worker: complete your task directly in bash; do NOT spawn nested `yohaku chat` subagents, and do NOT modify `$YOHAKU_GLOBAL_MEMORY`, `$YOHAKU_MEMORY_DIR`, or `$YOHAKU_SKILLS`—return findings to your parent.]\n{text}") } else { text };
     let allow_steer = clean_parent.is_none() && !effective_text.starts_with("[Scheduled task:");
@@ -283,7 +282,7 @@ fn run_say_registered(shared: &Shared, paths: &SessionPaths, text: String, image
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_detached_say(shared: &Arc<Shared>, session: String, text: String, images: Vec<String>, parent_session: Option<String>, model: Option<String>, max_rounds: Option<usize>, fresh: bool, workspace: Option<String>, control: Option<String>, route: Option<String>, route_mode: Option<String>) -> Result<Value> {
+pub(super) fn spawn_detached_say(shared: &Arc<Shared>, session: String, text: String, images: Vec<String>, parent_session: Option<String>, model: Option<String>, max_rounds: Option<usize>, fresh: bool, workspace: Option<String>, route: Option<String>, route_mode: Option<String>) -> Result<Value> {
     let paths = SessionPaths::from_root_with_workspace(&shared.state_dir, &session, workspace.map(PathBuf::from));
     let sid = paths.session_id.clone();
     let clean_parent = parent_session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(session::sanitize_session_id);
@@ -294,7 +293,7 @@ pub(super) fn spawn_detached_say(shared: &Arc<Shared>, session: String, text: St
     thread::spawn(move || {
         let lock = sh.session_lock(&paths.session_id);
         let _g = lock.lock().unwrap();
-        let payload = run_say_registered(&sh, &paths, text, images, clean_parent, model, max_rounds, fresh, control, route, route_mode, cancel, Vec::new())
+        let payload = run_say_registered(&sh, &paths, text, images, clean_parent, model, max_rounds, fresh, route, route_mode, cancel, Vec::new())
             .unwrap_or_else(|e| json!({"session": paths.session_id, "error": format!("{e:#}"), "completed_at_ms": session::now_ms()}));
         let _ = write_json(&paths.last_turn_path(), &payload, true);
         drop(guard);

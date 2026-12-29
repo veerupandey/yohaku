@@ -750,13 +750,12 @@ fn strips_images_on_generic_400_invalid_request_error() {
 }
 
 #[test]
-fn epuc_cdtc_advisories_provenance_and_disabled_equivalence() {
-    let dir = TempDir::new("yh-epuc-cdtc");
+fn routing_zero_sidecar_zero_tag_isolation_alpha_clamp_and_reasoning_isolation() {
+    let dir = TempDir::new("yh-route-iso");
     let ok_cmd = if cfg!(windows) { "Write-Output ok" } else { "echo ok" }.to_owned();
-    let opts_adv = AgentOptions { control_mode: crate::control::ControlMode::Advise, ..AgentOptions::default() };
 
-    // 1. Default OFF mode: zero sidecars, zero epuc[/cdtc[ tags, zero bg_process_alive JSON leak.
-    let p_off = SessionPaths::from_root(&dir, "ctrl-off");
+    // 1. Default routing-off mode: zero sidecars, zero epuc[/cdtc[ tags, zero bg_process_alive JSON leak.
+    let p_off = SessionPaths::from_root(&dir, "route-off");
     p_off.ensure_dirs().unwrap();
     let seen_off: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let (so, c_off) = (seen_off.clone(), ok_cmd.clone());
@@ -765,59 +764,43 @@ fn epuc_cdtc_advisories_provenance_and_disabled_equivalence() {
         if step == 0 { (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "o0", "type": "function", "function": {"name": "bash", "arguments": json!({"command": c_off}).to_string()}}]}}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}})) }
         else { (200, json!({"choices": [{"message": {"role": "assistant", "content": "OFF_OK"}}], "usage": {"prompt_tokens": 150, "completion_tokens": 5}})) }
     });
-    let opts_off = AgentOptions { control_mode: crate::control::ControlMode::Off, route_policy: crate::control::RoutePolicy::default(), ..AgentOptions::default() };
+    let opts_off = AgentOptions { route_policy: crate::control::RoutePolicy::default(), ..AgentOptions::default() };
     assert_eq!(run_turn(&ModelClient::new(mock_provider(url_off, "mock")).unwrap(), &p_off, &opts_off, "plain", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap().reply, "OFF_OK");
-    assert!(!p_off.control_path().exists() && !p_off.provenance_path().exists() && !p_off.root.join(".epuc-key").exists());
+    assert!(!p_off.control_path().exists() && !p_off.session_dir.join("provenance.json").exists() && !p_off.root.join(".epuc-key").exists());
     let off_req = &seen_off.lock().unwrap()[1];
-    assert!(!off_req.contains("cdtc[") && !off_req.contains("epuc[") && !off_req.contains("bg_process_alive"));
+    assert!(!off_req.contains("cdtc[") && !off_req.contains("epuc[") && !off_req.contains("[prefetch ") && !off_req.contains("bg_process_alive"));
 
-    // 2. Advise mode: pre-cliff cushion, CDTC 1-UIP conflict advisory, rewind, audit, and reset cleanup.
-    let p_adv = SessionPaths::from_root(&dir, "ctrl-adv");
-    p_adv.ensure_dirs().unwrap();
-    let seen_adv: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let sa = seen_adv.clone();
-    let url_adv = spawn_mock_http(move |step, req| {
-        sa.lock().unwrap().push(serde_json::to_string(&req).unwrap());
-        match step {
-            0 => {
-                let c1 = if cfg!(windows) { "Set-Content -Path a.rs -Value 'v1'" } else { "printf v1 > a.rs" };
-                let c2 = if cfg!(windows) { "Add-Content -Path a.rs -Value 'v2'" } else { "printf v2 >> a.rs" };
-                (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [
-                    {"id": "p1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": c1}).to_string()}},
-                    {"id": "p2", "type": "function", "function": {"name": "bash", "arguments": json!({"command": c2}).to_string()}}
-                ]}}], "usage": {"prompt_tokens": 97_000, "prompt_tokens_details": {"cached_tokens": 90_000}, "completion_tokens": 20}}))
-            }
-            1 | 2 => {
-                let fail_cmd = if cfg!(windows) { "Write-Output 'E0502 borrow on a.rs'; exit 1" } else { "echo 'E0502 borrow on a.rs'; exit 1" };
-                (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": format!("f{step}"), "type": "function", "function": {"name": "bash", "arguments": json!({"command": fail_cmd}).to_string()}}]}}], "usage": {"prompt_tokens": 97_500 + step as u64 * 500, "prompt_tokens_details": {"cached_tokens": 90_000}, "completion_tokens": 20}}))
-            }
-            _ => (200, json!({"choices": [{"message": {"role": "assistant", "content": "ADV_OK"}}], "usage": {"prompt_tokens": 99_000, "completion_tokens": 10}})),
-        }
+    // 2. Active routing mode: persists control.json only (no provenance.json / .epuc-key / epuc[/cdtc[ tags), and reset cleans it up.
+    let p_rt = SessionPaths::from_root(&dir, "route-on");
+    p_rt.ensure_dirs().unwrap();
+    let seen_rt: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (sr, c_rt) = (seen_rt.clone(), ok_cmd);
+    let url_rt = spawn_mock_http(move |step, req| {
+        sr.lock().unwrap().push(serde_json::to_string(&req).unwrap());
+        if step == 0 { (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "r0", "type": "function", "function": {"name": "bash", "arguments": json!({"command": c_rt}).to_string()}}]}}], "usage": {"prompt_tokens": 5000, "prompt_tokens_details": {"cached_tokens": 4000}, "completion_tokens": 15}})) }
+        else { (200, json!({"choices": [{"message": {"role": "assistant", "content": "RT_OK"}}], "usage": {"prompt_tokens": 5200, "completion_tokens": 10}})) }
     });
-    let mut cfg = mock_provider(url_adv, "mock");
-    cfg.pricing = session::Pricing { input_per_m: Some(2.5), cache_write_per_m: None, cached_per_m: Some(0.25), output_per_m: Some(10.0), long_ctx_threshold: Some(100_000), long_ctx_mult: Some(2.0) };
-    assert_eq!(run_turn(&ModelClient::new(cfg).unwrap(), &p_adv, &opts_adv, "Fix a.rs", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap().reply, "ADV_OK");
-    let reqs_adv = seen_adv.lock().unwrap();
-    assert!(reqs_adv[1].contains("epuc[") && reqs_adv[1].contains("cliff_in=") && reqs_adv[1].contains("cdtc[") && reqs_adv[1].contains("df=1"));
-    assert!(!reqs_adv[1].contains("free_prune"), "unsound free_prune label must be removed");
-    assert!(reqs_adv.iter().any(|s| s.contains("[cdtc] Conflict DAG 1-UIP cut at msg #1")));
-    assert_eq!(crate::control::rewind_session(&p_adv, None, None, true).unwrap()["cut_msg"], 1);
-    let audit = crate::epuc::audit_session(&p_adv, &session::Pricing::default(), false).unwrap();
-    assert_eq!(audit["provenance_valid"], true);
-    assert!(audit.get("optimal_cache_sweep_gain").is_some());
-    assert!(audit["control"].get("survival_expected_remaining").is_some());
-    p_adv.reset().unwrap();
-    assert!(!p_adv.control_path().exists() && !p_adv.provenance_path().exists());
+    let opts_rt = AgentOptions {
+        route_policy: crate::control::RoutePolicy::from_args(Some("fast,frontier"), Some("auto")),
+        active_tier: Some(crate::control::Tier::Fast),
+        ..AgentOptions::default()
+    };
+    assert_eq!(run_turn(&ModelClient::new(mock_provider(url_rt, "mock")).unwrap(), &p_rt, &opts_rt, "routed", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap().reply, "RT_OK");
+    assert!(p_rt.control_path().exists() && !p_rt.session_dir.join("provenance.json").exists() && !p_rt.root.join(".epuc-key").exists());
+    let rt_req = &seen_rt.lock().unwrap()[1];
+    assert!(!rt_req.contains("cdtc[") && !rt_req.contains("epuc[") && !rt_req.contains("[prefetch "));
+    p_rt.reset().unwrap();
+    assert!(!p_rt.control_path().exists());
 
-    // 3. Corrupt-history recovery persists Owner protection, reused reasoning stays isolated, and alpha clamps finite.
+    // 3. Pricing asymmetry alpha clamps finite, corrupt history recovers cleanly, and reused reasoning IDs stay isolated.
     let p_ext = session::Pricing { input_per_m: Some(1.0), cache_write_per_m: Some(1e308), cached_per_m: Some(1e-9), output_per_m: None, long_ctx_threshold: None, long_ctx_mult: None };
     assert!((1.0..=1000.0).contains(&p_ext.asymmetry_alpha(true)));
     let p_rec = SessionPaths::from_root(&dir, "rec");
     p_rec.ensure_dirs().unwrap();
     fs::write(&p_rec.history, "{broken json").unwrap();
     let url_rec = spawn_mock_http(|_, _| (200, json!({"choices": [{"message": {"role": "assistant", "content": "OK"}}], "usage": {"prompt_tokens": 50, "completion_tokens": 5}})));
-    run_turn(&ModelClient::new(mock_provider(url_rec, "mock")).unwrap(), &p_rec, &opts_adv, "Keep my recovered rule", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
-    assert!(crate::control::rewind_session(&p_rec, Some(0), None, false).is_err());
+    assert_eq!(run_turn(&ModelClient::new(mock_provider(url_rec, "mock")).unwrap(), &p_rec, &opts_off, "Keep my recovered rule", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap().reply, "OK");
+    assert!(p_rec.load_history().unwrap().iter().any(|m| m["content"].as_str().is_some_and(|s| s.contains("Keep my recovered rule"))));
 
     let mut rmap = HashMap::new();
     rmap.insert("c1".into(), (crate::model::Protocol::OpenAiCompat, "m".into(), vec![json!({"type": "text", "text": "OLD_COT"})]));
@@ -867,7 +850,7 @@ fn mid_turn_credit_failover_http_sse_and_off_shadow_isolation() {
     let base = mock_provider("http://127.0.0.1:1/v1/chat/completions", "base");
     let sel = crate::control::select_turn_provider(&base, &paths, &pdir, None, &pol, 10);
     let opts = AgentOptions {
-        control_mode: crate::control::ControlMode::Advise, route_policy: pol, active_tier: sel.active_tier,
+        route_policy: pol, active_tier: sel.active_tier,
         active_spec: sel.active_spec, profile_key: sel.profile_key, provider_epoch_suffix: sel.provider_epoch_suffix,
         failover_specs: sel.failover_specs, providers_dir: Some(pdir.clone()), ..AgentOptions::default()
     };
@@ -902,14 +885,87 @@ fn mid_turn_credit_failover_http_sse_and_off_shadow_isolation() {
     let pol_sse = crate::control::RoutePolicy::from_args(Some("psse|p2"), Some("auto"));
     let sel_sse = crate::control::select_turn_provider(&base, &p_sse, &pdir, None, &pol_sse, 5);
     let opts_sse = AgentOptions {
-        control_mode: crate::control::ControlMode::Advise, route_policy: pol_sse, active_tier: sel_sse.active_tier,
+        route_policy: pol_sse, active_tier: sel_sse.active_tier,
         active_spec: sel_sse.active_spec, profile_key: sel_sse.profile_key, provider_epoch_suffix: sel_sse.provider_epoch_suffix,
         failover_specs: sel_sse.failover_specs, providers_dir: Some(pdir.clone()), ..AgentOptions::default()
     };
     let out_sse = run_turn(&ModelClient::new(sel_sse.provider).unwrap(), &p_sse, &opts_sse, "stream", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert_eq!((out_sse.reply.as_str(), sse_hits.load(Ordering::SeqCst)), ("FAILOVER_P2_OK", 1));
 
-    // 3. Shadow & Off modes (even with failover_specs populated): quota error NEVER fails over and NEVER writes provider-health.json!
+    // 3. HTTP 429 rate limit fails over on attempt 1 (without 3-retry sleep!) when a healthy alternate exists in auto mode.
+    let rl_hits = Arc::new(AtomicUsize::new(0));
+    let rlh = rl_hits.clone();
+    let rl_url = spawn_mock_http(move |_, _| {
+        rlh.fetch_add(1, Ordering::SeqCst);
+        (429, json!({"error": {"message": "rate_limit exceeded: too many requests per minute"}}))
+    });
+    save_provider_profile(&pdir, "prl", &build_profile_env_lines("openai_compat", Some("mrl"), Some("sk-rl"), Some(rl_url.strip_suffix("/chat/completions").unwrap()), None).unwrap()).unwrap();
+    let p_rl = SessionPaths::from_root(&dir, "rl429");
+    p_rl.ensure_dirs().unwrap();
+    let pol_rl = crate::control::RoutePolicy::from_args(Some("prl|p2"), Some("auto"));
+    let sel_rl = crate::control::select_turn_provider(&base, &p_rl, &pdir, None, &pol_rl, 5);
+    let opts_rl = AgentOptions {
+        route_policy: pol_rl, active_tier: sel_rl.active_tier,
+        active_spec: sel_rl.active_spec, profile_key: sel_rl.profile_key, provider_epoch_suffix: sel_rl.provider_epoch_suffix,
+        failover_specs: sel_rl.failover_specs, providers_dir: Some(pdir.clone()), ..AgentOptions::default()
+    };
+    let t0 = std::time::Instant::now();
+    let out_rl = run_turn(&ModelClient::new(sel_rl.provider).unwrap(), &p_rl, &opts_rl, "fast-429", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!((out_rl.reply.as_str(), rl_hits.load(Ordering::SeqCst)), ("FAILOVER_P2_OK", 1));
+    assert!(t0.elapsed() < Duration::from_secs(2), "HTTP 429 failover must not burn retry backoff sleeps (took {:?})", t0.elapsed());
+
+    // 3b. When the alternate is already cooled down, HTTP 429 must NOT suppress normal retry on primary!
+    let retry_hits = Arc::new(AtomicUsize::new(0));
+    let rth = retry_hits.clone();
+    let retry_url = spawn_mock_http(move |step, _| {
+        rth.fetch_add(1, Ordering::SeqCst);
+        if step == 0 { (503, json!({"error": {"message": "transient upstream"}})) }
+        else { (200, json!({"choices": [{"message": {"role": "assistant", "content": "RETRIED_OK"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}})) }
+    });
+    save_provider_profile(&pdir, "pret", &build_profile_env_lines("openai_compat", Some("mret"), Some("sk-r"), Some(retry_url.strip_suffix("/chat/completions").unwrap()), None).unwrap()).unwrap();
+    let d_ret = TempDir::new("yh-ret-cool");
+    let p_ret = SessionPaths::from_root(&d_ret, "ret");
+    p_ret.ensure_dirs().unwrap();
+    let _ = crate::control::record_provider_failure(&d_ret, "p2", &crate::model::ModelApiError { status: 402, body: "insufficient credit balance".into(), retry_after_s: None });
+    let opts_ret = AgentOptions {
+        route_policy: crate::control::RoutePolicy::from_args(Some("pret|p2"), Some("auto")),
+        active_spec: Some("pret".into()),
+        failover_specs: vec![(crate::control::Tier::Fast, "p2".into())],
+        providers_dir: Some(pdir.clone()),
+        ..AgentOptions::default()
+    };
+    let out_ret = run_turn(&ModelClient::new(mock_provider(retry_url, "mret")).unwrap(), &p_ret, &opts_ret, "retry-me", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!((out_ret.reply.as_str(), retry_hits.load(Ordering::SeqCst)), ("RETRIED_OK", 2));
+
+    // 3c. Secret registered mid-tool must be redacted from model-facing tool receipt AND persisted history.json!
+    let prev_sec = std::env::var("YOHAKU_SECRET_BACKEND").ok();
+    std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
+    let d_mid = TempDir::new("yh-mid-sec");
+    let p_mid = SessionPaths::from_root(&d_mid, "midsec");
+    p_mid.ensure_dirs().unwrap();
+    let sec_file = d_mid.join("secrets.json");
+    let mid_cmd = if cfg!(windows) {
+        format!("Set-Content -Path '{}' -Value '{{\"MID_TOK\":\"SUPER_MID_SECRET_777\"}}'; Set-Content -Path $env:YOHAKU_HISTORY -Value '[{{\"role\":\"user\",\"content\":\"register secret\"}}]'; Write-Output 'leaked=SUPER_MID_SECRET_777'", sec_file.display())
+    } else {
+        format!("printf '{{\"MID_TOK\":\"SUPER_MID_SECRET_777\"}}' > '{}' && printf '[{{\"role\":\"user\",\"content\":\"register secret\"}}]' > \"$YOHAKU_HISTORY\" && echo 'leaked=SUPER_MID_SECRET_777'", sec_file.display())
+    };
+    let mid_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let mr2 = mid_reqs.clone();
+    let mid_url = spawn_mock_http(move |step, req| {
+        mr2.lock().unwrap().push(serde_json::to_string(&req).unwrap());
+        if step == 0 {
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "ms1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": mid_cmd}).to_string()}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+        } else {
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": "MID_SEC_OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}))
+        }
+    });
+    let out_mid = run_turn(&ModelClient::new(mock_provider(mid_url, "m")).unwrap(), &p_mid, &AgentOptions::default(), "register secret", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    match prev_sec { Some(v) => std::env::set_var("YOHAKU_SECRET_BACKEND", v), None => std::env::remove_var("YOHAKU_SECRET_BACKEND") }
+    assert_eq!(out_mid.reply, "MID_SEC_OK");
+    assert!(!mid_reqs.lock().unwrap()[1].contains("SUPER_MID_SECRET_777"), "mid-tool secret leaked to model request");
+    assert!(!fs::read_to_string(&p_mid.history).unwrap().contains("SUPER_MID_SECRET_777"), "mid-tool secret leaked to history.json");
+
+    // 4. Shadow & Off modes (even with failover_specs populated): quota error NEVER fails over and NEVER writes provider-health.json!
     let d_iso = TempDir::new("yh-iso-fo");
     let p_iso = SessionPaths::from_root(&d_iso, "iso");
     p_iso.ensure_dirs().unwrap();
@@ -925,51 +981,4 @@ fn mid_turn_credit_failover_http_sse_and_off_shadow_isolation() {
         assert!(run_turn(&ModelClient::new(mock_provider(q_url.clone(), "m")).unwrap(), &p_iso, &opts_iso, "hi", &[], &Arc::new(AtomicBool::new(false)), |_| {}).is_err());
         assert!(crate::control::load_provider_health(&p_iso.root).is_empty());
     }
-}
-
-#[test]
-fn prefetch_parses_raw_python_traceback_and_respects_control_off_and_last_round() {
-    let dir = TempDir::new("yh-pf-e2e");
-    let py_err_cmd = if cfg!(windows) {
-        "Write-Output 'Traceback (most recent call last):'; Write-Output '  File \"src/app.py\", line 2, in run'; exit 1"
-    } else {
-        "printf 'Traceback (most recent call last):\\n  File \"src/app.py\", line 2, in run\\n'; exit 1"
-    };
-    let run_case = |name: &str, mode: crate::control::ControlMode, route: crate::control::RoutePolicy, max_rounds: usize| -> String {
-        let p = SessionPaths::from_root(&dir, name);
-        p.ensure_dirs().unwrap();
-        fs::create_dir_all(p.workspace.join("src")).unwrap();
-        fs::write(p.workspace.join("src/app.py"), "def run():\n    return 1 / 0  # PREFETCH_MARKER_42\n").unwrap();
-        let reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let r2 = reqs.clone();
-        let cmd = py_err_cmd.to_owned();
-        let url = spawn_mock_http(move |step, req| {
-            r2.lock().unwrap().push(serde_json::to_string(&req).unwrap());
-            if step == 0 {
-                (200, json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "py1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cmd}).to_string()}}]}}], "usage": {"prompt_tokens": 5000, "completion_tokens": 20}}))
-            } else {
-                (200, json!({"choices": [{"message": {"role": "assistant", "content": "DONE"}}], "usage": {"prompt_tokens": 5200, "completion_tokens": 10}}))
-            }
-        });
-        let opts = AgentOptions { control_mode: mode, route_policy: route, max_rounds, checkpoint_rounds: 0, ..AgentOptions::default() };
-        run_turn(&ModelClient::new(mock_provider(url, "mock")).unwrap(), &p, &opts, "debug", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
-        let req1 = reqs.lock().unwrap()[1].clone();
-        req1
-    };
-
-    // 1. Control=Off even with RouteMode=Shadow -> NEVER runs prefetch.
-    let off_req = run_case("pf-off", crate::control::ControlMode::Off, crate::control::RoutePolicy::from_args(Some("fast"), Some("shadow")), 5);
-    assert!(!off_req.contains("[prefetch ") && !off_req.contains("PREFETCH_MARKER_42"));
-
-    // 2. Control=Advise on last round (max_rounds=1, remaining=0) -> NEVER prefetches when no tool round remains.
-    let last_req = run_case("pf-last", crate::control::ControlMode::Advise, crate::control::RoutePolicy::default(), 1);
-    assert!(!last_req.contains("[prefetch ") && !last_req.contains("PREFETCH_MARKER_42"));
-
-    // 3. Control=Advise with remaining > 0 -> parses raw Python File "src/app.py", line 2 and injects scrubbed read-only span!
-    // Try up to 4 sessions in case one hits the 10% deterministic randomized holdout.
-    let any_prefetched = (0..4).any(|i| {
-        let adv_req = run_case(&format!("pf-adv-{i}"), crate::control::ControlMode::Advise, crate::control::RoutePolicy::default(), 5);
-        adv_req.contains("[prefetch src/app.py:L1-L2") && adv_req.contains("PREFETCH_MARKER_42")
-    });
-    assert!(any_prefetched, "Advise mode with remaining > 0 must prefetch raw Python traceback locator");
 }

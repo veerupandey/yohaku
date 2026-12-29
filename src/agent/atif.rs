@@ -1,6 +1,6 @@
 use crate::{memory, model, secrets, session::{self, Meter}};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{fs, path::PathBuf, sync::Arc};
 
 pub(super) struct AtifWriter { path: PathBuf, session_id: String, model_name: String, steps: Vec<Value> }
 
@@ -17,16 +17,16 @@ impl AtifWriter {
         self.flush(meter);
     }
 
-    pub(super) fn record_agent(&mut self, reply: &model::ModelReply, reasoning: Option<&str>, msg: &str, results: Option<&[(String, String)]>, secret_map: &BTreeMap<String, String>, meter: &Meter) {
+    pub(super) fn record_agent(&mut self, reply: &model::ModelReply, reasoning: Option<&str>, msg: &str, results: Option<&[(String, String)]>, redactor: &Arc<secrets::Redactor>, meter: &Meter) {
         let mut step = json!({"step_id": self.steps.len() + 1, "source": "agent", "model_name": self.model_name, "message": msg, "metrics": {"prompt_tokens": reply.usage.input_tokens, "completion_tokens": reply.usage.output_tokens, "cached_tokens": reply.usage.cached_tokens}});
-        if let Some(r) = reasoning.filter(|s| !s.is_empty()) { step["reasoning_content"] = json!(secrets::redact(r, secret_map)); }
+        if let Some(r) = reasoning.filter(|s| !s.is_empty()) { step["reasoning_content"] = json!(redactor.redact_str(r)); }
         if let Some(res) = results.filter(|_| !reply.tool_calls.is_empty()) {
             step["tool_calls"] = json!(reply.tool_calls.iter().map(|tc| {
                 let mut args = if tc.arguments.is_object() { tc.arguments.clone() } else { json!({}) };
-                memory::redact_history_value(std::slice::from_mut(&mut args), secret_map);
+                memory::redact_history_with_redactor(std::slice::from_mut(&mut args), redactor);
                 json!({"tool_call_id": tc.id, "function_name": tc.name, "arguments": args})
             }).collect::<Vec<_>>());
-            step["observation"] = json!({"results": res.iter().map(|(cid, out)| json!({"source_call_id": cid, "content": secrets::redact(out, secret_map)})).collect::<Vec<_>>()});
+            step["observation"] = json!({"results": res.iter().map(|(cid, out)| json!({"source_call_id": cid, "content": redactor.redact_str(out)})).collect::<Vec<_>>()});
         }
         self.steps.push(step);
         self.flush(meter);

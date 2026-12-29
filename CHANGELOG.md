@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.2
+
+Ruthless LOC Diet & Hot-Path Speedups — cut `1,857` true production LOC (`9,465` → `7,608` total / `6,958` non-blank non-comment, `−19.6%`) while preserving 100% of all 8 core breakthroughs, landing 6 hot-path speedups, and hardening cross-process locking, legacy recovery, and failover correctness (`123` Rust tests + E2E, `0` new dependencies, `0` prompt words added).
+
+- **Retired low-ROI advisory/offline machinery (`src/epuc.rs` deleted, `src/control.rs`, `src/diag.rs`, `src/main.rs`, `src/daemon/`, `docs/reference.md`)**:
+  - Removed `src/epuc.rs`, workspace-snapshot CDTC Evidence DAG / nogoods / `yohaku rewind` creation / `yohaku audit` / `YOHAKU_CONTROL`, and `PrefetchEngine` + Dinic max-flow — eliminating all per-round workspace traversal, provenance sidecars (`provenance.json`, `.epuc-key`), and advisory meter tags.
+  - Preserved all 8 durable breakthroughs: EC-SDM+ packed diagnostic basis, KCC-B1 non-stalling pipe capture, Lossless Marginal Receipt Coding + single-batch `[meter]`, minimax MTR overflow trimming, single-pass all-phase Aho–Corasick streaming secret redaction, Anthropic 20-block lookback & pre-transient cache breakpoints + OpenAI Responses `cache_write_tokens`, Dixit–Pindyck hysteresis + Beta(3, 12) survival-horizon multi-pool routing, and generation-fenced credit/quota/429 failover.
+  - Retained a fail-closed legacy `v1` `rewind-journal.json` crash-recovery guard (`recover_pending_rewind`) that validates full legacy schema (`version`, explicit `control.version == 1`, `provenance_json`, valid tool-call pairing, and trailing user `[harness:rewind` marker) before any writes, runs prior to turns and consolidation, and preserves backward-compatible `control.json` deserialization.
+- **6 Hot-Path Speedups (`src/bash.rs`, `src/diag.rs`, `src/memory.rs`, `src/agent/`, `src/control.rs`, `src/model/mod.rs`)**:
+  - **Zero-estimator compact receipts**: `BashResult::format_for_model()` drops redundant token-estimator passes and JSON serialization on eligible successes using a zero-alloc ASCII marker guard (`to_canonical_json()` only when ATIF or fallback needs JSON).
+  - **Lazy `DiagBasis` + recycled line buffer**: ordinary small tool outputs (`<= 16 KiB`) bypass diagnostic scoring completely; overflowing outputs lazily replay once with a reused line buffer.
+  - **Simultaneous KCC-B1 wake**: signals `stdout` and `stderr` readers together before waiting on a shared cut deadline.
+  - **Zero-clone minimax MTR scoring**: scores all candidate `TrimPlan` rungs (including `Baseline`) from precomputed prefix sums without cloning `history`, materializing only the single winning plan.
+  - **Compiled `Arc<Redactor>` plumbing & mid-tool re-redaction**: reuses cached Aho–Corasick automatons across `agent`, `memory`, `atif`, and `steer`, and re-redacts model receipts, `in_flight`, `history`, and `last_good` whenever secrets change mid-tool.
+  - **Single-pass `select_turn_provider` & instant fast-failover**: resolves each routed profile once per turn and fast-fails on HTTP 429/502/503/504/529 (and SSE quota/failover errors) on attempt 1 whenever a genuinely admissible, resolvable alternate exists in `auto` mode.
+- **Reliability & Security Hardening (`src/control.rs`, `src/session.rs`, `src/main.rs`)**:
+  - Switched Unix session/health locking from `unsafe libc::flock` to stdlib `File::try_lock()`, kept `SessionLockGuard` `!Send`, preserved `create_new` compatibility on Windows, and locked `SessionPaths::reset()`.
+  - Hardened generation-fenced provider cooldowns so delayed failures never shorten longer active cooldowns or advance `gen` past newer probes, made `yohaku model health` fail explicitly on corrupt `provider-health.json`, and prevented all-cancelled tool batches from decaying router difficulty.
+
 ## 0.6.1
 
 Mathematical Token-Economics Engine ("Less Tokens, More Work") — Lossless Marginal Receipt Coding, single-batch telemetry, Anthropic 20-block lookback & transient-note breakpoint guards, OpenAI Responses `cache_write_tokens` accounting, exact O(n) Cache-Aware Optimal Suffix Sweep, Beta(3, 12) Survival-Analysis Horizon, Two-Write Generational Flush Law, and Rhys–Picard s–t Min-Cut Speculative Read-Prefetch (`7,431` raw / `6,825` non-blank prod LOC, `132` tests, `0` new dependencies, `0` prompt words added).

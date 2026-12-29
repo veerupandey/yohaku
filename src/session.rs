@@ -32,11 +32,9 @@ impl SessionPaths {
     pub fn last_turn_path(&self) -> PathBuf { self.session_dir.join("last-turn.json") }
     pub fn turn_state_path(&self) -> PathBuf { self.session_dir.join("turn-state.json") }
     pub fn conversation_id_path(&self) -> PathBuf { self.session_dir.join("conversation-id.txt") }
-    pub fn provenance_path(&self) -> PathBuf { self.session_dir.join("provenance.json") }
     pub fn control_path(&self) -> PathBuf { self.session_dir.join("control.json") }
     pub fn rewind_journal_path(&self) -> PathBuf { self.session_dir.join("rewind-journal.json") }
     pub fn lock_path(&self) -> PathBuf { self.session_dir.join(".session.lock") }
-    pub fn is_session_owned_workspace(&self) -> bool { self.workspace == self.session_dir.join("workspace") }
 
     pub fn conversation_id(&self) -> String {
         fs::read_to_string(self.conversation_id_path()).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| self.rotate_conversation_id())
@@ -83,11 +81,12 @@ impl SessionPaths {
     }
 
     pub fn reset(&self) -> Result<()> {
+        let _lock = crate::control::acquire_session_lock(self, 2_000)?;
         write_atomic(&self.history, b"[]\n", false)?;
         write_atomic(&self.memory, b"", false)?;
         let _ = fs::remove_file(self.turn_state_path());
         let _ = fs::remove_file(self.last_turn_path());
-        let _ = fs::remove_file(self.provenance_path());
+        let _ = fs::remove_file(self.session_dir.join("provenance.json"));
         let _ = fs::remove_file(self.control_path());
         let _ = fs::remove_file(self.rewind_journal_path());
         self.rotate_conversation_id();
@@ -131,24 +130,12 @@ impl Pricing {
         (in_r, cw_r, cached_r, out_r)
     }
 
-    /// Normalized `(alpha_read, omega_write, beta_out)` relative to ordinary input price `1.0`.
-    pub fn normalized_rates(&self, is_anthropic: bool) -> (f64, f64, f64) {
-        if !self.is_configured() {
-            return (0.10, if is_anthropic { 1.25 } else { 1.0 }, 5.0);
-        }
-        let (in_raw, cw_raw, cached_raw, out_raw) = self.effective_rates(is_anthropic);
-        let in_r = if in_raw > 0.0 { in_raw } else { 1.0 };
-        let alpha = (cached_raw / in_r).clamp(0.0, 1.0);
-        let omega = (cw_raw / in_r).clamp(0.0, 5.0);
-        let beta = if out_raw > 0.0 { (out_raw / in_r).clamp(1.0, 50.0) } else { 5.0 };
-        (alpha, omega, beta)
-    }
-
     /// KV-cache write-to-read asymmetry ratio alpha = c_write / c_cache, clamped to [1.0, 1000.0].
     pub fn asymmetry_alpha(&self, is_anthropic: bool) -> f64 {
-        let (alpha, omega, _) = self.normalized_rates(is_anthropic);
-        if omega <= 0.0 { return 1.0; }
-        let ratio = omega / alpha.max(1e-9);
+        if !self.is_configured() { return if is_anthropic { 12.5 } else { 10.0 }; }
+        let (_, cw_r, cached_r, _) = self.effective_rates(is_anthropic);
+        if cw_r <= 0.0 { return 1.0; }
+        let ratio = cw_r / cached_r.max(1e-9);
         if ratio.is_finite() { ratio.clamp(1.0, 1000.0) } else { 1000.0 }
     }
 }
@@ -195,6 +182,16 @@ impl Meter {
                 self.estimated_cost_usd += delta;
             }
         }
+    }
+
+    /// Compact model-facing footer appended once per tool batch (full accounting lives in `meter.json` & `/meter`).
+    pub fn compact_model_line(&self, window: u64, msg_count: usize) -> String {
+        let ctx = if window > 0 { format!("ctx={}k/{}k({}%)", self.last_context_tokens / 1000, window / 1000, ((self.last_context_tokens as f64 / window as f64) * 100.0).round() as u64) } else { format!("ctx_tok={}", self.last_context_tokens) };
+        let mut s = if msg_count > 0 { format!("{ctx} msgs={msg_count}") } else { ctx };
+        if self.estimated_cost_usd > 0.0 { s.push_str(&format!(" est_cost=${:.4}", self.estimated_cost_usd)); }
+        if self.context_edits > 0 { s.push_str(&format!(" edits={}", self.context_edits)); }
+        if self.compactions > 0 { s.push_str(&format!(" compacts={}", self.compactions)); }
+        s
     }
 
     pub fn summary_line(&self) -> String { self.summary_line_with_window(0, 0) }

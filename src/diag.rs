@@ -4,8 +4,7 @@
 //! unpacked Max-Plus stdout/stderr subset convolution, explicit first-failure anchor,
 //! and causal frozen structural novelty (4 KiB L1 sketch).
 
-use crate::{epuc::strip_volatile, memory::fnv1a_64, secrets, session::floor_char_boundary};
-use std::{collections::VecDeque, fs, path::{Path, PathBuf}, sync::Arc};
+use crate::{memory::fnv1a_64, session::floor_char_boundary};
 
 const K: usize = 8;
 const N_MASKS: usize = 1 << K;
@@ -13,6 +12,47 @@ const ROW_BITS: u32 = (1 << (K + 1)) - 1;
 const MAX_BLOCK_BYTES: usize = 1024;
 const MAX_LINE_BYTES: usize = 512;
 const NOVELTY_W: usize = 1024;
+
+/// Normalizes timestamps, UUIDs, hex pointers, and long numbers out of diagnostic text.
+pub(crate) fn strip_volatile(input: &str, max_len: usize, out: &mut String) {
+    let (bytes, n, start_len) = (input.as_bytes(), input.len(), out.len());
+    let (mut i, mut last_ws) = (0usize, false);
+    while i < n && out.len() - start_len < max_len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() { if !last_ws && out.len() > start_len { out.push(' '); } last_ws = true; i += 1; continue; }
+        last_ws = false;
+        if b == b'0' && i + 2 < n && matches!(bytes[i + 1], b'x' | b'X') && bytes[i + 2].is_ascii_hexdigit() {
+            i += 2; while i < n && bytes[i].is_ascii_hexdigit() { i += 1; } out.push_str("#X"); continue;
+        }
+        if i + 36 <= n && [8, 13, 18, 23].iter().all(|&k| bytes[i + k] == b'-')
+            && bytes[i..i + 36].iter().enumerate().all(|(k, &c)| matches!(k, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+        { out.push_str("#U"); i += 36; continue; }
+        if n - i >= 19 && bytes[i + 4] == b'-' && bytes[i + 7] == b'-' && matches!(bytes[i + 10], b'T' | b't' | b' ') && bytes[i + 13] == b':' && bytes[i + 16] == b':'
+            && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18].iter().all(|&k| bytes[i + k].is_ascii_digit())
+        {
+            i += 19;
+            if i + 1 < n && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() { i += 1; while i < n && bytes[i].is_ascii_digit() { i += 1; } }
+            if i < n && matches!(bytes[i], b'Z' | b'z') && !bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric) { i += 1; }
+            else if i + 3 <= n && matches!(bytes[i], b'+' | b'-') && bytes[i + 1].is_ascii_digit() && bytes[i + 2].is_ascii_digit() {
+                i += 3;
+                if i + 3 <= n && bytes[i] == b':' && bytes[i + 1].is_ascii_digit() && bytes[i + 2].is_ascii_digit() { i += 3; }
+                else if i + 2 <= n && bytes[i].is_ascii_digit() && bytes[i + 1].is_ascii_digit() { i += 2; }
+            }
+            out.push_str("#T"); continue;
+        }
+        if b.is_ascii_hexdigit() {
+            let (s, mut digits) = (i, true);
+            while i < n && bytes[i].is_ascii_hexdigit() { if !bytes[i].is_ascii_digit() { digits = false; } i += 1; }
+            let len = i - s;
+            if len >= 12 { out.push_str("#X"); } else if digits && len >= 4 { out.push_str("#N"); }
+            else { out.push_str(&input[s..s + len.min(max_len - (out.len() - start_len))]); }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        if (out.len() - start_len) + ch.len_utf8() > max_len { break; }
+        out.push(ch); i += ch.len_utf8();
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct DiagBlock { pub offset: u64, pub sig: u64, pub norm: String, pub text: String }
@@ -30,7 +70,7 @@ impl Default for DiagBasis {
         Self {
             dp: [0; N_MASKS], rows: std::array::from_fn(|_| DiagBlock::default()), first_failure: None,
             sketch: [[0; NOVELTY_W]; 2], total_lines: 0, byte_pos: 0, line_start: 0,
-            cur_line: Vec::new(), prev_line: String::new(), open_block: None,
+            cur_line: Vec::with_capacity(MAX_LINE_BYTES), prev_line: String::new(), open_block: None,
         }
     }
 }
@@ -39,8 +79,10 @@ impl DiagBasis {
     pub fn push_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
             if b == b'\n' {
-                let line = std::mem::take(&mut self.cur_line);
+                let mut line = std::mem::take(&mut self.cur_line);
                 self.process_line(&line, self.line_start);
+                line.clear();
+                self.cur_line = line;
                 self.byte_pos += 1; self.line_start = self.byte_pos;
             } else {
                 if self.cur_line.len() < MAX_LINE_BYTES { self.cur_line.push(b); }
@@ -51,8 +93,10 @@ impl DiagBasis {
 
     pub fn finish(&mut self) {
         if !self.cur_line.is_empty() {
-            let line = std::mem::take(&mut self.cur_line);
+            let mut line = std::mem::take(&mut self.cur_line);
             self.process_line(&line, self.line_start);
+            line.clear();
+            self.cur_line = line;
         }
         self.flush_open_block();
     }
@@ -181,13 +225,11 @@ impl DiagBasis {
 fn count_word_status(lo: &str, word: &str) -> (bool, bool) {
     let (mut has_zero, mut has_real, mut start) = (false, false, 0usize);
     while let Some(rel) = lo[start..].find(word) {
-        let pos = start + rel;
-        let end = pos + word.len();
+        let (pos, end) = (start + rel, start + rel + word.len());
         let left_ok = pos == 0 || !lo.as_bytes()[pos - 1].is_ascii_alphanumeric();
         let right_ok = end == lo.len() || !lo.as_bytes()[end].is_ascii_alphanumeric();
         if left_ok && right_ok {
-            let pre = lo[..pos].trim_end();
-            let pb = pre.as_bytes();
+            let pb = lo[..pos].trim_end().as_bytes();
             let num_start = pb.iter().rposition(|b| !(b.is_ascii_digit() || matches!(b, b',' | b'_'))).map_or(0, |i| i + 1);
             let digits: Vec<u8> = pb[num_start..].iter().copied().filter(u8::is_ascii_digit).collect();
             if !digits.is_empty() && digits.iter().all(|&b| b == b'0') { has_zero = true; } else { has_real = true; }
@@ -236,414 +278,17 @@ pub fn merge_diagnostics(out: &DiagBasis, err: &DiagBasis, exit_code: i32, timed
     rendered
 }
 
-// ---- Rhys-Picard Exact s-t Min-Cut Speculative Read-Prefetch Engine ----
-
-const MAX_PREFETCH_SPAN_BYTES: usize = 2_048;
-const MAX_PREFETCH_ROUND_BYTES: usize = 4_096;
-const MAX_PREFETCH_FILE_BYTES: u64 = 256 * 1024;
-const PREFETCH_RANKS: usize = 4;
-const PREFETCH_HISTORY_CAP: usize = 64;
-
-#[derive(Clone)]
-struct FlowEdge { to: usize, rev: usize, cap: i64 }
-
-struct Dinic { adj: Vec<Vec<FlowEdge>>, lvl: Vec<i32>, it: Vec<usize> }
-
-impl Dinic {
-    fn new(n: usize) -> Self { Self { adj: vec![Vec::new(); n], lvl: vec![-1; n], it: vec![0; n] } }
-
-    fn add_edge(&mut self, u: usize, v: usize, cap: i64) {
-        if cap <= 0 { return; }
-        let (ru, rv) = (self.adj[v].len(), self.adj[u].len());
-        self.adj[u].push(FlowEdge { to: v, rev: ru, cap });
-        self.adj[v].push(FlowEdge { to: u, rev: rv, cap: 0 });
-    }
-
-    fn bfs(&mut self, src: usize, snk: usize) -> bool {
-        self.lvl.fill(-1);
-        self.lvl[src] = 0;
-        let mut q = VecDeque::from([src]);
-        while let Some(u) = q.pop_front() {
-            for e in &self.adj[u] {
-                if e.cap > 0 && self.lvl[e.to] < 0 { self.lvl[e.to] = self.lvl[u] + 1; q.push_back(e.to); }
-            }
-        }
-        self.lvl[snk] >= 0
-    }
-
-    fn dfs(&mut self, u: usize, snk: usize, f: i64) -> i64 {
-        if u == snk || f == 0 { return f; }
-        while self.it[u] < self.adj[u].len() {
-            let i = self.it[u];
-            let (to, rev, cap) = (self.adj[u][i].to, self.adj[u][i].rev, self.adj[u][i].cap);
-            if cap > 0 && self.lvl[to] == self.lvl[u] + 1 {
-                let pushed = self.dfs(to, snk, f.min(cap));
-                if pushed > 0 {
-                    self.adj[u][i].cap -= pushed;
-                    self.adj[to][rev].cap += pushed;
-                    return pushed;
-                }
-            }
-            self.it[u] += 1;
-        }
-        0
-    }
-
-    fn min_cut_source_side(&mut self, src: usize, snk: usize) -> Vec<bool> {
-        while self.bfs(src, snk) {
-            self.it.fill(0);
-            while self.dfs(src, snk, i64::MAX / 4) > 0 {}
-        }
-        let mut reach = vec![false; self.adj.len()];
-        reach[src] = true;
-        let mut q = VecDeque::from([src]);
-        while let Some(u) = q.pop_front() {
-            for e in &self.adj[u] {
-                if e.cap > 0 && !reach[e.to] { reach[e.to] = true; q.push_back(e.to); }
-            }
-        }
-        reach
-    }
-}
-
-/// Exact Rhys-Picard s-t Min-Cut solver for supermodular speculative read-prefetch:
-/// Maximizes V(X) = round_cost_f * sum_{j: N_j <= X} p_j - sum_{i in X} span_miss_costs[i]
-/// across all 2^m subsets in polynomial time via Dinic max-flow on <= 34 nodes.
-/// Spans with non-finite or negative costs are rejected (along with any pattern referencing them).
-pub fn rhys_picard_min_cut(pattern_probs: &[(Vec<usize>, f64)], span_miss_costs: &[f64], round_cost_f: f64) -> Vec<usize> {
-    let m = span_miss_costs.len();
-    if m == 0 || !round_cost_f.is_finite() || round_cost_f <= 0.0 { return Vec::new(); }
-    let valid_span: Vec<bool> = span_miss_costs.iter().map(|&c| c.is_finite() && c >= 0.0).collect();
-    let valid_pats: Vec<(&[usize], i64)> = pattern_probs.iter().filter_map(|(pat, p)| {
-        if pat.is_empty() || !p.is_finite() || *p <= 0.0 || pat.iter().any(|&i| i >= m || !valid_span[i]) { return None; }
-        let w = (round_cost_f * p * 1_000.0).round();
-        (w >= 1.0 && w < (i64::MAX / 16) as f64).then_some((pat.as_slice(), w as i64))
-    }).collect();
-    if valid_pats.is_empty() { return Vec::new(); }
-    let (r, src) = (valid_pats.len(), 0usize);
-    let (span_base, snk) = (1 + r, 1 + r + m);
-    let inf = i64::MAX / 8;
-    let mut dinic = Dinic::new(snk + 1);
-    for (j, &(pat, w)) in valid_pats.iter().enumerate() {
-        dinic.add_edge(src, 1 + j, w);
-        for &i in pat { dinic.add_edge(1 + j, span_base + i, inf); }
-    }
-    for (i, &c) in span_miss_costs.iter().enumerate() {
-        let cap = if valid_span[i] { (c * 1_000.0).round().min((i64::MAX / 16) as f64) as i64 } else { inf };
-        if cap > 0 { dinic.add_edge(span_base + i, snk, cap); }
-    }
-    let reach = dinic.min_cut_source_side(src, snk);
-    (0..m).filter(|&i| valid_span[i] && reach[span_base + i]).collect()
-}
-
-fn is_sensitive_or_generated_path(path_str: &str) -> bool {
-    let norm = path_str.replace('\\', "/").to_ascii_lowercase();
-    for seg in norm.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.')
-            || matches!(seg, "target" | "node_modules" | "dist" | "build" | "__pycache__" | "venv" | "secrets" | "credentials") { return true; }
-        if ["secret", "credential", "token", "password", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "kubeconfig", "service-account", "tfstate"]
-            .iter().any(|k| seg.contains(k))
-            || [".pem", ".key", ".p8", ".p12", ".pfx", ".ppk", ".keystore", ".jks", ".kdbx", ".env", ".env.local", ".tfvars", ".sqlite", ".sqlite3", ".db"]
-                .iter().any(|ext| seg.ends_with(ext))
-            || seg.starts_with("env.") || seg.contains(".env.")
-        { return true; }
-    }
-    false
-}
-
-fn has_unsafe_control_chars(s: &str) -> bool {
-    s.chars().any(|c| {
-        let u = c as u32;
-        (u < 0x20 && c != '\n' && c != '\t') || (0x7f..=0x9f).contains(&u) || matches!(c, '\u{2028}' | '\u{2029}')
-    })
-}
-
-/// Extracts safe workspace-only `(rel_path, canon_path, line_no)` locators from raw failing tool output.
-pub fn extract_workspace_locators(output: &str, workspace: &Path) -> Vec<(String, PathBuf, usize)> {
-    let Ok(ws_canon) = fs::canonicalize(workspace) else { return Vec::new(); };
-    let sample = &output[..floor_char_boundary(output, 16_384)];
-    let mut cands: Vec<(&str, usize)> = Vec::new();
-    for line in sample.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("--> ").or_else(|| t.split_once("--> ").map(|(_, r)| r)) {
-            if let Some((p, ln)) = parse_path_line(rest) { cands.push((p, ln)); }
-        }
-        if let Some(rest) = t.strip_prefix("File \"").or_else(|| t.split_once("File \"").map(|(_, r)| r)) {
-            if let Some((p, after)) = rest.split_once("\", line ") {
-                let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-                if let Ok(ln) = digits.parse::<usize>() { if ln >= 1 { cands.push((p, ln)); } }
-            }
-        }
-        for tok in t.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | ',' | ';' | '(' | ')' | '[' | ']')) {
-            if let Some((p, ln)) = parse_path_line(tok) { cands.push((p, ln)); }
-        }
-    }
-    let (mut out, mut seen) = (Vec::new(), Vec::<(String, usize)>::new());
-    for (raw_p, ln) in cands {
-        if raw_p.is_empty() || has_unsafe_control_chars(raw_p) || raw_p.contains('\n') { continue; }
-        let cand_path = Path::new(raw_p);
-        let raw_rel_check = if cand_path.is_absolute() {
-            cand_path.strip_prefix(&ws_canon).or_else(|_| cand_path.strip_prefix(workspace))
-                .ok().map(|p| p.to_string_lossy().replace('\\', "/"))
-        } else {
-            Some(raw_p.trim_start_matches("./").to_owned())
-        };
-        if raw_rel_check.as_deref().is_none_or(is_sensitive_or_generated_path) { continue; }
-        let full = if cand_path.is_absolute() { cand_path.to_path_buf() } else { workspace.join(cand_path) };
-        let Ok(canon) = fs::canonicalize(&full) else { continue; };
-        if !canon.starts_with(&ws_canon) { continue; }
-        let Ok(rel_os) = canon.strip_prefix(&ws_canon) else { continue; };
-        let rel = rel_os.to_string_lossy().replace('\\', "/");
-        if rel.is_empty() || has_unsafe_control_chars(&rel) || rel.contains('\n') || is_sensitive_or_generated_path(&rel) { continue; }
-        let Ok(meta) = fs::symlink_metadata(&canon) else { continue; };
-        if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_PREFETCH_FILE_BYTES { continue; }
-        let bucket = ln / 20;
-        if seen.iter().any(|(r, b)| r == &rel && *b == bucket) { continue; }
-        seen.push((rel.clone(), bucket));
-        out.push((rel, canon, ln));
-        if out.len() >= PREFETCH_RANKS { break; }
-    }
-    out
-}
-
-fn parse_path_line(tok: &str) -> Option<(&str, usize)> {
-    let clean = tok.trim_end_matches(&[':', '.', ','][..]);
-    let mut parts = clean.split(':');
-    let path = parts.next()?;
-    if path.len() < 3 || (!path.contains('.') && !path.contains('/')) { return None; }
-    let ln: usize = parts.next()?.parse().ok()?;
-    (ln >= 1).then_some((path, ln))
-}
-
-fn read_regular_file_bounded(canon: &Path) -> Option<Vec<u8>> {
-    use std::io::Read;
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let f = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(canon).ok()?;
-        let m = f.metadata().ok()?;
-        if !m.file_type().is_file() || m.len() == 0 || m.len() > MAX_PREFETCH_FILE_BYTES || m.nlink() != 1 { return None; }
-        f
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let f = fs::File::open(canon).ok()?;
-        let m = f.metadata().ok()?;
-        if !m.file_type().is_file() || m.len() == 0 || m.len() > MAX_PREFETCH_FILE_BYTES { return None; }
-        f
-    };
-    let mut buf = Vec::new();
-    file.take(MAX_PREFETCH_FILE_BYTES + 1).read_to_end(&mut buf).ok()?;
-    if buf.is_empty() || buf.len() as u64 > MAX_PREFETCH_FILE_BYTES || buf.contains(&0) { return None; }
-    Some(buf)
-}
-
-fn read_scrubbed_span(rel: &str, canon: &Path, line: usize, redactor: &Arc<secrets::Redactor>) -> Option<String> {
-    if line == 0 || has_unsafe_control_chars(rel) || rel.contains('\n') { return None; }
-    let bytes = read_regular_file_bounded(canon)?;
-    let raw_orig = String::from_utf8_lossy(&bytes);
-    let raw_lines_n = raw_orig.replace("\r\n", "\n").lines().count();
-    if raw_lines_n == 0 || line > raw_lines_n { return None; }
-    // Redact original CRLF/LF bytes BEFORE normalizing, then normalize & re-redact so both CRLF and LF multiline secrets match.
-    let pass1 = redactor.redact_str(&raw_orig).replace("\r\n", "\n");
-    let scrubbed_full = redactor.redact_str(&pass1);
-    let lines: Vec<&str> = scrubbed_full.lines().collect();
-    if lines.len() != raw_lines_n || line > lines.len() { return None; }
-    let safe_rel = redactor.redact_str(rel);
-    let target = line - 1;
-    let min_idx = target.saturating_sub(10);
-    let max_idx = target.saturating_add(10).min(lines.len() - 1);
-    let header_reserve = format!("[prefetch {safe_rel}:L{}-L{} (unrequested read-only context)]\n", lines.len(), lines.len()).len();
-    let body_budget = MAX_PREFETCH_SPAN_BYTES.saturating_sub(header_reserve);
-    let fmt_row = |idx: usize| -> Option<String> {
-        let l = lines[idx];
-        if has_unsafe_control_chars(l) { return None; }
-        Some(format!("  {:>4}| {l}\n", idx + 1))
-    };
-    // Expand outward from the target line so the failing line is always included and header matches emitted bounds.
-    let first_row = fmt_row(target)?;
-    if first_row.len() > body_budget { return None; }
-    let (mut lo, mut hi, mut used) = (target, target, first_row.len());
-    let mut rows: VecDeque<String> = VecDeque::from([first_row]);
-    loop {
-        let mut grew = false;
-        if lo > min_idx {
-            if let Some(r) = fmt_row(lo - 1) {
-                if used + r.len() <= body_budget { used += r.len(); lo -= 1; rows.push_front(r); grew = true; }
-            }
-        }
-        if hi < max_idx {
-            if let Some(r) = fmt_row(hi + 1) {
-                if used + r.len() <= body_budget { used += r.len(); hi += 1; rows.push_back(r); grew = true; }
-            }
-        }
-        if !grew { break; }
-    }
-    let body: String = rows.into_iter().collect();
-    let out = format!("[prefetch {safe_rel}:L{}-L{} (unrequested read-only context)]\n{body}", lo + 1, hi + 1);
-    (out.len() <= MAX_PREFETCH_SPAN_BYTES).then_some(out)
-}
-
-fn is_pure_read_cmd(cmd: &str) -> bool {
-    let t = cmd.trim();
-    if t.is_empty() { return false; }
-    let cleaned = t.replace("2>/dev/null", "").replace("2> /dev/null", "");
-    if cleaned.contains('>') { return false; }
-    cleaned.split("&&").flat_map(|s| s.split(';')).flat_map(|s| s.split('|')).all(|seg| {
-        let toks: Vec<&str> = seg.split_whitespace().collect();
-        if toks.is_empty() { return true; }
-        let mut verb_idx = None;
-        for (i, w) in toks.iter().enumerate() {
-            if w.contains('=') && !w.starts_with('-') { continue; }
-            verb_idx = Some((i, w.rsplit('/').next().unwrap_or(w)));
-            break;
-        }
-        let Some((vi, verb)) = verb_idx else { return false };
-        if verb == "sed" && toks[vi + 1..].iter().any(|a| *a == "-i" || a.starts_with("-i") || a.starts_with("--in-place")) { return false; }
-        matches!(verb, "cat" | "sed" | "head" | "tail" | "nl" | "awk" | "rg" | "grep" | "bat" | "less" | "wc" | "cut" | "sort" | "uniq")
-    })
-}
-
-pub struct PrefetchEngine {
-    workspace: PathBuf,
-    alpha_read: f64, omega_write: f64, beta_out: f64,
-    pending_cands: Option<(Vec<String>, bool)>,
-    history_masks: VecDeque<u8>,
-}
-
-impl PrefetchEngine {
-    pub fn new(workspace: PathBuf, alpha_read: f64, omega_write: f64, beta_out: f64, persisted_masks: &[u8]) -> Self {
-        let mut history_masks = VecDeque::with_capacity(PREFETCH_HISTORY_CAP);
-        if persisted_masks.is_empty() {
-            // Conservative empirical prior: 2 pseudo-hits on rank-0, 4 pseudo-misses (P({0}) = 1/3).
-            history_masks.extend([0b0001u8, 0b0001, 0, 0, 0, 0]);
-        } else {
-            let start = persisted_masks.len().saturating_sub(PREFETCH_HISTORY_CAP);
-            history_masks.extend(persisted_masks[start..].iter().copied().filter(|&m| m < (1u8 << PREFETCH_RANKS)));
-            if history_masks.is_empty() { history_masks.extend([0b0001u8, 0b0001, 0, 0, 0, 0]); }
-        }
-        Self { workspace, alpha_read, omega_write, beta_out, pending_cands: None, history_masks }
-    }
-
-    pub fn history_masks(&self) -> Vec<u8> { self.history_masks.iter().copied().collect() }
-
-    pub fn set_rates(&mut self, alpha_read: f64, omega_write: f64, beta_out: f64) {
-        self.alpha_read = alpha_read; self.omega_write = omega_write; self.beta_out = beta_out;
-    }
-
-    pub fn observe_next_round(&mut self, cmds: &[&str]) {
-        let Some((cands, uncensored)) = self.pending_cands.take() else { return; };
-        // Strictly record ONLY uncensored rounds (10% randomized holdout OR rounds where min-cut emitted nothing)
-        // so both hits AND misses enter at identical sampling weight (zero censoring bias).
-        if !uncensored { return; }
-        let read_cmds: Vec<&str> = cmds.iter().copied().filter(|c| is_pure_read_cmd(c)).collect();
-        let mut mask = 0u8;
-        for (i, rel) in cands.iter().take(PREFETCH_RANKS).enumerate() {
-            if read_cmds.iter().any(|c| c.contains(rel.as_str())) { mask |= 1u8 << i; }
-        }
-        self.history_masks.push_back(mask);
-        while self.history_masks.len() > PREFETCH_HISTORY_CAP { self.history_masks.pop_front(); }
-    }
-
-    /// Evaluates Rhys-Picard s-t min-cut (plus exact byte-bounded fallback) on raw failing tool outputs
-    /// and returns per-call read-only prefetch blocks.
-    pub fn prefetch_for_round(
-        &mut self, turn_id: &str, round_no: usize, failed_outputs: &[(usize, &str)], cur_tokens: u64, horizon: f64, redactor: &Arc<secrets::Redactor>,
-    ) -> Vec<(usize, String)> {
-        if failed_outputs.is_empty() { return Vec::new(); }
-        let mut all_locs: Vec<(usize, String, PathBuf, usize)> = Vec::new();
-        for &(call_idx, out) in failed_outputs {
-            for (rel, canon, ln) in extract_workspace_locators(out, &self.workspace) {
-                if !all_locs.iter().any(|(_, r, _, l)| r == &rel && (*l / 20) == (ln / 20)) {
-                    all_locs.push((call_idx, rel, canon, ln));
-                }
-                if all_locs.len() >= PREFETCH_RANKS { break; }
-            }
-            if all_locs.len() >= PREFETCH_RANKS { break; }
-        }
-        if all_locs.is_empty() { return Vec::new(); }
-
-        let cand_rels: Vec<String> = all_locs.iter().map(|(_, r, _, _)| r.clone()).collect();
-        let holdout = fnv1a_64(format!("{turn_id}:{round_no}").as_bytes()).is_multiple_of(10);
-        if holdout {
-            self.pending_cands = Some((cand_rels, true));
-            return Vec::new();
-        }
-
-        // Preserve original rank index through rendering so unreadable spans never shift learned rank probabilities.
-        let mut spans: Vec<(usize, usize, String, f64)> = Vec::new(); // (orig_rank, call_idx, block, cost)
-        let (a, write_pen, h) = (self.alpha_read.max(0.01), (self.omega_write.max(0.0) - self.alpha_read.max(0.0)).max(0.0), horizon.clamp(1.0, 30.0));
-        let unit_cost = a * h + write_pen;
-        for (rank, (call_idx, rel, canon, ln)) in all_locs.iter().enumerate() {
-            if let Some(block) = read_scrubbed_span(rel, canon, *ln, redactor) {
-                let tok = crate::memory::estimate_str_tokens(&block).max(1) as f64;
-                spans.push((rank, *call_idx, block, unit_cost * tok));
-            }
-        }
-        if spans.is_empty() {
-            self.pending_cands = Some((cand_rels, true));
-            return Vec::new();
-        }
-
-        let total_obs = self.history_masks.len().max(1) as f64;
-        let mut counts = [0u32; 1 << PREFETCH_RANKS];
-        for &m in &self.history_masks { if m > 0 && (m as usize) < counts.len() { counts[m as usize] += 1; } }
-        let mut patterns: Vec<(Vec<usize>, f64)> = Vec::new();
-        for (m, &cnt) in counts.iter().enumerate().skip(1) {
-            if cnt == 0 { continue; }
-            let idxs: Vec<usize> = spans.iter().enumerate().filter_map(|(si, (orig_r, _, _, _))| ((m & (1usize << orig_r)) != 0).then_some(si)).collect();
-            if idxs.len() == m.count_ones() as usize {
-                patterns.push((idxs, f64::from(cnt) / total_obs));
-            }
-        }
-        let costs: Vec<f64> = spans.iter().map(|(_, _, _, c)| *c).collect();
-        let round_cost_f = (a * (cur_tokens.max(1024) as f64) + self.beta_out.max(1.0) * 250.0).max(800.0);
-        let mut chosen = rhys_picard_min_cut(&patterns, &costs, round_cost_f);
-        // If unconstrained min-cut exceeds round byte budget, maximize exact supermodular value over all feasible subsets (<= 16).
-        let chosen_bytes: usize = chosen.iter().map(|&i| spans[i].2.len()).sum();
-        if chosen_bytes > MAX_PREFETCH_ROUND_BYTES {
-            let (mut best_val, mut best_mask) = (0.0_f64, 0usize);
-            for mask in 1usize..(1usize << spans.len()) {
-                let bytes: usize = (0..spans.len()).filter(|&i| (mask & (1usize << i)) != 0).map(|i| spans[i].2.len()).sum();
-                if bytes > MAX_PREFETCH_ROUND_BYTES { continue; }
-                let gain: f64 = patterns.iter().filter(|(pat, _)| pat.iter().all(|&i| (mask & (1usize << i)) != 0)).map(|(_, p)| round_cost_f * p).sum();
-                let cost: f64 = (0..spans.len()).filter(|&i| (mask & (1usize << i)) != 0).map(|i| costs[i]).sum();
-                if gain - cost > best_val { best_val = gain - cost; best_mask = mask; }
-            }
-            chosen = (0..spans.len()).filter(|&i| (best_mask & (1usize << i)) != 0).collect();
-        }
-        let mut per_call: Vec<(usize, String)> = Vec::new();
-        for i in chosen {
-            let (_, call_idx, ref block, _) = spans[i];
-            if let Some((_, existing)) = per_call.iter_mut().find(|(idx, _)| *idx == call_idx) {
-                existing.push_str(block);
-            } else {
-                per_call.push((call_idx, block.clone()));
-            }
-        }
-        self.pending_cands = Some((cand_rels, per_call.is_empty()));
-        per_call
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn packed_matching_matches_exhaustive_oracle_and_unpacked_pipe_merge() {
-        // Test zero-weight exclusion (Opus fix #1) + ties + physical row reuse against exact brute-force DP
         let mut basis = DiagBasis::default();
         let items: Vec<[u16; K]> = vec![
-            [3, 0, 0, 0, 0, 0, 0, 0],
-            [5, 0, 0, 0, 0, 0, 0, 0],
-            [5, 8, 0, 0, 0, 0, 0, 0],
-            [0, 8, 7, 0, 0, 0, 0, 0],
-            [9, 1, 2, 6, 0, 0, 0, 0],
-            [4, 9, 8, 6, 5, 0, 0, 0],
-            [2, 2, 9, 9, 4, 7, 0, 0],
-            [1, 1, 1, 1, 9, 9, 9, 9],
-            [12, 0, 12, 0, 12, 0, 12, 0],
+            [3, 0, 0, 0, 0, 0, 0, 0], [5, 0, 0, 0, 0, 0, 0, 0], [5, 8, 0, 0, 0, 0, 0, 0],
+            [0, 8, 7, 0, 0, 0, 0, 0], [9, 1, 2, 6, 0, 0, 0, 0], [4, 9, 8, 6, 5, 0, 0, 0],
+            [2, 2, 9, 9, 4, 7, 0, 0], [1, 1, 1, 1, 9, 9, 9, 9], [12, 0, 12, 0, 12, 0, 12, 0],
             [6, 11, 0, 11, 0, 11, 0, 11],
         ];
         let mut exact = [0u32; N_MASKS];
@@ -656,37 +301,34 @@ mod tests {
                 }
                 exact[s] = best;
             }
-            // Verify subset row containment & exact primary score across ALL 256 subsets!
             let full_rows = basis.dp[N_MASKS - 1] & ROW_BITS;
             for (s, &ex) in exact.iter().enumerate() {
                 assert_eq!(basis.dp[s] >> (K + 1), ex, "primary score mismatch at step {idx}, mask {s}");
                 assert_eq!((basis.dp[s] & ROW_BITS) & !full_rows, 0, "subset {s} referenced evicted row at step {idx}");
             }
         }
-        // Verify 0-weight slots never leaked spurious rows on first 2 steps
         let mut zero_chk = DiagBasis::default();
         zero_chk.submit_item(DiagBlock { offset: 1, sig: 1, norm: "a".into(), text: "a".into() }, [3, 0, 0, 0, 0, 0, 0, 0]);
         zero_chk.submit_item(DiagBlock { offset: 2, sig: 2, norm: "b".into(), text: "b".into() }, [5, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!((zero_chk.dp[N_MASKS - 1] & ROW_BITS).count_ones(), 1, "displaced 0-weight row must not occupy slot");
+        assert_eq!((zero_chk.dp[N_MASKS - 1] & ROW_BITS).count_ones(), 1);
 
-        // Verify late diagnostic in a 12 MiB stream is retained past head+tail & 10 MiB cap!
+        // Late diagnostic in a 12 MiB stream is retained past head+tail & 10 MiB cap!
         let mut out = DiagBasis::default();
         let err = DiagBasis::default();
         let filler = "   Compiling crate-progress v0.1.0\n".as_bytes();
-        for _ in 0..320_000 { out.push_bytes(filler); } // ~11.2 MiB
+        for _ in 0..320_000 { out.push_bytes(filler); }
         out.push_bytes(b"error[E0308]: mismatched types\n  --> src/parser.rs:184:12\n   | expected u64, found &str\n");
-        for _ in 0..30_000 { out.push_bytes(filler); } // ~1 MiB trailing noise
+        for _ in 0..30_000 { out.push_bytes(filler); }
         out.finish();
         let merged = merge_diagnostics(&out, &err, 1, false, false, 12_288);
-        assert!(merged.contains("error[E0308]") && merged.contains("src/parser.rs:184:12"), "late 11.2 MiB diagnostic must be retained: {merged}");
+        assert!(merged.contains("error[E0308]") && merged.contains("src/parser.rs:184:12"));
 
-        // Regression P2: "0 failed" must not consume first_failure; "10 failed", "100 failed", and "1 failed, 0 errors" MUST score as failures!
         let mut d2 = DiagBasis::default();
         let mut mixed = vec![0x00u8; 40];
         mixed.extend_from_slice(b"\ntest result: ok. 5 passed; 0 failed\nerror[E0425]: real failure\n");
         d2.push_bytes(&mixed);
         d2.finish();
-        assert!(d2.first_failure.as_ref().is_some_and(|b| b.text.contains("E0425")), "first_failure must anchor real failure, not '0 failed'");
+        assert!(d2.first_failure.as_ref().is_some_and(|b| b.text.contains("E0425")));
         let mut d3 = DiagBasis::default();
         for bad in ["10 failed", "100 failed", "1,000 failed", "1 failed, 0 errors", "✗ failed", "编译 errors"] {
             let (w, is_fail) = d3.score_line(bad);
@@ -694,105 +336,5 @@ mod tests {
         }
         let (w_ok, is_fail_ok) = d3.score_line("test result: ok. 12 passed; 0 failed");
         assert!(!is_fail_ok && w_ok[0] == 0 && w_ok[7] > 0);
-    }
-
-    #[test]
-    fn rhys_picard_min_cut_matches_exhaustive_2n_oracle_and_enforces_workspace_safety() {
-        // 1. Canonical joint-dependency case where greedy returns empty, while Rhys-Picard finds {0, 1}!
-        let joint = rhys_picard_min_cut(&[(vec![0, 1], 1.0)], &[30.0, 30.0], 100.0);
-        assert_eq!(joint, vec![0, 1]);
-        assert!(rhys_picard_min_cut(&[(vec![0, 1], 1.0)], &[60.0, 60.0], 100.0).is_empty());
-
-        // 2. Exhaustive 2^n oracle across 40 randomized supermodular instances (m <= 7):
-        let mut rng = 0xDEAD_BEEF_4242_1337u64;
-        let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
-        for case in 0..40usize {
-            let m = 2 + (case % 6);
-            let r = 1 + (case % 8);
-            let round_f = 200.0 + (next() % 2000) as f64;
-            let costs: Vec<f64> = (0..m).map(|_| 10.0 + (next() % 400) as f64).collect();
-            let mut pats = Vec::new();
-            for _ in 0..r {
-                let mask = 1usize + (next() as usize % ((1usize << m) - 1));
-                let set: Vec<usize> = (0..m).filter(|&i| (mask & (1usize << i)) != 0).collect();
-                let p = (1 + (next() % 25)) as f64 / 100.0;
-                pats.push((set, p));
-            }
-            let eval = |sel: &[usize]| -> f64 {
-                let gain: f64 = pats.iter().filter(|(pat, _)| pat.iter().all(|i| sel.contains(i))).map(|(_, p)| round_f * p).sum();
-                let cost: f64 = sel.iter().map(|&i| costs[i]).sum();
-                gain - cost
-            };
-            let mut best_bf = 0.0_f64;
-            for mask in 0usize..(1usize << m) {
-                let sel: Vec<usize> = (0..m).filter(|&i| (mask & (1usize << i)) != 0).collect();
-                best_bf = best_bf.max(eval(&sel));
-            }
-            let got = rhys_picard_min_cut(&pats, &costs, round_f);
-            assert!((eval(&got) - best_bf).abs() <= 1e-2, "case {case}: mincut={} bf={best_bf}", eval(&got));
-        }
-
-        // 3. Workspace safety: rejects traversal, symlink escape, .env/secret/pem/dirs, binary NUL, overflow line, and multi-line secrets!
-        let base = crate::test_util::TempDir::new("yh-pf-safe");
-        let ws = base.join("ws");
-        let outside = base.join("outside.rs");
-        fs::create_dir_all(ws.join("src")).unwrap();
-        fs::create_dir_all(ws.join("secrets")).unwrap();
-        fs::write(&outside, "secret outside\n").unwrap();
-        fs::write(ws.join(".env"), "API_KEY=123\n").unwrap();
-        fs::write(ws.join("secrets/prod.yaml"), "k: v\n").unwrap();
-        fs::write(ws.join("src/id_ecdsa"), "priv\n").unwrap();
-        fs::write(ws.join("src/prod.env.local"), "A=1\n").unwrap();
-        fs::write(ws.join("src/my_secret.rs"), "token\n").unwrap();
-        fs::write(ws.join("src/cert.pem"), "pem\n").unwrap();
-        fs::write(ws.join("src/bin.dat"), b"\x00\x01binary\n").unwrap();
-        fs::write(ws.join("src/lib.rs"), "fn ok() {\n    let tok = \"SUPER_SECRET_XYZ\";\n}\n").unwrap();
-        fs::write(ws.join("src/long.rs"), (1..=25).map(|i| format!("let line_{i:02} = \"{}\";\n", "x".repeat(190))).collect::<String>()).unwrap();
-        #[cfg(unix)]
-        { let _ = std::os::unix::fs::symlink(&outside, ws.join("src/escape.rs")); }
-
-        let err_out = "--> ../outside.rs:1:1\n--> .env:1:1\n--> secrets/prod.yaml:1:1\n--> src/id_ecdsa:1:1\n--> src/prod.env.local:1:1\n--> src/my_secret.rs:1:1\n--> src/cert.pem:1:1\n--> src/escape.rs:1:1\n--> src/bin.dat:1:1\n--> src/lib.rs:2:5\n";
-        let locs = extract_workspace_locators(err_out, &ws);
-        assert_eq!(locs.len(), 2); // src/bin.dat passes locator metadata, then rejected by NUL check in read_scrubbed_span
-        assert_eq!(locs[0].0, "src/bin.dat");
-        assert_eq!(locs[1].0, "src/lib.rs");
-        let red = secrets::redactor_for_map(&std::collections::BTreeMap::from([("T".into(), "SUPER_SECRET_XYZ".into()), ("ML".into(), "LINE_A\nLINE_B".into())]));
-        assert!(read_scrubbed_span(&locs[0].0, &locs[0].1, locs[0].2, &red).is_none());
-        assert!(read_scrubbed_span(&locs[1].0, &locs[1].1, usize::MAX, &red).is_none(), "huge line number must not panic");
-        let span = read_scrubbed_span(&locs[1].0, &locs[1].1, locs[1].2, &red).unwrap();
-        assert!(span.contains("[prefetch src/lib.rs:") && span.contains("[REDACTED]") && !span.contains("SUPER_SECRET_XYZ"));
-        // Outward window around line 11 of long file always includes line 11 and reports exact emitted bounds:
-        let long_span = read_scrubbed_span("src/long.rs", &ws.join("src/long.rs"), 11, &red).unwrap();
-        assert!(long_span.contains("  11| let line_11") && !long_span.contains("L1-L21") && long_span.len() <= MAX_PREFETCH_SPAN_BYTES);
-        // Multi-line CRLF secret redaction catches cross-line secrets in BOTH CRLF and LF-normalized files, and headers redact secrets too!
-        let red_crlf = secrets::redactor_for_map(&std::collections::BTreeMap::from([("ML".into(), "LINE_A\r\nLINE_B".into()), ("FN".into(), "SECRET_FILE_TAG".into())]));
-        fs::write(ws.join("src/ml.rs"), "a\r\nLINE_A\r\nLINE_B\r\nc\r\n").unwrap();
-        assert!(read_scrubbed_span("src/ml.rs", &ws.join("src/ml.rs"), 2, &red_crlf).is_none());
-        fs::write(ws.join("src/ml_lf.rs"), "a\nLINE_A\nLINE_B\nc\n").unwrap();
-        assert!(read_scrubbed_span("src/ml_lf.rs", &ws.join("src/ml_lf.rs"), 2, &red_crlf).is_none());
-        let h_span = read_scrubbed_span("src/SECRET_FILE_TAG.rs", &ws.join("src/lib.rs"), 2, &red_crlf).unwrap();
-        assert!(!h_span.contains("SECRET_FILE_TAG") && h_span.contains("[prefetch src/[REDACTED].rs:"));
-        // Absolute path inside workspace works cleanly (Python tracebacks) while outside absolute path is blocked:
-        let abs_lib = fs::canonicalize(ws.join("src/lib.rs")).unwrap();
-        let abs_locs = extract_workspace_locators(&format!("File \"{}\", line 2, in ok\n", abs_lib.display()), &ws);
-        assert_eq!(abs_locs.len(), 1);
-        assert_eq!(abs_locs[0].0, "src/lib.rs");
-        // NaN/negative costs rejected in rhys_picard_min_cut:
-        assert!(rhys_picard_min_cut(&[(vec![0], 1.0)], &[f64::NAN], 500.0).is_empty());
-        assert!(rhys_picard_min_cut(&[(vec![0], 1.0)], &[-10.0], 500.0).is_empty());
-        // Rank preservation when rank 0 (bin.dat) is unreadable: rank 1 (lib.rs) must NOT inherit rank 0's prior (non-holdout turn)!
-        let mut pf = PrefetchEngine::new(ws.clone(), 0.1, 1.0, 5.0, &[1, 1, 1, 1, 1, 1]);
-        let non_holdout = (1..20).find(|&r| !fnv1a_64(format!("t-rank:{r}").as_bytes()).is_multiple_of(10)).unwrap();
-        assert!(!pf.prefetch_for_round("t-rank", non_holdout, &[(0, "--> src/lib.rs:2:5\n")], 10_000, 7.0, &red).is_empty());
-        assert!(pf.prefetch_for_round("t-rank", non_holdout, &[(0, "--> src/bin.dat:1:1\n--> src/lib.rs:2:5\n")], 10_000, 7.0, &red).is_empty());
-        // Uncensored holdout records misses cleanly:
-        let holdout_r = (1..50).find(|&r| fnv1a_64(format!("t-ho:{r}").as_bytes()).is_multiple_of(10)).unwrap();
-        let before_n = pf.history_masks().len();
-        assert!(pf.prefetch_for_round("t-ho", holdout_r, &[(0, "--> src/lib.rs:2:5\n")], 10_000, 7.0, &red).is_empty());
-        pf.observe_next_round(&[]);
-        assert_eq!(pf.history_masks().len(), before_n + 1);
-        assert_eq!(*pf.history_masks().last().unwrap(), 0);
-        // Pure-read command filter rejects sed -i:
-        assert!(!is_pure_read_cmd("sed -i 's/a/b/' src/lib.rs") && is_pure_read_cmd("cat src/lib.rs 2>/dev/null"));
     }
 }

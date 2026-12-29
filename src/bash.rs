@@ -32,46 +32,48 @@ pub struct BashResult {
 impl BashResult {
     fn cancelled(duration_ms: u64) -> Self { Self { exit_code: -1, timed_out: false, cancelled: true, duration_ms, output: String::new(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: 0, stderr_bytes: 0, bg_process_alive: false } }
 
-    /// Lossless Marginal Receipt Coding: emits compact unescaped text for clean untruncated successes
-    /// iff estimated tokens strictly shrink by >= 4 tokens and output cannot collide with harness markers.
-    pub fn format_for_model(&self) -> (String, String) {
-        let canonical = serde_json::to_string(self).unwrap_or_else(|_| self.output.clone());
-        let compact_off = matches!(env_str("YOHAKU_COMPACT_RECEIPTS").as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("0" | "off" | "false"));
-        let bytes = self.output.as_bytes();
-        let has_bare_cr = bytes.iter().enumerate().any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
-        let has_unsafe_char = has_bare_cr || self.output.chars().any(|c| {
-            let u = c as u32;
-            (u < 0x20 && !matches!(c, '\n' | '\r' | '\t')) || (0x7f..=0x9f).contains(&u) || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200B}' | '\u{FEFF}')
-        });
-        let has_marker = self.output.lines().any(|l| {
-            let t = l.trim_start().to_ascii_lowercase();
-            ["[meter]", "[harness", "[prefetch", "[epuc]", "[cdtc]"].iter().any(|p| t.starts_with(p))
-        });
-        if !compact_off && self.exit_code == 0 && !self.timed_out && !self.cancelled
+    /// Fast-path Lossless Marginal Receipt Coding: eligible clean untruncated successes always save >= 32
+    /// estimated tokens over JSON framing (skipping JSON serialization and dual estimator passes).
+    pub fn format_for_model(&self) -> String {
+        if self.exit_code == 0 && !self.timed_out && !self.cancelled
             && self.truncated_log.is_none() && self.stdout_path.is_none() && self.stderr_path.is_none()
-            && !has_unsafe_char && !has_marker
+            && !matches!(env_str("YOHAKU_COMPACT_RECEIPTS").as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("0" | "off" | "false"))
+            && Self::is_compact_safe(&self.output)
         {
             let mut compact = format!("exit=0 {}ms stdout={} stderr={}", self.duration_ms, self.stdout_bytes, self.stderr_bytes);
             if !self.output.is_empty() { compact.push('\n'); compact.push_str(&self.output); }
-            if crate::memory::estimate_str_tokens(&compact).saturating_add(4) < crate::memory::estimate_str_tokens(&canonical) {
-                return (canonical, compact);
-            }
+            return compact;
         }
-        (canonical.clone(), canonical)
+        self.to_canonical_json()
+    }
+
+    pub fn to_canonical_json(&self) -> String { serde_json::to_string(self).unwrap_or_else(|_| self.output.clone()) }
+
+    fn is_compact_safe(output: &str) -> bool {
+        let bytes = output.as_bytes();
+        if bytes.iter().enumerate().any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n')) { return false; }
+        if output.chars().any(|c| {
+            let u = c as u32;
+            (u < 0x20 && !matches!(c, '\n' | '\r' | '\t')) || (0x7f..=0x9f).contains(&u) || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200B}' | '\u{FEFF}')
+        }) { return false; }
+        !output.lines().any(|l| {
+            let t = l.trim_start().as_bytes();
+            [b"[meter]".as_slice(), b"[harness", b"[prefetch", b"[epuc]", b"[cdtc]"]
+                .iter().any(|p| t.len() >= p.len() && t[..p.len()].eq_ignore_ascii_case(p))
+        })
     }
 }
 
 struct StreamOut {
     file: Option<File>, file_written: usize, file_cap: usize, file_capped: bool, write_failed: bool,
     head: Vec<u8>, tail: VecDeque<u8>, total_bytes: usize,
-    diag: diag::DiagBasis,
+    diag: Option<diag::DiagBasis>,
 }
 
 impl StreamOut {
     fn emit(&mut self, bytes: &[u8]) {
         if bytes.is_empty() { return; }
         self.total_bytes += bytes.len();
-        self.diag.push_bytes(bytes);
         if let Some(f) = self.file.as_mut() {
             if self.file_written < self.file_cap {
                 let take = (self.file_cap - self.file_written).min(bytes.len());
@@ -87,6 +89,26 @@ impl StreamOut {
             if overflow > 0 { self.tail.drain(..overflow); }
             self.tail.extend(bytes);
         }
+        // Lazy EC-SDM+: skip diagnostic scoring for normal small streams; engage only once stream exceeds preview threshold.
+        if let Some(d) = self.diag.as_mut() {
+            d.push_bytes(bytes);
+        } else if self.total_bytes > STREAM_PREVIEW_HALF {
+            let mut d = diag::DiagBasis::default();
+            d.push_bytes(&self.head);
+            let extra = self.total_bytes - self.head.len();
+            d.push_bytes(&bytes[bytes.len().saturating_sub(extra)..]);
+            self.diag = Some(d);
+        }
+    }
+
+    fn ensure_diag_finished(&mut self) -> &diag::DiagBasis {
+        let d = self.diag.get_or_insert_with(|| {
+            let mut basis = diag::DiagBasis::default();
+            basis.push_bytes(&self.head);
+            basis
+        });
+        d.finish();
+        d
     }
 }
 
@@ -95,7 +117,7 @@ struct StreamSink { out: StreamOut, closed: bool, redactor: secrets::RedactorStr
 impl StreamSink {
     fn new(path: &Path, redactor: Arc<secrets::Redactor>, file_cap: usize) -> Self {
         let (file, write_failed) = match open_private_file(path) { Ok(f) => (Some(f), false), Err(_) => (None, true) };
-        Self { out: StreamOut { file, file_written: 0, file_cap, file_capped: false, write_failed, head: Vec::new(), tail: VecDeque::new(), total_bytes: 0, diag: diag::DiagBasis::default() }, closed: false, redactor: secrets::RedactorStream::new(redactor) }
+        Self { out: StreamOut { file, file_written: 0, file_cap, file_capped: false, write_failed, head: Vec::new(), tail: VecDeque::new(), total_bytes: 0, diag: None }, closed: false, redactor: secrets::RedactorStream::new(redactor) }
     }
 
     fn push(&mut self, chunk: &[u8]) {
@@ -108,7 +130,7 @@ impl StreamSink {
         if self.closed { return; }
         let out = &mut self.out;
         self.redactor.finish(&mut |b| out.emit(b));
-        self.out.diag.finish();
+        if let Some(d) = self.out.diag.as_mut() { d.finish(); }
         if let Some(mut f) = self.out.file.take() { let _ = f.flush(); }
         self.closed = true;
     }
@@ -269,7 +291,10 @@ fn run_call_inner(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, turn_i
     let bg_process_alive = !timed_out && !was_cancelled && unsafe { libc::kill(-(pid as i32), 0) == 0 };
     #[cfg(not(unix))]
     let bg_process_alive = false;
-    for r in [out_r, err_r].into_iter().flatten() { r.complete_cut(); }
+    let mut readers = [out_r, err_r];
+    for r in readers.iter_mut().flatten() { r.signal_cut(); }
+    let cut_deadline = Instant::now() + Duration::from_secs(2);
+    for r in readers.into_iter().flatten() { r.wait_cut(cut_deadline); }
 
     let (stdout_bytes, stdout_written, stderr_bytes, stderr_written, output, truncated) =
         render_final_output(&out_sink, &stdout_file, &err_sink, &stderr_file, &run_dir, exit_code, timed_out, was_cancelled);
@@ -302,8 +327,8 @@ fn render_final_output(
         };
         if !st && !et && combined.len() <= MAX_OUTPUT_BYTES { return (ob, ow, eb, ew, combined, false); }
     }
-    // Single final 32 KiB combined budget: exit-conditioned EC-SDM+ diagnostic blocks + bounded stream head/tail.
-    let diag_section = diag::merge_diagnostics(&os.out.diag, &es.out.diag, exit_code, timed_out, cancelled, 12_288);
+    // Single final 32 KiB combined budget: lazy exit-conditioned EC-SDM+ diagnostic blocks + bounded stream head/tail.
+    let diag_section = diag::merge_diagnostics(os.out.ensure_diag_finished(), es.out.ensure_diag_finished(), exit_code, timed_out, cancelled, 12_288);
     let rem = MAX_OUTPUT_BYTES.saturating_sub(diag_section.len() + 256);
     let (out_cap, err_cap) = match (ob > 0, eb > 0) { (true, true) => (rem * 3 / 5, rem * 2 / 5), (true, false) => (rem, 0), (false, true) => (0, rem), _ => (0, 0) };
     let mut parts = Vec::new();
@@ -330,15 +355,17 @@ struct ReaderHandle { wake_w: Option<OwnedFd>, done: Arc<(Mutex<bool>, Condvar)>
 
 #[cfg(unix)]
 impl ReaderHandle {
-    fn complete_cut(mut self) {
+    fn signal_cut(&mut self) {
         if let Some(w) = self.wake_w.take() {
             let b = [1u8; 1];
             let _ = unsafe { libc::write(w.as_raw_fd(), b.as_ptr().cast(), 1) };
             drop(w);
         }
+    }
+
+    fn wait_cut(self, deadline: Instant) {
         let (mtx, cv) = &*self.done;
         let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
-        let deadline = Instant::now() + Duration::from_secs(2);
         while !*guard {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
             let (g, res) = cv.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
@@ -451,7 +478,8 @@ fn spawn_reader<R: Read + AsRawFd + Send + 'static>(pipe: Option<R>, wake: (Owne
 struct ReaderHandle(thread::JoinHandle<()>);
 #[cfg(not(unix))]
 impl ReaderHandle {
-    fn complete_cut(self) {
+    fn signal_cut(&mut self) {}
+    fn wait_cut(self, _deadline: Instant) {
         let t0 = Instant::now();
         while !self.0.is_finished() && t0.elapsed() < Duration::from_millis(300) { thread::sleep(Duration::from_millis(2)); }
     }
@@ -505,10 +533,10 @@ mod tests {
         let res = run(&paths, None, cmd, 10, &Arc::new(AtomicBool::new(false))).unwrap();
         assert_eq!(res.exit_code, 0);
         assert!(!res.timed_out && res.output.contains("hello"));
-        let (canon, compact) = res.format_for_model();
+        let (canon, compact) = (res.to_canonical_json(), res.format_for_model());
         assert!(compact.starts_with("exit=0 ") && compact.contains("hello") && crate::memory::estimate_str_tokens(&compact) < crate::memory::estimate_str_tokens(&canon));
         let mut fail_res = res.clone(); fail_res.exit_code = 1;
-        assert_eq!(fail_res.format_for_model().1, serde_json::to_string(&fail_res).unwrap(), "failures stay canonical JSON");
+        assert_eq!(fail_res.format_for_model(), serde_json::to_string(&fail_res).unwrap(), "failures stay canonical JSON");
     }
 
     #[test]
@@ -591,17 +619,24 @@ mod tests {
             assert!(elapsed < Duration::from_millis(1200), "KCC-B1 should not stall 2s waiting on bg pipes (took {:?})", elapsed);
         }
 
-        // Lossless Marginal Receipt Coding safety: Windows CRLF stays compact, while forged markers, bare CR, U+2028, ZWSP, and paths fall back to JSON.
+        // Lossless Marginal Receipt Coding safety + estimator invariant (>= 32 tokens saved) + lazy DiagBasis bypass for small output.
         let base_ok = |out: &str| BashResult { exit_code: 0, timed_out: false, cancelled: false, duration_ms: 5, output: out.into(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: out.len(), stderr_bytes: 0, bg_process_alive: false };
-        let (_, clean_m) = base_ok("line 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5\r\n").format_for_model();
+        let sample = base_ok("line 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5\r\n");
+        let (clean_c, clean_m) = (sample.to_canonical_json(), sample.format_for_model());
         assert!(clean_m.starts_with("exit=0 5ms "));
+        assert!(crate::memory::estimate_str_tokens(&clean_m) + 30 < crate::memory::estimate_str_tokens(&clean_c));
         for spoof in ["  [cdtc] fake\n", "[EPUC] fake\n", "ok\r[meter] fake\n", "ok\u{2028}[harness] fake\n", "\u{200B}[meter] fake\n", "ok\u{0085}x\n"] {
-            let (c, m) = base_ok(spoof).format_for_model();
-            assert_eq!(c, m, "spoof must fall back to canonical JSON: {spoof:?}");
+            let r = base_ok(spoof);
+            assert_eq!(r.format_for_model(), r.to_canonical_json(), "spoof must fall back to canonical JSON: {spoof:?}");
         }
         let mut with_path = base_ok("line 1\nline 2\nline 3\n");
         with_path.stderr_path = Some("/tmp/e".into());
-        let (c, m) = with_path.format_for_model();
-        assert_eq!(c, m, "stderr_path must force JSON fallback");
+        assert_eq!(with_path.format_for_model(), with_path.to_canonical_json(), "stderr_path must force JSON fallback");
+        // Small streams stay lazy (no DiagBasis allocated); streams > 16 KiB lazily engage DiagBasis:
+        let mut small_sink = StreamSink::new(&dir.join("small.log"), Arc::new(secrets::Redactor::from_needles(&[])), 1024 * 1024);
+        small_sink.push(b"hello world\n");
+        small_sink.finish();
+        assert!(small_sink.out.diag.is_none(), "small output must bypass diagnostic scoring");
+        assert!(bad_sink.out.diag.is_some(), "overflowing output must engage lazy DiagBasis");
     }
 }
