@@ -89,10 +89,6 @@ fn daemon_ping(state_dir: &Path) -> Option<serde_json::Value> { daemon::call(sta
 #[cfg(unix)]
 static LOCAL_CHAT_SIGNAL: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
-static LOCAL_CHAT_PREV_INT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[cfg(unix)]
-static LOCAL_CHAT_PREV_TERM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[cfg(unix)]
 extern "C" fn on_local_chat_signal(sig: libc::c_int) {
     // 1st signal cancels the active turn cleanly; a 2nd signal restores default handler and exits immediately.
     if LOCAL_CHAT_SIGNAL.swap(true, Ordering::SeqCst) {
@@ -105,10 +101,7 @@ struct TurnSignalGuard { stop: Arc<AtomicBool>, prev_int: libc::sighandler_t, pr
 impl Drop for TurnSignalGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        unsafe {
-            libc::signal(libc::SIGINT, self.prev_int);
-            libc::signal(libc::SIGTERM, self.prev_term);
-        }
+        unsafe { libc::signal(libc::SIGINT, self.prev_int); libc::signal(libc::SIGTERM, self.prev_term); }
     }
 }
 #[cfg(unix)]
@@ -116,11 +109,8 @@ fn attach_turn_signals(cancel: &Arc<AtomicBool>) -> TurnSignalGuard {
     cancel.store(false, Ordering::SeqCst);
     LOCAL_CHAT_SIGNAL.store(false, Ordering::SeqCst);
     let (prev_int, prev_term) = unsafe {
-        let pi = libc::signal(libc::SIGINT, on_local_chat_signal as *const () as libc::sighandler_t);
-        let pt = libc::signal(libc::SIGTERM, on_local_chat_signal as *const () as libc::sighandler_t);
-        LOCAL_CHAT_PREV_INT.store(pi, Ordering::Relaxed);
-        LOCAL_CHAT_PREV_TERM.store(pt, Ordering::Relaxed);
-        (pi, pt)
+        (libc::signal(libc::SIGINT, on_local_chat_signal as *const () as libc::sighandler_t),
+         libc::signal(libc::SIGTERM, on_local_chat_signal as *const () as libc::sighandler_t))
     };
     let stop = Arc::new(AtomicBool::new(false));
     let (s2, c2) = (stop.clone(), cancel.clone());
@@ -156,21 +146,12 @@ fn main() -> Result<()> {
             ModelAction::Add { name, protocol, model, url, effort, api_key_stdin } => setup::run_model_add(name.as_deref(), protocol.as_deref(), model.as_deref(), url.as_deref(), effort.as_deref(), api_key_stdin),
             ModelAction::Rm { name } => setup::run_model_remove(&name),
             ModelAction::Health { reset, name } => {
-                if reset {
-                    let n = control::clear_provider_health(&state_dir, name.as_deref())?;
-                    println!("Cleared {n} provider cooldown(s).");
-                } else {
-                    let health = control::load_provider_health_strict(&state_dir)?;
-                    let filt = name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                if reset { println!("Cleared {} provider cooldown(s).", control::clear_provider_health(&state_dir, name.as_deref())?); }
+                else {
+                    let (health, filt) = (control::load_provider_health_strict(&state_dir)?, name.as_deref().map(str::trim).filter(|s| !s.is_empty()));
                     let items: Vec<_> = health.iter().filter(|(k, _)| filt.is_none_or(|f| { let fk = control::format_health_key(k); fk == f || control::profile_base_name(fk) == f })).collect();
                     if items.is_empty() { println!("All matching providers healthy (no active credit/quota cooldowns)."); }
-                    else {
-                        let now = session::now_ms();
-                        for (k, c) in items {
-                            let rem_s = c.until_ms.saturating_sub(now) / 1000;
-                            println!("{}: {} ({}s left, fails={})", control::format_health_key(k), c.reason, rem_s, c.fails);
-                        }
-                    }
+                    else { let now = session::now_ms(); items.iter().for_each(|(k, c)| println!("{}: {} ({}s left, fails={})", control::format_health_key(k), c.reason, c.until_ms.saturating_sub(now) / 1000, c.fails)); }
                 }
                 Ok(())
             }
@@ -284,8 +265,7 @@ fn run_browser(state_dir: &Path, port: u16, profile: Option<String>, headless: b
             anyhow::ensure!(all || prof.is_some(), "specify --profile <name>, <profile>, or --all");
             let stopped = chrome_cdp::stop_managed_browsers(state_dir, prof.as_deref(), all)?;
             if as_json { println!("{}", json!({"stopped": stopped})); }
-            else if stopped.is_empty() { println!("No matching managed browsers stopped."); }
-            else { println!("Stopped browser(s): {}", stopped.join(", ")); }
+            else { println!("{}", if stopped.is_empty() { "No matching managed browsers stopped.".into() } else { format!("Stopped browser(s): {}", stopped.join(", ")) }); }
         }
         url => {
             let l = chrome_cdp::launch_browser_with_profile(state_dir, profile.as_deref(), port, headless, url)?;
@@ -298,6 +278,7 @@ fn run_browser(state_dir: &Path, port: u16, profile: Option<String>, headless: b
 
 #[allow(clippy::too_many_arguments)]
 fn run_handoff(state_dir: &Path, mode: &str, name: Option<String>, opts: Vec<String>, session: Option<String>, cdp: Option<String>, ttl: u64, local_only: bool) -> Result<()> {
+    let try_daemon = |req: serde_json::Value| (!local_only).then(|| daemon::call(state_dir, &req).ok()).flatten();
     let wait_local = |s: handoff::HandoffSession, print_choice: bool| -> Result<()> {
         println!("{}", json!({"url": s.url, "mode": s.mode, "expires_in_s": s.expires_in_s}));
         let _ = io::stdout().flush();
@@ -307,14 +288,13 @@ fn run_handoff(state_dir: &Path, mode: &str, name: Option<String>, opts: Vec<Str
         Ok(())
     };
     if mode == "ask" {
-        let question = name.context("ask mode requires a question string")?;
-        let options = if opts.is_empty() { vec!["Approve".into(), "Reject".into()] } else { opts };
-        if let Some(r) = (!local_only).then(|| daemon::call(state_dir, &json!({"action": "ask", "session": session.as_deref().unwrap_or("telegram"), "question": question, "options": options, "ttl": ttl})).ok()).flatten().filter(|r| r["status"].as_str() == Some("pending")) {
+        let (question, options) = (name.context("ask mode requires a question string")?, if opts.is_empty() { vec!["Approve".into(), "Reject".into()] } else { opts });
+        if let Some(r) = try_daemon(json!({"action": "ask", "session": session.as_deref().unwrap_or("telegram"), "question": question, "options": options, "ttl": ttl})).filter(|r| r["status"].as_str() == Some("pending")) {
             println!("{r}"); return Ok(());
         }
         return wait_local(handoff::start_ask(state_dir, &question, options, ttl, local_only)?, true);
     }
-    if let Some(r) = (!local_only).then(|| daemon::call(state_dir, &json!({"action": "handoff", "mode": mode, "name": name, "session": session, "cdp": cdp, "ttl": ttl})).ok()).flatten().filter(|r| r["ready"].as_bool() == Some(true)) {
+    if let Some(r) = try_daemon(json!({"action": "handoff", "mode": mode, "name": name, "session": session, "cdp": cdp, "ttl": ttl})).filter(|r| r["ready"].as_bool() == Some(true)) {
         println!("{}", json!({"url": r["url"], "mode": r["mode"], "expires_in_s": r["expires_in_s"]})); return Ok(());
     }
     wait_local(handoff::start(state_dir, mode, name.as_deref(), cdp.as_deref(), ttl, local_only)?, false)
@@ -337,15 +317,10 @@ fn run_chat(
     let mut local_opts = options.clone();
     if let Some(cap) = max_rounds { local_opts.max_rounds = cap.clamp(1, agent::MAX_ALLOWED_ROUNDS); }
     let has_client_route = route_arg.is_some() || route_mode_arg.is_some()
-        || session::env_str("YOHAKU_ROUTE").is_some() || session::env_str("YOHAKU_ROUTE_FAST").is_some()
-        || session::env_str("YOHAKU_ROUTE_FRONTIER").is_some() || session::env_str("YOHAKU_ROUTE_MODE").is_some();
+        || ["YOHAKU_ROUTE", "YOHAKU_ROUTE_FAST", "YOHAKU_ROUTE_FRONTIER", "YOHAKU_ROUTE_MODE"].iter().any(|k| session::env_str(k).is_some());
     if has_client_route { local_opts.route_policy = control::RoutePolicy::from_args(route_arg, route_mode_arg); }
     let eff_route = has_client_route.then(|| local_opts.route_policy.to_wire_route()).flatten();
-    let eff_route_mode = has_client_route.then_some(match local_opts.route_policy.mode {
-        control::RouteMode::Auto => "auto",
-        control::RouteMode::Shadow => "shadow",
-        control::RouteMode::Off => "off",
-    });
+    let eff_route_mode = has_client_route.then_some(local_opts.route_policy.mode.as_str());
     let ws_override = workspace.map(abs_path).transpose()?.or_else(|| session::env_str("YOHAKU_WORKSPACE").map(PathBuf::from));
     let ws_str = ws_override.as_ref().map(|p| p.display().to_string());
     let paths = SessionPaths::from_root_with_workspace(state_dir, session_name, ws_override);
@@ -356,7 +331,7 @@ fn run_chat(
     let mut send_turn = |text: &str, imgs: Vec<String>, model_spec: Option<&str>, prof: Option<&str>, client: Option<&ModelClient>| -> Result<serde_json::Value> {
         let do_fresh = std::mem::take(&mut pending_fresh);
         if daemon_info.is_some() {
-            if let Some(p) = prof.filter(|p| !model::has_saved_profile(&model::providers_dir(), p)) { anyhow::bail!("profile '{p}' was removed (run /model default or switch with /model <profile>)"); }
+            if let Some(p) = setup::missing_profile(&model::providers_dir(), prof) { anyhow::bail!("profile '{p}' was removed (run /model default or switch with /model <profile>)"); }
             let done = Arc::new(AtomicBool::new(false));
             let spin = is_tty.then(|| {
                 let d = done.clone();
@@ -379,17 +354,8 @@ fn run_chat(
             let mut turn_opts = local_opts.clone();
             let routed_client;
             let active_client = if model_spec.is_none() && parent_session.is_none() && !text.starts_with("[Scheduled task:") && turn_opts.route_policy.is_active() {
-                let base_cfg = client.context("missing local provider")?.config();
-                let sel = control::select_turn_provider(base_cfg, &paths, &model::providers_dir(), None, &turn_opts.route_policy, turn_opts.max_rounds);
-                if let Some(reason) = sel.unavailable_reason { anyhow::bail!("{reason}"); }
-                turn_opts.active_tier = sel.active_tier;
-                turn_opts.active_spec = sel.active_spec;
-                turn_opts.profile_key = sel.profile_key;
-                turn_opts.failover_specs = sel.failover_specs;
-                turn_opts.admission_gen = sel.admission_gen;
-                turn_opts.providers_dir = Some(model::providers_dir());
-                turn_opts.provider_epoch_suffix = sel.provider_epoch_suffix;
-                routed_client = ModelClient::new(sel.provider)?;
+                let (provider, _) = turn_opts.apply_selected_route(client.context("missing local provider")?.config(), &paths, &model::providers_dir())?;
+                routed_client = ModelClient::new(provider)?;
                 &routed_client
             } else { client.context("missing local provider")? };
             #[cfg(unix)]

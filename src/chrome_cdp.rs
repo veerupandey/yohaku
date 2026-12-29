@@ -2,7 +2,7 @@ use crate::session::{env_str, http_fast, now_ms, read_json, sanitize_session_id,
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fs, net::{TcpListener, TcpStream, ToSocketAddrs}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Mutex, OnceLock}, thread, time::{Duration, Instant}};
+use std::{fs, net::{TcpListener, TcpStream, ToSocketAddrs}, path::{Path, PathBuf}, process::{Command, Stdio}, thread, time::{Duration, Instant}};
 use tungstenite::Message;
 use url::Url;
 
@@ -26,10 +26,6 @@ pub fn discover(state_dir: Option<&Path>, explicit_cdp: Option<&str>, explicit_d
         .chain(default_browser_data_dirs_for(cfg!(target_os = "macos"), cfg!(target_os = "windows"), env_str("HOME").map(PathBuf::from).as_deref(), env_str("LOCALAPPDATA").map(PathBuf::from).as_deref()))
         .find_map(|d| active_port_if_reachable(&d))
         .or_else(|| probe_http_cdp("http://127.0.0.1:9222"))
-}
-
-pub fn launch_browser(state_dir: &Path, port: u16, headless: bool, initial_url: Option<&str>) -> Result<ChromeEndpoints> {
-    Ok(launch_browser_with_profile(state_dir, None, port, headless, initial_url)?.endpoints)
 }
 
 pub fn launch_browser_with_profile(state_dir: &Path, profile: Option<&str>, port: u16, headless: bool, initial_url: Option<&str>) -> Result<ChromeLaunch> {
@@ -71,24 +67,14 @@ pub fn launch_browser_with_profile(state_dir: &Path, profile: Option<&str>, port
     bail!("Chrome started but CDP did not become ready on {http_base}")
 }
 
-fn browsers_lock() -> &'static Mutex<()> { static L: OnceLock<Mutex<()>> = OnceLock::new(); L.get_or_init(|| Mutex::new(())) }
 fn browsers_path(state_dir: &Path) -> PathBuf { state_dir.join("browsers.json") }
-struct BrowserLockGuard<'a> { _mem: std::sync::MutexGuard<'a, ()>, _file: fs::File }
+fn lock_browsers(state_dir: &Path) -> Result<crate::control::SessionLockGuard> {
+    crate::control::acquire_flock(&state_dir.join("browsers.lock"), 5_000, "timed out waiting for browser registry lock")
+}
 
-fn lock_browsers(state_dir: &Path) -> Result<BrowserLockGuard<'static>> {
-    let mem = browsers_lock().lock().unwrap();
-    fs::create_dir_all(state_dir)?;
-    let lp = state_dir.join("browsers.lock");
-    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lp).with_context(|| format!("open {}", lp.display()))?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(BrowserLockGuard { _mem: mem, _file: file }),
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            Err(fs::TryLockError::WouldBlock) => bail!("timed out waiting for browser registry lock {}", lp.display()),
-            Err(fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("lock {}", lp.display())),
-        }
-    }
+pub fn list_cdp_pages(http_base: &str) -> Result<Vec<Value>> {
+    let pages: Vec<Value> = http_fast().get(format!("{}/json/list", http_base.trim_end_matches('/'))).send().context("query Chrome CDP /json/list")?.json()?;
+    Ok(pages.into_iter().filter(|p| p["type"].as_str() == Some("page")).collect())
 }
 
 fn record_managed_browser(state_dir: &Path, entry: ManagedBrowser) -> Result<()> {
@@ -117,8 +103,7 @@ pub fn list_tabs(state_dir: &Path, profile: Option<&str>) -> Result<Vec<Value>> 
             .or_else(|| active_port_if_reachable(&resolve_profile_dir(state_dir, Some(prof))))
             .with_context(|| format!("no running browser found for profile '{prof}'"))?
     } else { discover(Some(state_dir), None, None).context("no active Chrome CDP endpoint found")? };
-    let tabs: Value = http_fast().get(format!("{}/json/list", ep.http_url.trim_end_matches('/'))).send()?.json()?;
-    Ok(tabs.as_array().into_iter().flatten().filter(|t| t["type"].as_str() == Some("page")).map(|t| json!({"id": t["id"], "title": t["title"], "url": t["url"]})).collect())
+    Ok(list_cdp_pages(&ep.http_url)?.into_iter().map(|t| json!({"id": t["id"], "title": t["title"], "url": t["url"]})).collect())
 }
 
 pub fn stop_managed_browsers(state_dir: &Path, profile: Option<&str>, all: bool) -> Result<Vec<String>> {

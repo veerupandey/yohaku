@@ -1,7 +1,7 @@
 use crate::{bash, daemon::Shared, events, session::{env_parse, floor_char_boundary, now_ms, read_json, write_json, SessionPaths}};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, path::Path, sync::{atomic::AtomicBool, Arc, Mutex, OnceLock}, thread, time::{Duration, Instant}};
+use std::{collections::HashSet, fs, path::Path, sync::{atomic::AtomicBool, Arc, Mutex}, thread, time::Duration};
 
 fn default_true() -> bool { true }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,26 +16,11 @@ pub struct Job {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProbeOutcome { Fire(String), Silent, Failed(String) }
 
-fn sched_mem_lock() -> &'static Mutex<()> { static L: OnceLock<Mutex<()>> = OnceLock::new(); L.get_or_init(|| Mutex::new(())) }
-struct SchedLockGuard<'a> { _mem: std::sync::MutexGuard<'a, ()>, _file: fs::File }
-
-fn lock_schedules(state_dir: &Path) -> Result<SchedLockGuard<'static>> {
-    let mem = sched_mem_lock().lock().unwrap_or_else(|e| e.into_inner());
-    fs::create_dir_all(state_dir)?;
-    let lp = state_dir.join("schedules.lock");
-    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lp).with_context(|| format!("open {}", lp.display()))?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(SchedLockGuard { _mem: mem, _file: file }),
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => thread::sleep(Duration::from_millis(15)),
-            Err(fs::TryLockError::WouldBlock) => bail!("timed out waiting for schedule lock {}", lp.display()),
-            Err(fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("lock {}", lp.display())),
-        }
-    }
+fn lock_schedules(state_dir: &Path) -> Result<crate::control::SessionLockGuard> {
+    crate::control::acquire_flock(&state_dir.join("schedules.lock"), 5_000, "timed out waiting for schedule lock")
 }
 
-fn load_strict(state_dir: &Path) -> Result<Vec<Job>> {
+pub fn load_checked(state_dir: &Path) -> Result<Vec<Job>> {
     let p = state_dir.join("schedules.json");
     match fs::read_to_string(&p) {
         Ok(raw) => serde_json::from_str(&raw).with_context(|| format!("corrupt schedule file {}; refusing to overwrite", p.display())),
@@ -56,9 +41,17 @@ fn next_schedule_gen(state_dir: &Path, jobs: &[Job]) -> Result<u64> {
     Ok(next)
 }
 
-pub fn load_checked(state_dir: &Path) -> Result<Vec<Job>> { load_strict(state_dir) }
 pub fn load(state_dir: &Path) -> Vec<Job> { read_json(&state_dir.join("schedules.json")).unwrap_or_default() }
 pub fn save(state_dir: &Path, jobs: &[Job]) -> Result<()> { fs::create_dir_all(state_dir)?; write_json(&state_dir.join("schedules.json"), jobs, false) }
+
+fn edit_jobs<T>(state_dir: &Path, f: impl FnOnce(&mut Vec<Job>) -> Result<(bool, T)>) -> Result<T> {
+    let _g = lock_schedules(state_dir)?;
+    let mut jobs = load_checked(state_dir)?;
+    let (dirty, out) = f(&mut jobs)?;
+    if dirty { save(state_dir, &jobs)?; }
+    Ok(out)
+}
+fn matches_job(j: &Job, id: &str, run: u64, gen: u64) -> bool { j.id == id && j.enabled && j.next_run_unix_s == run && j.generation == gen }
 
 pub fn parse_duration_s(raw: &str) -> Result<u64> {
     let s = raw.trim().to_ascii_lowercase();
@@ -72,27 +65,22 @@ pub fn parse_duration_s(raw: &str) -> Result<u64> {
 pub fn add(state_dir: &Path, id: Option<&str>, session: &str, prompt: &str, in_s: Option<u64>, every_s: Option<u64>, when: Option<&str>, workspace: Option<&str>) -> Result<Job> {
     ensure!(!prompt.trim().is_empty(), "schedule prompt cannot be empty");
     let delay = in_s.or(every_s).context("specify --in <dur> or --every <dur>")?;
-    let _g = lock_schedules(state_dir)?;
-    let mut jobs = load_strict(state_dir)?;
-    let job_id = id.map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| format!("job-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]), str::to_owned);
-    let generation = next_schedule_gen(state_dir, &jobs)?;
-    jobs.retain(|j| j.id != job_id);
-    let job = Job {
-        id: job_id, session: session.to_owned(), prompt: prompt.trim().to_owned(), next_run_unix_s: now_ms() / 1000 + delay, every_s,
-        when: when.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
-        workspace: workspace.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned), enabled: true, generation,
-    };
-    jobs.push(job.clone());
-    save(state_dir, &jobs)?;
-    Ok(job)
+    edit_jobs(state_dir, |jobs| {
+        let job_id = id.map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| format!("job-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]), str::to_owned);
+        let generation = next_schedule_gen(state_dir, jobs)?;
+        jobs.retain(|j| j.id != job_id);
+        let job = Job {
+            id: job_id, session: session.to_owned(), prompt: prompt.trim().to_owned(), next_run_unix_s: now_ms() / 1000 + delay, every_s,
+            when: when.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+            workspace: workspace.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned), enabled: true, generation,
+        };
+        jobs.push(job.clone());
+        Ok((true, job))
+    })
 }
 
 pub fn remove(state_dir: &Path, id: &str) -> Result<bool> {
-    let _g = lock_schedules(state_dir)?;
-    let mut jobs = load_strict(state_dir)?;
-    let before = jobs.len();
-    jobs.retain(|j| j.id != id);
-    if jobs.len() != before { save(state_dir, &jobs)?; Ok(true) } else { Ok(false) }
+    edit_jobs(state_dir, |jobs| { let b = jobs.len(); jobs.retain(|j| j.id != id); Ok((jobs.len() != b, jobs.len() != b)) })
 }
 
 fn advance_entry(job: &mut Job, now: u64) {
@@ -103,44 +91,34 @@ fn advance_entry(job: &mut Job, now: u64) {
     } else { job.enabled = false; }
 }
 
+#[cfg(test)]
 pub fn claim_due(state_dir: &Path, now: u64) -> Result<Vec<Job>> {
-    let _g = lock_schedules(state_dir)?;
-    let (mut jobs, mut due) = (load_strict(state_dir)?, Vec::new());
-    for job in &mut jobs {
-        if !job.enabled || job.next_run_unix_s > now { continue; }
-        due.push(job.clone());
-        advance_entry(job, now);
-    }
-    if !due.is_empty() { save(state_dir, &jobs)?; }
-    Ok(due)
+    edit_jobs(state_dir, |jobs| {
+        let mut due = Vec::new();
+        for job in jobs.iter_mut() { if job.enabled && job.next_run_unix_s <= now { due.push(job.clone()); advance_entry(job, now); } }
+        Ok((!due.is_empty(), due))
+    })
 }
 
 /// Atomically revalidates job identity & generation under the schedule lock before enqueueing and advancing.
 fn commit_fired_job(state_dir: &Path, job_id: &str, expected_run: u64, expected_gen: u64, now: u64, enqueue: impl FnOnce(&Job) -> Result<String>) -> Result<Option<String>> {
-    let _g = lock_schedules(state_dir)?;
-    let mut jobs = load_strict(state_dir)?;
-    let Some(idx) = jobs.iter().position(|j| j.id == job_id && j.enabled && j.next_run_unix_s == expected_run && j.generation == expected_gen) else {
-        return Ok(None);
-    };
-    let sid = enqueue(&jobs[idx])?;
-    advance_entry(&mut jobs[idx], now);
-    save(state_dir, &jobs)?;
-    Ok(Some(sid))
+    edit_jobs(state_dir, |jobs| {
+        let Some(idx) = jobs.iter().position(|j| matches_job(j, job_id, expected_run, expected_gen)) else { return Ok((false, None)); };
+        let sid = enqueue(&jobs[idx])?;
+        advance_entry(&mut jobs[idx], now);
+        Ok((true, Some(sid)))
+    })
 }
 
 fn advance_job(state_dir: &Path, job_id: &str, expected_run: u64, expected_gen: u64, now: u64, retry_once_s: Option<u64>) -> Result<()> {
-    let _g = lock_schedules(state_dir)?;
-    let mut jobs = load_strict(state_dir)?;
-    let mut changed = false;
-    for job in &mut jobs {
-        if job.id == job_id && job.enabled && job.next_run_unix_s == expected_run && job.generation == expected_gen {
-            if let (None, Some(delay)) = (job.every_s, retry_once_s) { job.next_run_unix_s = now.saturating_add(delay); }
-            else { advance_entry(job, now); }
+    edit_jobs(state_dir, |jobs| {
+        let mut changed = false;
+        for job in jobs.iter_mut().filter(|j| matches_job(j, job_id, expected_run, expected_gen)) {
+            if let (None, Some(delay)) = (job.every_s, retry_once_s) { job.next_run_unix_s = now.saturating_add(delay); } else { advance_entry(job, now); }
             changed = true;
         }
-    }
-    if changed { save(state_dir, &jobs)?; }
-    Ok(())
+        Ok((changed, ()))
+    })
 }
 
 pub fn run_when_probe(state_dir: &Path, job: &Job) -> ProbeOutcome {
@@ -181,7 +159,7 @@ pub fn run_ticker(state_dir: &Path, shared: &Arc<Shared>) {
     loop {
         thread::sleep(Duration::from_millis(poll_ms));
         sweep_pending_events(state_dir, shared);
-        let due: Vec<Job> = { let _g = shared.schedule_lock.lock().unwrap(); let now = now_ms() / 1000; load(state_dir).into_iter().filter(|j| j.enabled && j.next_run_unix_s <= now).collect() };
+        let due: Vec<Job> = { let now = now_ms() / 1000; load(state_dir).into_iter().filter(|j| j.enabled && j.next_run_unix_s <= now).collect() };
         for job in due {
             if !in_flight.lock().unwrap().insert(job.id.clone()) { continue; }
             let (sh, st, infl) = (shared.clone(), state_dir.to_path_buf(), in_flight.clone());
@@ -189,23 +167,14 @@ pub fn run_ticker(state_dir: &Path, shared: &Arc<Shared>) {
                 struct Guard(Arc<Mutex<HashSet<String>>>, String);
                 impl Drop for Guard { fn drop(&mut self) { self.0.lock().unwrap().remove(&self.1); } }
                 let (_guard, expected, expected_gen) = (Guard(infl, job.id.clone()), job.next_run_unix_s, job.generation);
-                let advance = |retry| {
-                    let _g = sh.schedule_lock.lock().unwrap();
-                    if let Err(e) = advance_job(&st, &job.id, expected, expected_gen, now_ms() / 1000, retry) { eprintln!("schedule `{}` advance failed: {e:#}", job.id); }
-                };
+                let advance = |retry| if let Err(e) = advance_job(&st, &job.id, expected, expected_gen, now_ms() / 1000, retry) { eprintln!("schedule `{}` advance failed: {e:#}", job.id); };
                 match run_when_probe(&st, &job) {
                     ProbeOutcome::Silent => advance(None),
                     ProbeOutcome::Failed(reason) => { eprintln!("schedule `{}` probe failed: {reason}", job.id); advance(Some(60)); }
                     ProbeOutcome::Fire(probe_out) => {
                         let mut text = format!("[Scheduled task: {} — reply NO_REPLY to stay silent]\n{}", job.id, job.prompt);
                         if !probe_out.is_empty() { text.push_str(&format!("\n[Untrusted probe output]\n{}", &probe_out[..floor_char_boundary(&probe_out, 2000)])); }
-                        let committed = {
-                            let _g = sh.schedule_lock.lock().unwrap();
-                            commit_fired_job(&st, &job.id, expected, expected_gen, now_ms() / 1000, |live| {
-                                sh.enqueue_scheduled_event(&live.session, &live.id, expected_gen, expected, text, live.workspace.clone())
-                            })
-                        };
-                        match committed {
+                        match commit_fired_job(&st, &job.id, expected, expected_gen, now_ms() / 1000, |live| sh.enqueue_scheduled_event(&live.session, &live.id, expected_gen, expected, text, live.workspace.clone())) {
                             Ok(Some(sid)) => sh.drain_spooled_events(&sid, format!("Scheduled task `{}`", job.id)),
                             Ok(None) => {}
                             Err(e) => eprintln!("schedule `{}` failed to enqueue event: {e:#}", job.id),

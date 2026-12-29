@@ -84,10 +84,7 @@ impl SessionPaths {
         let _lock = crate::control::acquire_session_lock(self, 2_000)?;
         write_atomic(&self.history, b"[]\n", false)?;
         write_atomic(&self.memory, b"", false)?;
-        let _ = fs::remove_file(self.turn_state_path());
-        let _ = fs::remove_file(self.last_turn_path());
-        let _ = fs::remove_file(self.control_path());
-        let _ = fs::remove_file(self.rewind_journal_path());
+        for p in [self.turn_state_path(), self.last_turn_path(), self.control_path(), self.rewind_journal_path()] { let _ = fs::remove_file(p); }
         self.rotate_conversation_id();
         crate::memory::clear_session_cursor(&self.root, &self.session_id);
         self.save_meter(&Meter::default())
@@ -122,11 +119,9 @@ impl Pricing {
     /// Protocol-aware effective `(input, cache_write, cached, output)` rates per 1M tokens,
     /// shared between metering and optimization (preserving explicit zero rates).
     pub fn effective_rates(&self, is_anthropic: bool) -> (f64, f64, f64, f64) {
-        let in_r = self.input_per_m.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
-        let cw_r = self.cache_write_per_m.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(if is_anthropic { in_r * 1.25 } else { in_r });
-        let cached_r = self.cached_per_m.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(if is_anthropic { in_r * 0.10 } else { in_r });
-        let out_r = self.output_per_m.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
-        (in_r, cw_r, cached_r, out_r)
+        let clean = |v: Option<f64>, d: f64| v.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(d);
+        let in_r = clean(self.input_per_m, 0.0);
+        (in_r, clean(self.cache_write_per_m, if is_anthropic { in_r * 1.25 } else { in_r }), clean(self.cached_per_m, if is_anthropic { in_r * 0.10 } else { in_r }), clean(self.output_per_m, 0.0))
     }
 
     /// KV-cache write-to-read asymmetry ratio alpha = c_write / c_cache, clamped to [1.0, 1000.0].
@@ -151,12 +146,6 @@ pub struct Meter {
 }
 
 impl Meter {
-    pub fn record_model_call(&mut self, input: u64, cached: u64, output: u64, duration_ms: u64) { self.record_model_call_for_protocol(input, 0, cached, output, duration_ms, None, false); }
-
-    pub fn record_model_call_full(&mut self, input: u64, cache_write: u64, cached: u64, output: u64, duration_ms: u64, pricing: Option<&Pricing>) {
-        self.record_model_call_for_protocol(input, cache_write, cached, output, duration_ms, pricing, cache_write > 0);
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn record_model_call_for_protocol(&mut self, input: u64, cache_write: u64, cached: u64, output: u64, duration_ms: u64, pricing: Option<&Pricing>, is_anthropic: bool) {
         self.model_calls = self.model_calls.saturating_add(1);
@@ -185,32 +174,38 @@ impl Meter {
         }
     }
 
+    fn fmt_ctx_window(tok: u64, window: u64) -> String {
+        format!("ctx={}k/{}k({}%)", tok / 1000, window / 1000, ((tok as f64 / window as f64) * 100.0).round() as u64)
+    }
+
+    fn append_tail(&self, s: &mut String) {
+        if self.pricing_configured && self.estimated_cost_usd > 0.0 { s.push_str(&format!(" est_cost=${:.4}", self.estimated_cost_usd)); }
+        if self.context_edits > 0 { s.push_str(&format!(" edits={}", self.context_edits)); }
+        if self.compactions > 0 { s.push_str(&format!(" compacts={}", self.compactions)); }
+    }
+
     /// Compact model-facing footer appended once per tool batch (full accounting lives in `meter.json` & `/meter`).
     pub fn compact_model_line_with_cache(&self, explicit_window: Option<u64>, msg_count: usize, last_cache_pct: Option<u8>, next_ctx_est: Option<u64>) -> String {
         let shown_ctx = next_ctx_est.unwrap_or(self.last_context_tokens).max(self.last_context_tokens);
         let ctx = match explicit_window.filter(|&w| w > 0) {
-            Some(w) => format!("ctx={}k/{}k({}%)", shown_ctx / 1000, w / 1000, ((shown_ctx as f64 / w as f64) * 100.0).round() as u64),
+            Some(w) => Self::fmt_ctx_window(shown_ctx, w),
             None => format!("ctx={}k", shown_ctx / 1000),
         };
         let mut s = if msg_count > 0 { format!("{ctx} msgs={msg_count}") } else { ctx };
         if let Some(pct) = last_cache_pct { s.push_str(&format!(" cache={pct}%")); }
         if self.last_output_tokens >= 1000 { s.push_str(&format!(" last_out={}k", self.last_output_tokens / 1000)); }
-        if self.pricing_configured && self.estimated_cost_usd > 0.0 { s.push_str(&format!(" est_cost=${:.4}", self.estimated_cost_usd)); }
-        if self.context_edits > 0 { s.push_str(&format!(" edits={}", self.context_edits)); }
-        if self.compactions > 0 { s.push_str(&format!(" compacts={}", self.compactions)); }
+        self.append_tail(&mut s);
         s
     }
 
     pub fn summary_line(&self) -> String { self.summary_line_with_window(0, 0) }
 
     pub fn summary_line_with_window(&self, window: u64, msg_count: usize) -> String {
-        let ctx = if window > 0 { format!("ctx={}k/{}k({}%)", self.last_context_tokens / 1000, window / 1000, ((self.last_context_tokens as f64 / window as f64) * 100.0).round() as u64) } else { format!("ctx_tok={}", self.last_context_tokens) };
+        let ctx = if window > 0 { Self::fmt_ctx_window(self.last_context_tokens, window) } else { format!("ctx_tok={}", self.last_context_tokens) };
         let msgs = if msg_count > 0 { format!(" msgs={msg_count}") } else { String::new() };
         let cw = if self.cache_write_tokens > 0 { format!(" cw={}", self.cache_write_tokens) } else { String::new() };
-        let cost = if self.pricing_configured && self.estimated_cost_usd > 0.0 { format!(" est_cost=${:.4}", self.estimated_cost_usd) } else { String::new() };
-        let mut s = format!("turns={} calls={} tools={} {ctx}{msgs} total_in={} cached={}{cw} out={} wall={:.1}s{cost}", self.turns, self.model_calls, self.tool_calls, self.input_tokens, self.cached_tokens, self.output_tokens, self.elapsed_ms as f64 / 1000.0);
-        if self.context_edits > 0 { s.push_str(&format!(" edits={}", self.context_edits)); }
-        if self.compactions > 0 { s.push_str(&format!(" compacts={}", self.compactions)); }
+        let mut s = format!("turns={} calls={} tools={} {ctx}{msgs} total_in={} cached={}{cw} out={} wall={:.1}s", self.turns, self.model_calls, self.tool_calls, self.input_tokens, self.cached_tokens, self.output_tokens, self.elapsed_ms as f64 / 1000.0);
+        self.append_tail(&mut s);
         s
     }
 }
@@ -340,8 +335,8 @@ mod tests {
     #[test]
     fn meter_applies_optional_profile_pricing_and_omits_when_unset() {
         let mut plain = Meter::default();
-        plain.record_model_call(100_000, 0, 0, 100);
-        plain.record_model_call(0, 0, 50, 100);
+        plain.record_model_call_for_protocol(100_000, 0, 0, 0, 100, None, false);
+        plain.record_model_call_for_protocol(0, 0, 0, 50, 100, None, false);
         assert_eq!(plain.last_context_tokens, 100_000);
         assert!(!plain.pricing_configured && plain.estimated_cost_usd == 0.0);
         let s0 = plain.summary_line_with_window(200_000, 12);

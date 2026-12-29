@@ -167,6 +167,7 @@ fn normalize_with(current: Option<&str>, arg: &str, has_profile: impl Fn(&str) -
     }
 }
 
+#[cfg(test)]
 pub fn normalize_model_switch(current: Option<&str>, arg: &str, profiles: &[String]) -> String { normalize_with(current, arg, |p| profiles.iter().any(|x| x == p)) }
 pub fn normalize_model_switch_in(current: Option<&str>, arg: &str, dir: &Path) -> String {
     normalize_with(current, arg, |p| profile_path(dir, p).is_some_and(|f| f.is_file() || (f.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && !f.is_dir())))
@@ -205,7 +206,6 @@ impl ProviderConfig {
     }
 }
 
-pub fn list_provider_profiles() -> Vec<String> { list_provider_profiles_in(&providers_dir()) }
 pub fn list_provider_profiles_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok)
         .filter_map(|e| {

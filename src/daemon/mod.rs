@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet, VecDeque}, fs, io::{BufRead, BufReader, ErrorKind, Write}, net::{TcpListener, TcpStream}, ops::Deref, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, thread, time::{Duration, Instant}};
-use wake::{run_say, spawn_detached_say, spawn_disconnect_watcher};
+use wake::{run_say_with_acks, spawn_detached_say, spawn_disconnect_watcher, SayArgs};
 
 #[cfg(unix)]
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -55,7 +55,7 @@ pub enum Response { Ok { data: Value }, Error { message: String } }
 
 pub struct Shared {
     pub state_dir: PathBuf, pub providers_dir: PathBuf, pub provider: ProviderConfig, pub options: AgentOptions,
-    pub handoff_hub: Arc<handoff::HandoffHub>, pub consolidate_lock: Mutex<()>, pub schedule_lock: Mutex<()>,
+    pub handoff_hub: Arc<handoff::HandoffHub>, pub consolidate_lock: Mutex<()>,
     token: String, session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pub(super) active_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>, pub(super) detached_sessions: Mutex<HashSet<String>>,
     pub(super) steer_queues: Mutex<HashMap<String, agent::SteerQueue>>, pub(super) child_sessions: Mutex<HashMap<String, HashSet<String>>>,
@@ -71,7 +71,7 @@ impl Shared {
         options.daemon_active = true;
         Self {
             handoff_hub: Arc::new(handoff::HandoffHub::new(state_dir.clone())),
-            state_dir, providers_dir: crate::model::providers_dir(), provider, options, token, consolidate_lock: Mutex::default(), schedule_lock: Mutex::default(),
+            state_dir, providers_dir: crate::model::providers_dir(), provider, options, token, consolidate_lock: Mutex::default(),
             session_locks: Mutex::default(), active_cancels: Mutex::default(), detached_sessions: Mutex::default(),
             steer_queues: Mutex::default(), child_sessions: Mutex::default(), session_depths: Mutex::default(),
             telegram_auth: Mutex::default(), telegram_targets: Mutex::default(), telegram_model_override: Mutex::default(),
@@ -87,8 +87,15 @@ impl Shared {
     }
 
     pub fn set_telegram_auth(&self, api_base: String, token: String) { *self.telegram_auth.lock().unwrap() = Some((api_base, token)); }
+    #[cfg(test)]
     pub fn set_telegram_model_override(&self, ov: Option<String>) { let p = crate::model::active_profile_in(&self.providers_dir, ov.as_deref()); self.set_telegram_model_state(ov, p); }
     pub fn set_telegram_model_state(&self, ov: Option<String>, profile: Option<String>) { *self.telegram_model_override.lock().unwrap() = (ov, profile); }
+    pub fn with_telegram_model_state<R>(&self, f: impl FnOnce(&mut Option<String>, &mut Option<String>) -> R) -> R {
+        let mut g = self.telegram_model_override.lock().unwrap();
+        let (ov, prof) = &mut *g;
+        f(ov, prof)
+    }
+    pub fn telegram_model_state(&self) -> (Option<String>, Option<String>) { self.telegram_model_override.lock().unwrap().clone() }
     pub fn set_telegram_target(&self, session: &str, chat_id: i64, message_id: i64) { self.telegram_targets.lock().unwrap().insert(session::sanitize_session_id(session), (chat_id, message_id)); }
 
     pub fn resolve_telegram_chat(&self, session: &str) -> Option<(String, String, i64)> {
@@ -108,6 +115,7 @@ impl Shared {
         sid == "telegram" || sid.starts_with("tg-") || self.telegram_targets.lock().unwrap().contains_key(&sid)
     }
 
+    #[cfg(test)]
     pub fn try_steer(&self, session: &str, text: String, images: Vec<String>) -> bool { self.try_steer_with_acks(session, text, images, Vec::new(), None) }
 
     pub fn try_steer_with_ack(&self, session: &str, text: String, images: Vec<String>) -> Option<std::sync::mpsc::Receiver<()>> {
@@ -136,12 +144,16 @@ impl Shared {
         (drained, claims)
     }
 
+    fn subagent_limits() -> (usize, usize) { (session::env_parse("YOHAKU_MAX_SUBAGENT_DEPTH", 1), session::env_parse("YOHAKU_MAX_SUBAGENTS", 6)) }
+
     pub(super) fn register_turn<'a>(&'a self, session: &str, parent: Option<&str>, flag: Arc<AtomicBool>) -> Result<TurnGuard<&'a Shared>> {
-        self.register_turn_with_limits(session, parent, flag, session::env_parse("YOHAKU_MAX_SUBAGENT_DEPTH", 1), session::env_parse("YOHAKU_MAX_SUBAGENTS", 6))
+        let (md, mc) = Self::subagent_limits();
+        self.register_turn_with_limits(session, parent, flag, md, mc)
     }
 
     pub(super) fn register_detached_turn(self: &Arc<Self>, session: &str, parent: Option<&str>, flag: Arc<AtomicBool>) -> Result<TurnGuard<Arc<Shared>>> {
-        let parent = self.reserve_turn_slot(session, parent, flag.clone(), session::env_parse("YOHAKU_MAX_SUBAGENT_DEPTH", 1), session::env_parse("YOHAKU_MAX_SUBAGENTS", 6), true)?;
+        let (md, mc) = Self::subagent_limits();
+        let parent = self.reserve_turn_slot(session, parent, flag.clone(), md, mc, true)?;
         Ok(TurnGuard { shared: self.clone(), session: session.to_owned(), parent, flag })
     }
 
@@ -262,7 +274,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Shared>) -> Result<()> 
                 Request::Ask { session, question, options, ttl } => shared.start_ask(&session, question, options, ttl),
                 Request::Emit { session, source, text, files } => shared.emit_external_event(&session, source, text, files),
                 Request::Say { session, text, images, parent_session, model, max_rounds, fresh, workspace, detach: true, route, route_mode } => {
-                    spawn_detached_say(shared, session, text, images, parent_session, model, max_rounds, fresh, workspace, route, route_mode)
+                    spawn_detached_say(shared, SayArgs { session, text, images, parent_session, model, max_rounds, fresh, workspace, route, route_mode, ..SayArgs::default() })
                 }
                 other => dispatch_with_cancel(other, shared, cancel_ov),
             };
@@ -314,8 +326,8 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
                 .map(|(ts, s, m)| json!({"ts_ms": ts, "session": s, "message": m})).collect::<Vec<_>>().into_iter().rev().collect();
             Ok(json!({"events": items}))
         }
-        Request::ScheduleAdd { session, prompt, id, in_s, every_s, when, workspace } => { let _g = shared.schedule_lock.lock().unwrap(); Ok(serde_json::to_value(schedule::add(&shared.state_dir, id.as_deref(), &session, &prompt, in_s, every_s, when.as_deref(), workspace.as_deref())?)?) }
-        Request::ScheduleRemove { id } => { let _g = shared.schedule_lock.lock().unwrap(); Ok(json!({"removed": schedule::remove(&shared.state_dir, &id)?})) }
+        Request::ScheduleAdd { session, prompt, id, in_s, every_s, when, workspace } => Ok(serde_json::to_value(schedule::add(&shared.state_dir, id.as_deref(), &session, &prompt, in_s, every_s, when.as_deref(), workspace.as_deref())?)?),
+        Request::ScheduleRemove { id } => Ok(json!({"removed": schedule::remove(&shared.state_dir, &id)?})),
         Request::Ping => Ok(json!({ "ok": true, "model": shared.provider.model, "protocol": format!("{:?}", shared.provider.protocol), "effort": shared.provider.effort })),
         Request::Consolidate { session } => { let _g = shared.consolidate_lock.lock().unwrap(); Ok(json!({ "summary": memory::consolidate(&shared.state_dir, &shared.provider, &shared.options, session.as_deref(), &shared.active_sessions(), "manual", Some(shared))? })) }
         Request::Stop { session, all } => {
@@ -329,7 +341,9 @@ fn dispatch_with_cancel(req: Request, shared: &Shared, external_cancel: Option<A
             paths.ensure_dirs()?; paths.reset()?;
             Ok(json!({ "session": paths.session_id, "reset": true }))
         }
-        Request::Say { session, text, images, parent_session, model, max_rounds, fresh, workspace, route, route_mode, .. } => run_say(shared, session, text, images, parent_session, model, max_rounds, fresh, workspace, route, route_mode, external_cancel),
+        Request::Say { session, text, images, parent_session, model, max_rounds, fresh, workspace, route, route_mode, .. } => {
+            run_say_with_acks(shared, SayArgs { session, text, images, parent_session, model, max_rounds, fresh, workspace, route, route_mode, external_cancel, ack_items: Vec::new() })
+        }
     }
 }
 

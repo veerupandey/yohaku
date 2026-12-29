@@ -48,21 +48,7 @@ impl AtifWriter {
 }
 
 pub(super) fn extract_reasoning_text(items: &[Value]) -> Option<String> {
-    fn collect(item: &Value, parts: &mut Vec<String>) {
-        if let Some(s) = item["reasoning_content"].as_str().filter(|s| !s.is_empty()).or_else(|| item["thinking"].as_str().filter(|s| !s.is_empty())) { parts.push(s.to_owned()); }
-        if let Some(arr) = item["reasoning_details"].as_array() {
-            for d in arr {
-                if let Some(s) = d["text"].as_str().filter(|s| !s.is_empty()).or_else(|| d["summary"].as_str().filter(|s| !s.is_empty())) { parts.push(s.to_owned()); }
-            }
-        }
-        if let Some(arr) = item["_order"].as_array() {
-            for entry in arr {
-                if entry["k"].as_str() == Some("r") { collect(&entry["v"], parts); }
-            }
-        }
-        for s in item["summary"].as_array().into_iter().flatten().filter_map(|p| p["text"].as_str()).filter(|s| !s.is_empty()) { parts.push(s.to_owned()); }
-    }
     let mut parts = Vec::new();
-    for item in items { collect(item, &mut parts); }
+    for item in items { super::history::walk_reasoning(item, &mut |s, opaque| if !opaque { parts.push(s.to_owned()); }); }
     (!parts.is_empty()).then(|| parts.join("\n"))
 }

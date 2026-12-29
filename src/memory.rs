@@ -34,10 +34,6 @@ pub fn list_memory_files(state_dir: &Path, max_entries: usize) -> (Vec<String>, 
     (all, omitted)
 }
 
-pub fn load_bounded_memory(path: &Path, max_bytes: usize, secret_map: &BTreeMap<String, String>) -> String {
-    load_bounded_memory_with_redactor(path, max_bytes, &secrets::redactor_for_map(secret_map))
-}
-
 pub fn load_bounded_memory_with_redactor(path: &Path, max_bytes: usize, redactor: &Arc<secrets::Redactor>) -> String {
     let Ok(raw) = fs::read_to_string(path) else { return String::new() };
     let scrubbed = redactor.redact_str(&raw);
@@ -57,18 +53,11 @@ fn is_valid_data_image_uri(s: &str) -> bool {
         .is_some_and(|d| crate::model::detect_image_mime_ext(&d, "", "").is_some_and(|(m, _)| m == format!("image/{norm}")))
 }
 
-pub fn redact_history_value(messages: &mut [Value], secret_map: &BTreeMap<String, String>) {
-    if !secret_map.is_empty() { redact_history_with_redactor(messages, &secrets::redactor_for_map(secret_map)); }
-}
-pub fn redact_history_with_needles(messages: &mut [Value], needles: &[String]) {
-    if !needles.is_empty() { redact_history_with_redactor(messages, &Arc::new(secrets::Redactor::from_needles(needles))); }
-}
-
 pub fn redact_history_with_redactor(messages: &mut [Value], redactor: &Arc<secrets::Redactor>) {
     if redactor.is_empty() { return; }
     fn walk_payload(v: &mut Value, red: &Arc<secrets::Redactor>) {
         match v {
-            Value::String(t) => if let std::borrow::Cow::Owned(r) = secrets::redact_with_redactor(t, red) { *t = r; },
+            Value::String(t) => if let std::borrow::Cow::Owned(r) = red.redact_str(t) { *t = r; },
             Value::Array(a) => a.iter_mut().for_each(|x| walk_payload(x, red)),
             Value::Object(m) => m.values_mut().for_each(|x| walk_payload(x, red)),
             _ => {}
@@ -83,7 +72,7 @@ pub fn redact_history_with_redactor(messages: &mut [Value], redactor: &Arc<secre
             for c in calls { if let Some(a) = c.as_object_mut().and_then(|o| o.get_mut("arguments")) { walk_payload(a, redactor); } }
         }
         if let Some(imgs) = obj.get_mut("images").and_then(Value::as_array_mut) {
-            for img in imgs { if let Value::String(s) = img { if !is_valid_data_image_uri(s) { if let std::borrow::Cow::Owned(r) = secrets::redact_with_redactor(s, redactor) { *s = r; } } } }
+            for img in imgs { if let Value::String(s) = img { if !is_valid_data_image_uri(s) { if let std::borrow::Cow::Owned(r) = redactor.redact_str(s) { *s = r; } } } }
         }
         if let Some(r) = obj.get_mut("reasoning") { walk_payload(r, redactor); }
     }
@@ -171,46 +160,29 @@ fn compact_tool_content(raw: &str, max_bytes: usize, archive: &Path) -> String {
     format!("{head}\n...[truncated {}B; archive: {}]...\n{tail}", raw.len().saturating_sub(head.len() + tail.len()), archive.display())
 }
 
-fn bound_message_content(msg: &mut Value, max_bytes: usize, archive: &Path) -> bool {
-    let Some(s) = msg["content"].as_str() else { return false };
-    let before = estimate_str_tokens(s);
-    let cand = compact_tool_content(s, max_bytes, archive);
-    if estimate_str_tokens(&cand) < before && cand.len() < s.len() {
-        msg["content"] = json!(cand);
-        return true;
-    }
-    false
-}
-
-fn score_bounded_msg(msg: &Value, orig_tok: u64, max_bytes: usize, archive: &Path) -> (u64, bool) {
-    let Some(s) = msg["content"].as_str() else { return (orig_tok, false) };
-    if s.len() <= max_bytes { return (orig_tok, false); }
+fn try_compact_str(s: &str, max_bytes: usize, archive: &Path) -> Option<(String, u64, u64)> {
+    if s.len() <= max_bytes { return None; }
     let before = estimate_str_tokens(s);
     let cand = compact_tool_content(s, max_bytes, archive);
     let after = estimate_str_tokens(&cand);
-    if after < before && cand.len() < s.len() { (orig_tok.saturating_sub(before).saturating_add(after), true) } else { (orig_tok, false) }
+    (after < before && cand.len() < s.len()).then_some((cand, before, after))
+}
+
+fn bound_message_content(msg: &mut Value, max_bytes: usize, archive: &Path) -> bool {
+    let Some((cand, _, _)) = msg["content"].as_str().and_then(|s| try_compact_str(s, max_bytes, archive)) else { return false };
+    msg["content"] = json!(cand);
+    true
+}
+
+fn score_bounded_msg(msg: &Value, orig_tok: u64, max_bytes: usize, archive: &Path) -> (u64, bool) {
+    match msg["content"].as_str().and_then(|s| try_compact_str(s, max_bytes, archive)) {
+        Some((_, before, after)) => (orig_tok.saturating_sub(before).saturating_add(after), true),
+        None => (orig_tok, false),
+    }
 }
 
 /// MTR Core: coherent aggregate-aware transcript recovery with pinned owner objective,
 /// bounded H_0 baseline, strict token-progress invariant, and lightweight plan-scoring minimax selector.
-pub fn archive_and_trim_history(paths: &SessionPaths, history: &mut Vec<Value>, meter: &mut Meter, secret_map: &BTreeMap<String, String>) -> Result<bool> {
-    archive_and_trim_history_mtr(paths, history, meter, secret_map, false, None)
-}
-
-pub fn archive_and_trim_history_mtr(
-    paths: &SessionPaths, history: &mut Vec<Value>, meter: &mut Meter, secret_map: &BTreeMap<String, String>,
-    force_baseline: bool, rejected_tok: Option<u64>,
-) -> Result<bool> {
-    archive_and_trim_history_mtr_with_redactor(paths, history, meter, &secrets::redactor_for_map(secret_map), force_baseline, rejected_tok)
-}
-
-pub fn archive_and_trim_history_mtr_with_redactor(
-    paths: &SessionPaths, history: &mut Vec<Value>, meter: &mut Meter, redactor: &Arc<secrets::Redactor>,
-    force_baseline: bool, rejected_tok: Option<u64>,
-) -> Result<bool> {
-    archive_and_trim_history_mtr_with_map(paths, history, meter, redactor, force_baseline, rejected_tok).map(|m| m.is_some())
-}
-
 pub fn archive_and_trim_history_mtr_with_map(
     paths: &SessionPaths, history: &mut Vec<Value>, meter: &mut Meter, redactor: &Arc<secrets::Redactor>,
     force_baseline: bool, rejected_tok: Option<u64>,
@@ -222,6 +194,9 @@ pub fn archive_and_trim_history_mtr_with_map(
     if history.is_empty() || cur_tok <= 64 { return Ok(None); }
 
     let archive = paths.session_dir.join(format!("history.archive.{}.json", now_ms()));
+    let fname = archive.file_name().and_then(|n| n.to_str()).unwrap_or("history.archive.json");
+    let long_notice = |dropped: usize| format!("[harness] context limit reached: archived {dropped} earlier messages to {} (inspect via bash if needed).", archive.display());
+    let short_notice = |dropped: usize| format!("[harness] archived {dropped} msgs ({fname})");
     let groups = atomic_groups(history);
     let active_owner = history.iter().rposition(is_trusted_owner_prompt);
     let last_grp = groups.last().copied().unwrap_or((0, history.len()));
@@ -235,94 +210,61 @@ pub fn archive_and_trim_history_mtr_with_map(
             let mut obj = history[oi].clone();
             let untouched = obj_cap.is_none_or(|cap| !bound_message_content(&mut obj, cap, &archive));
             if oi == 0 && untouched { pref_tok = msg_toks[0]; }
-            c.push(obj);
-            src.push(Some(oi));
-            pinned = true;
+            c.push(obj); src.push(Some(oi)); pinned = true;
         }
         let dropped = cut_idx.saturating_sub(usize::from(pinned));
-        let notice = (dropped > 0).then(|| {
-            let ni = c.len();
-            c.push(json!({"role": "user", "content": format!("[harness] context limit reached: archived {dropped} earlier messages to {} (inspect via bash if needed).", archive.display())}));
-            src.push(None);
-            (ni, dropped)
-        });
+        let notice = (dropped > 0).then(|| { let ni = c.len(); c.push(json!({"role": "user", "content": long_notice(dropped)})); src.push(None); (ni, dropped) });
         (c, src, pref_tok, notice)
     };
-    let score_prefix = |cut_idx: usize| -> (u64, u64) {
+    let score_prefix = |cut_idx: usize, obj_cap: Option<usize>| -> (u64, u64, usize, u64) {
         let (mut tok, mut pref_tok, mut pinned) = (0u64, 0u64, false);
         if let Some(oi) = active_owner.filter(|&i| i < cut_idx) {
-            tok += msg_toks[oi];
-            if oi == 0 { pref_tok = msg_toks[0]; }
-            pinned = true;
-        }
-        let dropped = cut_idx.saturating_sub(usize::from(pinned));
-        if dropped > 0 {
-            let notice = format!("[harness] context limit reached: archived {dropped} earlier messages to {} (inspect via bash if needed).", archive.display());
-            tok += 12 + estimate_str_tokens(&notice);
-        }
-        (tok, pref_tok)
-    };
-
-    #[derive(Clone, Copy)]
-    enum TrimKind { Baseline, InPlaceTool(usize), SuffixGroups(usize), LastGroupRich }
-    struct TrimPlan { kind: TrimKind, tokens: u64, prefix_tok: u64 }
-
-    let base_obj_cap = if force_baseline { 4096 } else { 16_000 };
-    let score_baseline = || -> (u64, u64) {
-        let (mut tok, mut pref_tok, mut pinned) = (0u64, 0u64, false);
-        if let Some(oi) = active_owner.filter(|&i| i < last_grp.0) {
-            let (t, changed) = score_bounded_msg(&history[oi], msg_toks[oi], base_obj_cap, &archive);
+            let (t, changed) = match obj_cap { Some(cap) => score_bounded_msg(&history[oi], msg_toks[oi], cap, &archive), None => (msg_toks[oi], false) };
             tok += t;
             if oi == 0 && !changed { pref_tok = msg_toks[0]; }
             pinned = true;
         }
-        let dropped = last_grp.0.saturating_sub(usize::from(pinned));
-        let notice_tok = if dropped > 0 {
-            12 + estimate_str_tokens(&format!("[harness] context limit reached: archived {dropped} earlier messages to {} (inspect via bash if needed).", archive.display()))
-        } else { 0 };
-        tok += notice_tok;
+        let dropped = cut_idx.saturating_sub(usize::from(pinned));
+        let notice_tok = if dropped > 0 { 12 + estimate_str_tokens(&long_notice(dropped)) } else { 0 };
+        (tok + notice_tok, pref_tok, dropped, notice_tok)
+    };
+
+    #[derive(Clone, Copy)]
+    enum TrimKind { Baseline, InPlaceTool(usize), SuffixGroups { cut_grp: usize, cap_last_tools: bool } }
+    struct TrimPlan { kind: TrimKind, tokens: u64, prefix_tok: u64 }
+
+    let base_obj_cap = if force_baseline { 4096 } else { 16_000 };
+    let base_cap = |idx: usize| -> Option<usize> {
+        let (m, is_obj) = (&history[idx], active_owner == Some(idx));
+        if m["role"].as_str() == Some("tool") { Some(256) }
+        else if force_baseline || (is_obj && m["content"].as_str().is_some_and(|s| s.len() > 16_000)) { Some(base_obj_cap) }
+        else if !is_obj { Some(16_000) } else { None }
+    };
+    let score_baseline = || -> (u64, u64) {
+        let (mut tok, mut pref_tok, dropped, notice_tok) = score_prefix(last_grp.0, Some(base_obj_cap));
         for idx in last_grp.0..last_grp.1 {
-            let (m, is_obj) = (&history[idx], active_owner == Some(idx));
-            let cap = if m["role"].as_str() == Some("tool") { Some(256) }
-                else if force_baseline || (is_obj && m["content"].as_str().is_some_and(|s| s.len() > 16_000)) { Some(base_obj_cap) }
-                else if !is_obj { Some(16_000) } else { None };
-            tok += match cap { Some(c) => score_bounded_msg(m, msg_toks[idx], c, &archive).0, None => msg_toks[idx] };
+            tok += match base_cap(idx) { Some(c) => score_bounded_msg(&history[idx], msg_toks[idx], c, &archive).0, None => msg_toks[idx] };
         }
-        if tok >= cap_tok && dropped > 0 {
-            let fname = archive.file_name().and_then(|n| n.to_str()).unwrap_or("history.archive.json");
-            let short_tok = 12 + estimate_str_tokens(&format!("[harness] archived {dropped} msgs ({fname})"));
-            tok = tok.saturating_sub(notice_tok).saturating_add(short_tok);
-        }
+        let short_tok = if dropped > 0 { 12 + estimate_str_tokens(&short_notice(dropped)) } else { 0 };
+        if tok >= cap_tok && dropped > 0 { tok = tok.saturating_sub(notice_tok).saturating_add(short_tok); }
         if tok >= cap_tok {
-            let mut stripped = if dropped > 0 {
-                let fname = archive.file_name().and_then(|n| n.to_str()).unwrap_or("history.archive.json");
-                12 + estimate_str_tokens(&format!("[harness] archived {dropped} msgs ({fname})"))
-            } else { 0 };
-            for idx in active_owner.filter(|&i| i < last_grp.0).into_iter().chain(last_grp.0..last_grp.1) {
+            tok = short_tok + active_owner.filter(|&i| i < last_grp.0).into_iter().chain(last_grp.0..last_grp.1).map(|idx| {
                 let img_tok = history[idx]["images"].as_array().map_or(0, Vec::len) as u64 * 1024;
-                stripped += score_bounded_msg(&history[idx], msg_toks[idx].saturating_sub(img_tok), 1024, &archive).0;
-            }
-            tok = stripped;
+                score_bounded_msg(&history[idx], msg_toks[idx].saturating_sub(img_tok), 1024, &archive).0
+            }).sum::<u64>();
             pref_tok = 0;
         }
         (tok, pref_tok)
     };
     let materialize_baseline = || -> (Vec<Value>, Vec<Option<usize>>) {
         let (mut h0, mut src, _, notice_meta) = prefix_with_archive(last_grp.0, Some(base_obj_cap));
-        for (offset, msg) in history[last_grp.0..last_grp.1].iter().enumerate() {
-            let old_i = last_grp.0 + offset;
-            let (mut m, is_obj) = (msg.clone(), active_owner == Some(old_i));
-            if m["role"].as_str() == Some("tool") { bound_message_content(&mut m, 256, &archive); }
-            else if force_baseline || (is_obj && m["content"].as_str().is_some_and(|s| s.len() > 16_000)) { bound_message_content(&mut m, base_obj_cap, &archive); }
-            else if !is_obj { bound_message_content(&mut m, 16_000, &archive); }
-            h0.push(m);
-            src.push(Some(old_i));
+        for (off, msg) in history[last_grp.0..last_grp.1].iter().enumerate() {
+            let mut m = msg.clone();
+            if let Some(c) = base_cap(last_grp.0 + off) { bound_message_content(&mut m, c, &archive); }
+            h0.push(m); src.push(Some(last_grp.0 + off));
         }
         if estimate_history_tokens(&h0) >= cap_tok {
-            if let Some((ni, dropped)) = notice_meta {
-                let fname = archive.file_name().and_then(|n| n.to_str()).unwrap_or("history.archive.json");
-                h0[ni] = json!({"role": "user", "content": format!("[harness] archived {dropped} msgs ({fname})")});
-            }
+            if let Some((ni, dropped)) = notice_meta { h0[ni] = json!({"role": "user", "content": short_notice(dropped)}); }
         }
         if estimate_history_tokens(&h0) >= cap_tok {
             for m in &mut h0 {
@@ -337,7 +279,6 @@ pub fn archive_and_trim_history_mtr_with_map(
     if h0_tok < cap_tok { plans.push(TrimPlan { kind: TrimKind::Baseline, tokens: h0_tok, prefix_tok: h0_prefix }); }
 
     if !force_baseline {
-        // Rung A: score in-place tool-cap compaction without cloning history.
         if active_owner.is_none_or(|oi| oi == 0) {
             for tool_cap in [256usize, 2048, 6144] {
                 let (mut tok, mut first_mut) = (0u64, history.len());
@@ -353,30 +294,21 @@ pub fn archive_and_trim_history_mtr_with_map(
                 }
             }
         }
-        // Rung B: score recent atomic-group suffixes without cloning history.
-        for keep_tok in [8_000u64, 20_000, 40_000] {
-            if let Some(cut_grp) = find_group_cut(&groups, &pref_sums, keep_tok) {
-                if groups[cut_grp].0 > 0 {
-                    let (mut tok, pref_tok) = score_prefix(groups[cut_grp].0);
-                    for (gi, &(gs, ge)) in groups.iter().enumerate().skip(cut_grp) {
-                        for idx in gs..ge {
-                            if gi + 1 < groups.len() && history[idx]["role"].as_str() == Some("tool") {
-                                tok += score_bounded_msg(&history[idx], msg_toks[idx], 4096, &archive).0;
-                            } else { tok += msg_toks[idx]; }
-                        }
-                    }
-                    if tok < cap_tok { plans.push(TrimPlan { kind: TrimKind::SuffixGroups(cut_grp), tokens: tok, prefix_tok: pref_tok }); }
+        let mut try_suffix = |cut_grp: usize, cap_last_tools: bool| {
+            if groups[cut_grp].0 == 0 { return; }
+            let (mut tok, pref_tok, _, _) = score_prefix(groups[cut_grp].0, None);
+            for (gi, &(gs, ge)) in groups.iter().enumerate().skip(cut_grp) {
+                let cap_tools = cap_last_tools || gi + 1 < groups.len();
+                for idx in gs..ge {
+                    tok += if cap_tools && history[idx]["role"].as_str() == Some("tool") { score_bounded_msg(&history[idx], msg_toks[idx], 4096, &archive).0 } else { msg_toks[idx] };
                 }
             }
+            if tok < cap_tok { plans.push(TrimPlan { kind: TrimKind::SuffixGroups { cut_grp, cap_last_tools }, tokens: tok, prefix_tok: pref_tok }); }
+        };
+        for keep_tok in [8_000u64, 20_000, 40_000] {
+            if let Some(cut_grp) = find_group_cut(&groups, &pref_sums, keep_tok) { try_suffix(cut_grp, false); }
         }
-        // Rung C: latest group with richer 4 KiB tool excerpts + active owner objective.
-        if last_grp.0 > 0 {
-            let (mut tok, pref_tok) = score_prefix(last_grp.0);
-            for idx in last_grp.0..last_grp.1 {
-                tok += if history[idx]["role"].as_str() == Some("tool") { score_bounded_msg(&history[idx], msg_toks[idx], 4096, &archive).0 } else { msg_toks[idx] };
-            }
-            if tok < cap_tok { plans.push(TrimPlan { kind: TrimKind::LastGroupRich, tokens: tok, prefix_tok: pref_tok }); }
-        }
+        if !groups.is_empty() { try_suffix(groups.len() - 1, true); }
     }
 
     if plans.is_empty() { return Ok(None); }
@@ -391,28 +323,17 @@ pub fn archive_and_trim_history_mtr_with_map(
         TrimKind::InPlaceTool(tool_cap) => {
             let mut c = history.clone();
             for m in &mut c { if m["role"].as_str() == Some("tool") { bound_message_content(m, tool_cap, &archive); } }
-            let src = (0..c.len()).map(Some).collect();
-            (c, src)
+            (c, (0..history.len()).map(Some).collect())
         }
-        TrimKind::SuffixGroups(cut_grp) => {
+        TrimKind::SuffixGroups { cut_grp, cap_last_tools } => {
             let (mut c, mut src, _, _) = prefix_with_archive(groups[cut_grp].0, None);
             for (gi, &(gs, ge)) in groups.iter().enumerate().skip(cut_grp) {
+                let cap_tools = cap_last_tools || gi + 1 < groups.len();
                 for (off, m) in history[gs..ge].iter().enumerate() {
                     let mut mc = m.clone();
-                    if gi + 1 < groups.len() && mc["role"].as_str() == Some("tool") { bound_message_content(&mut mc, 4096, &archive); }
-                    c.push(mc);
-                    src.push(Some(gs + off));
+                    if cap_tools && mc["role"].as_str() == Some("tool") { bound_message_content(&mut mc, 4096, &archive); }
+                    c.push(mc); src.push(Some(gs + off));
                 }
-            }
-            (c, src)
-        }
-        TrimKind::LastGroupRich => {
-            let (mut c, mut src, _, _) = prefix_with_archive(last_grp.0, None);
-            for (off, m) in history[last_grp.0..last_grp.1].iter().enumerate() {
-                let mut mc = m.clone();
-                if mc["role"].as_str() == Some("tool") { bound_message_content(&mut mc, 4096, &archive); }
-                c.push(mc);
-                src.push(Some(last_grp.0 + off));
             }
             (c, src)
         }
@@ -638,8 +559,8 @@ pub fn run_idle_ticker(state_dir: &Path, shared: &Shared) {
 
 pub fn format_memory_overview(state_dir: &Path, session_id: &str) -> String {
     let p = SessionPaths::from_root(state_dir, session_id);
-    let secs = secrets::resolve_all(state_dir);
-    let (global, sess) = (load_bounded_memory(&p.global_memory, 1500, &secs), load_bounded_memory(&p.memory, 1500, &secs));
+    let (_, red) = secrets::resolve_with_redactor(state_dir);
+    let (global, sess) = (load_bounded_memory_with_redactor(&p.global_memory, 1500, &red), load_bounded_memory_with_redactor(&p.memory, 1500, &red));
     let (files, omitted) = list_memory_files(state_dir, 20);
     let file_block = if files.is_empty() { "_none yet_".into() } else {
         let mut s = files.iter().map(|f| format!("- `{f}`")).collect::<Vec<_>>().join("\n");
@@ -656,6 +577,16 @@ pub fn format_memory_overview(state_dir: &Path, session_id: &str) -> String {
 mod tests {
     use super::*;
     use crate::test_util::TempDir;
+
+    fn load_bounded_memory(path: &Path, max_bytes: usize, secret_map: &BTreeMap<String, String>) -> String {
+        load_bounded_memory_with_redactor(path, max_bytes, &secrets::redactor_for_map(secret_map))
+    }
+    fn redact_history_value(messages: &mut [Value], secret_map: &BTreeMap<String, String>) {
+        if !secret_map.is_empty() { redact_history_with_redactor(messages, &secrets::redactor_for_map(secret_map)); }
+    }
+    fn archive_and_trim_history(paths: &SessionPaths, history: &mut Vec<Value>, meter: &mut Meter, secret_map: &BTreeMap<String, String>) -> Result<bool> {
+        archive_and_trim_history_mtr_with_map(paths, history, meter, &secrets::redactor_for_map(secret_map), false, None).map(|m| m.is_some())
+    }
 
     #[test]
     fn infers_context_windows_and_respects_override() {

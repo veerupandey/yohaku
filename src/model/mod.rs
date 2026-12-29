@@ -3,8 +3,10 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
-pub use profiles::{active_profile_in, build_profile_env_lines, codex_auth_path, has_saved_profile, list_provider_profiles, normalize_model_switch, normalize_model_switch_in, providers_dir, remove_provider_profile, save_provider_profile, split_model_spec, summarize_provider_profiles, switch_model_override, validate_base_url, validate_profile_name, OLLAMA_URL, OPENROUTER_URL};
-pub use wire::{detect_image_mime_ext, encode_image_bytes, strip_images_from_history, strip_latest_images_from_history, MAX_INLINE_IMAGE_BYTES};
+pub use profiles::{active_profile_in, build_profile_env_lines, codex_auth_path, has_saved_profile, normalize_model_switch_in, providers_dir, remove_provider_profile, save_provider_profile, split_model_spec, summarize_provider_profiles, switch_model_override, validate_base_url, validate_profile_name, OLLAMA_URL, OPENROUTER_URL};
+#[cfg(test)]
+pub use profiles::normalize_model_switch;
+pub use wire::{detect_image_mime_ext, encode_image_bytes, strip_images_from_history, MAX_INLINE_IMAGE_BYTES};
 
 use crate::session::{env_str, floor_char_boundary, http_model, http_model_stream, Pricing};
 use anyhow::{bail, ensure, Context, Result};
@@ -84,26 +86,30 @@ impl ProviderConfig {
             None => bail!("Set YOHAKU_MODEL_NAME (plus OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_BASE_URL)."),
         };
 
+        let need_model = |var: &str, alt: Option<&str>| {
+            model_ov.clone().or_else(|| env(var)).or_else(|| alt.and_then(&env))
+                .with_context(|| format!("Set YOHAKU_MODEL_NAME or {var} (or pass --model)"))
+        };
+        let join_url = |base: Option<&str>, def: &str, suffix: &str| {
+            explicit_url.clone().unwrap_or_else(|| format!("{}/{suffix}", base.unwrap_or(def).trim_end_matches('/')))
+        };
         let (url, api_key, model) = match protocol {
-            Protocol::OpenAiResponses if raw_proto.as_deref() == Some("codex") => (explicit_url.unwrap_or_else(|| CODEX_URL.into()), String::new(), model_ov.or_else(|| env("OPENAI_MODEL")).context("Set YOHAKU_MODEL_NAME or OPENAI_MODEL (or pass --model)")?),
+            Protocol::OpenAiResponses if raw_proto.as_deref() == Some("codex") => (explicit_url.unwrap_or_else(|| CODEX_URL.into()), String::new(), need_model("OPENAI_MODEL", None)?),
             Protocol::OpenAiResponses => {
-                let (url, key) = (explicit_url.unwrap_or_else(|| format!("{}/responses", openai_base.as_deref().unwrap_or("https://api.openai.com/v1").trim_end_matches('/'))), key_ov.or(openai_key).unwrap_or_default());
+                let (url, key) = (join_url(openai_base.as_deref(), "https://api.openai.com/v1", "responses"), key_ov.or(openai_key).unwrap_or_default());
                 ensure!(!key.is_empty() || !url_has_host(&url, "api.openai.com"), "Set OPENAI_API_KEY");
-                (url, key, model_ov.or_else(|| env("OPENAI_MODEL")).context("Set YOHAKU_MODEL_NAME or OPENAI_MODEL (or pass --model)")?)
+                (url, key, need_model("OPENAI_MODEL", None)?)
             }
             Protocol::OpenAiCompat if is_gemini => {
-                let key = key_ov.or(gemini_key).unwrap_or_default();
-                let url = explicit_url
-                    .or_else(|| openai_base.as_deref().map(|b| format!("{}/chat/completions", b.trim_end_matches('/'))))
-                    .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into());
+                let (key, url) = (key_ov.or(gemini_key).unwrap_or_default(), join_url(openai_base.as_deref(), "https://generativelanguage.googleapis.com/v1beta/openai", "chat/completions"));
                 ensure!(!key.is_empty() || !url_has_host(&url, "generativelanguage.googleapis.com"), "Set GEMINI_API_KEY or GOOGLE_API_KEY");
-                (url, key, model_ov.or_else(|| env("GEMINI_MODEL")).context("Set YOHAKU_MODEL_NAME or GEMINI_MODEL (or pass --model)")?)
+                (url, key, need_model("GEMINI_MODEL", None)?)
             }
             Protocol::OpenAiCompat => {
-                let url = explicit_url.unwrap_or_else(|| format!("{}/chat/completions", openai_base.as_deref().unwrap_or("https://api.openai.com/v1").trim_end_matches('/')));
+                let url = join_url(openai_base.as_deref(), "https://api.openai.com/v1", "chat/completions");
                 let key = key_ov.or(openai_key).or_else(|| url_has_host(&url, "generativelanguage.googleapis.com").then_some(gemini_key).flatten()).unwrap_or_default();
                 ensure!(!key.is_empty() || !url_has_host(&url, "api.openai.com"), "Set OPENAI_API_KEY (or OPENAI_BASE_URL for local endpoints)");
-                (url, key, model_ov.or_else(|| env("OPENAI_MODEL")).or_else(|| env("GEMINI_MODEL")).context("Set YOHAKU_MODEL_NAME or OPENAI_MODEL (or pass --model)")?)
+                (url, key, need_model("OPENAI_MODEL", Some("GEMINI_MODEL"))?)
             }
             Protocol::Anthropic => {
                 let url = explicit_url.unwrap_or_else(|| {
@@ -112,7 +118,7 @@ impl ProviderConfig {
                 });
                 let key = key_ov.or(anthropic_key).unwrap_or_default();
                 ensure!(!key.is_empty() || !url_has_host(&url, "api.anthropic.com"), "Set ANTHROPIC_API_KEY");
-                (url, key, model_ov.or_else(|| env("ANTHROPIC_MODEL")).context("Set YOHAKU_MODEL_NAME or ANTHROPIC_MODEL (or pass --model)")?)
+                (url, key, need_model("ANTHROPIC_MODEL", None)?)
             }
         };
         let effort = env("YOHAKU_REASONING_EFFORT").as_deref().map(validate_effort).transpose()?.flatten().map(str::to_owned);
@@ -120,6 +126,8 @@ impl ProviderConfig {
         let pricing = Pricing::from_lookup(&env);
         Ok(Self { protocol, url, api_key, model, effort, context_window: parse_u64("YOHAKU_CONTEXT_WINDOW").filter(|&n| n >= 4_000), pricing })
     }
+
+    pub fn profile_key(&self) -> String { format!("{:?}|{}|{}", self.protocol, self.url, self.model) }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,8 +141,8 @@ pub struct Usage { pub input_tokens: u64, pub cache_creation_tokens: u64, pub ca
 pub struct ModelReply { pub text: String, pub tool_calls: Vec<ToolCall>, pub reasoning: Vec<Value>, pub usage: Usage, pub truncated: bool, pub incomplete: bool }
 pub struct ModelClient {
     config: ProviderConfig, http: &'static Client,
-    compat_no_cache_key: AtomicBool, compat_no_stream_options: AtomicBool,
-    responses_no_cache_key: AtomicBool, effort_fallback: AtomicU8, // 0=configured, 1=step_high, 2=disabled
+    no_cache_key: AtomicBool, compat_no_stream_options: AtomicBool,
+    effort_fallback: AtomicU8, // 0=configured, 1=step_high, 2=disabled
 }
 
 type SseAssembler = fn(BufReader<reqwest::blocking::Response>) -> Result<Value>;
@@ -203,21 +211,45 @@ fn sleep_interruptible(secs: u64, cancelled: Option<&AtomicBool>) -> bool {
     cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
+#[derive(Default)]
+struct OrderedReplyBuilder<'a> { text: Vec<&'a str>, calls: Vec<ToolCall>, reasoning: Vec<Value>, order: Vec<Value>, stage: u8, non_canonical: bool }
+impl<'a> OrderedReplyBuilder<'a> {
+    fn push_reasoning(&mut self, item: &Value) {
+        if self.stage > 0 { self.non_canonical = true; }
+        self.reasoning.push(item.clone());
+        self.order.push(json!({"k": "r", "v": item}));
+    }
+    fn push_text_group(&mut self, mut had_text: bool) {
+        if self.stage > 1 { self.non_canonical = true; }
+        self.stage = self.stage.max(1);
+        if had_text { self.order.push(json!({"k": "t"})); }
+        let _ = &mut had_text;
+    }
+    fn push_call(&mut self, id: String, name: String, arguments: Value, parse_error: Option<String>) {
+        self.stage = 2;
+        self.order.push(json!({"k": "c", "_pos": self.calls.len(), "id": id}));
+        self.calls.push(ToolCall { id, name, arguments, parse_error });
+    }
+    fn finish(mut self) -> (String, Vec<ToolCall>, Vec<Value>) {
+        if self.non_canonical && !self.reasoning.is_empty() { self.reasoning = vec![json!({"_order": self.order})]; }
+        dedup_batch_call_ids(&mut self.calls, &mut self.reasoning);
+        (self.text.join("\n"), self.calls, self.reasoning)
+    }
+}
+
 impl ModelClient {
     pub fn new(config: ProviderConfig) -> Result<Self> {
-        Ok(Self {
-            config, http: http_model(),
-            compat_no_cache_key: AtomicBool::new(false), compat_no_stream_options: AtomicBool::new(false),
-            responses_no_cache_key: AtomicBool::new(false), effort_fallback: AtomicU8::new(0),
-        })
+        Ok(Self { config, http: http_model(), no_cache_key: AtomicBool::new(false), compat_no_stream_options: AtomicBool::new(false), effort_fallback: AtomicU8::new(0) })
     }
     pub fn model_name(&self) -> &str { &self.config.model }
     pub fn config(&self) -> &ProviderConfig { &self.config }
 
+    #[cfg(test)]
     pub fn complete_with_workspace(&self, session_id: &str, system: &str, history: &[Value], workspace: Option<&Path>) -> Result<ModelReply> {
         self.complete_with_controls(session_id, system, history, workspace, None, false, None, true, None)
     }
 
+    #[cfg(test)]
     pub fn complete_with_cache(&self, session_id: &str, system: &str, history: &[Value], workspace: Option<&Path>, image_cache: Option<&mut HashMap<String, String>>) -> Result<ModelReply> {
         self.complete_with_controls(session_id, system, history, workspace, image_cache, false, None, true, None)
     }
@@ -239,32 +271,22 @@ impl ModelClient {
         let fb_mode = self.effort_fallback.load(Ordering::Relaxed);
         let base_effort = effort_override.unwrap_or(self.config.effort.as_deref());
         // Respect known disabled-effort fallback (fb_mode == 2) even when wrap-up requests an override.
-        let effort = match (base_effort, fb_mode) {
-            (_, 2) => None,
-            (Some("max" | "xhigh"), 1) => Some("high"),
-            (e, _) => e,
-        };
-        let mut reply = match self.call_once(session_id, system, &resolved, effort, fast_failover, tools_enabled, cancelled) {
-            Ok(r) => r,
-            Err(e) if effort.is_some() && e.downcast_ref::<ModelApiError>().is_some_and(|ae| ae.is_effort_param_error() || (!has_reasoning && ae.is_reasoning_error())) => {
-                let step1 = matches!(effort, Some("max" | "xhigh")).then_some("high");
-                if let Some(h) = step1 {
-                    match self.call_once(session_id, system, &resolved, Some(h), fast_failover, tools_enabled, cancelled) {
-                        Ok(ok) => { if effort_override.is_none() { self.effort_fallback.store(1, Ordering::Relaxed); } ok }
-                        Err(e2) if e2.downcast_ref::<ModelApiError>().is_some_and(|ae| ae.is_effort_param_error() || (!has_reasoning && ae.is_reasoning_error())) => {
-                            let ok = self.call_once(session_id, system, &resolved, None, fast_failover, tools_enabled, cancelled)?;
-                            self.effort_fallback.store(2, Ordering::Relaxed);
-                            ok
-                        }
-                        Err(e2) => return Err(e2),
-                    }
-                } else {
-                    let ok = self.call_once(session_id, system, &resolved, None, fast_failover, tools_enabled, cancelled)?;
-                    self.effort_fallback.store(2, Ordering::Relaxed);
-                    ok
+        let mut cur_effort = match (base_effort, fb_mode) { (_, 2) => None, (Some("max" | "xhigh"), 1) => Some("high"), (e, _) => e };
+        let is_effort_err = |e: &anyhow::Error| e.downcast_ref::<ModelApiError>().is_some_and(|ae| ae.is_effort_param_error() || (!has_reasoning && ae.is_reasoning_error()));
+        let mut stepped = 0u8;
+        let mut reply = loop {
+            match self.call_once(session_id, system, &resolved, cur_effort, fast_failover, tools_enabled, cancelled) {
+                Ok(r) => {
+                    if stepped == 1 && effort_override.is_none() { self.effort_fallback.store(1, Ordering::Relaxed); }
+                    else if stepped == 2 { self.effort_fallback.store(2, Ordering::Relaxed); }
+                    break r;
                 }
+                Err(e) if cur_effort.is_some() && is_effort_err(&e) => {
+                    if matches!(cur_effort, Some("max" | "xhigh")) { cur_effort = Some("high"); stepped = 1; }
+                    else { cur_effort = None; stepped = 2; }
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
         reply.usage.duration_ms = start.elapsed().as_millis() as u64;
         Ok(reply)
@@ -328,7 +350,7 @@ impl ModelClient {
         if tools_enabled {
             body["tools"] = json!([{"type": "function", "function": {"name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}}]);
         }
-        let sent_cache_key = !self.compat_no_cache_key.load(Ordering::Relaxed) && !url_has_host(&self.config.url, "generativelanguage.googleapis.com");
+        let sent_cache_key = !self.no_cache_key.load(Ordering::Relaxed) && !url_has_host(&self.config.url, "generativelanguage.googleapis.com");
         if sent_cache_key { body["prompt_cache_key"] = json!(conversation_id(session_id)); }
         if let Some(effort) = effort { body["reasoning_effort"] = json!(effort); }
         if let Some(max_tok) = max_output_tokens() { body["max_tokens"] = json!(max_tok); }
@@ -380,7 +402,7 @@ impl ModelClient {
         }
         dedup_batch_call_ids(&mut calls, &mut reasoning);
         ensure!(finish_reason != Some("tool_calls") || !calls.is_empty(), "empty tool_calls with finish_reason=tool_calls");
-        if retried_without_cache_key { self.compat_no_cache_key.store(true, Ordering::Relaxed); }
+        if retried_without_cache_key { self.no_cache_key.store(true, Ordering::Relaxed); }
         if retried_without_stream_opts { self.compat_no_stream_options.store(true, Ordering::Relaxed); }
         let details_cached = p["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64();
         let hit_cached = p["usage"]["prompt_cache_hit_tokens"].as_u64();
@@ -401,7 +423,7 @@ impl ModelClient {
         if tools_enabled {
             body["tools"] = json!([{"type": "function", "name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}]);
         }
-        let sent_cache_key = !self.responses_no_cache_key.load(Ordering::Relaxed);
+        let sent_cache_key = !self.no_cache_key.load(Ordering::Relaxed);
         if sent_cache_key { body["prompt_cache_key"] = json!(conversation_id(session_id)); }
         if let Some(effort) = effort { body["reasoning"] = json!({"effort": effort}); }
         let is_codex = is_codex_url(&self.config.url);
@@ -421,7 +443,7 @@ impl ModelClient {
             }
             Err(e) => return Err(e),
         };
-        if retried_no_ck { self.responses_no_cache_key.store(true, Ordering::Relaxed); }
+        if retried_no_ck { self.no_cache_key.store(true, Ordering::Relaxed); }
         let sse_inc = p["_sse_incomplete"].as_bool() == Some(true);
         let outer_status = p["status"].as_str();
         let any_unfinished_item = p["output"].as_array().into_iter().flatten()
@@ -429,43 +451,29 @@ impl ModelClient {
         let incomplete = sse_inc || outer_status.is_some_and(|s| s != "completed") || any_unfinished_item;
         let truncated = (sse_inc || outer_status == Some("incomplete"))
             && p["incomplete_details"]["reason"].as_str() == Some("max_output_tokens");
-        let (mut text, mut calls, mut reasoning) = (Vec::new(), Vec::new(), Vec::new());
-        let mut order_entries: Vec<Value> = Vec::new();
-        let (mut stage, mut non_canonical) = (0u8, false);
+        let mut b = OrderedReplyBuilder::default();
         for item in p["output"].as_array().into_iter().flatten() {
             match item["type"].as_str() {
-                Some("reasoning") => {
-                    if stage > 0 { non_canonical = true; }
-                    reasoning.push(item.clone());
-                    order_entries.push(json!({"k": "r", "v": item}));
-                }
+                Some("reasoning") => b.push_reasoning(item),
                 Some("message") => {
-                    if stage > 1 { non_canonical = true; }
-                    stage = stage.max(1);
                     let mut had_txt = false;
                     for part in item["content"].as_array().into_iter().flatten() {
-                        if let Some(t) = part["text"].as_str().or_else(|| part["refusal"].as_str()) { text.push(t); had_txt = true; }
+                        if let Some(t) = part["text"].as_str().or_else(|| part["refusal"].as_str()) { b.text.push(t); had_txt = true; }
                     }
-                    if had_txt { order_entries.push(json!({"k": "t"})); }
+                    b.push_text_group(had_txt);
                 }
                 Some("function_call") => {
-                    stage = 2;
                     let (arguments, parse_error) = parse_tool_args_checked(&item["arguments"], incomplete);
                     let id_val = if item["call_id"].as_str().is_some_and(|s| !s.is_empty()) { &item["call_id"] } else { &item["id"] };
-                    let cid = str_or_uuid(id_val);
-                    order_entries.push(json!({"k": "c", "_pos": calls.len(), "id": cid}));
-                    calls.push(ToolCall { id: cid, name: item["name"].as_str().unwrap_or("").into(), arguments, parse_error });
+                    b.push_call(str_or_uuid(id_val), item["name"].as_str().unwrap_or("").into(), arguments, parse_error);
                 }
                 _ => {}
             }
         }
-        if non_canonical && !reasoning.is_empty() {
-            reasoning = vec![json!({"_order": order_entries})];
-        }
-        dedup_batch_call_ids(&mut calls, &mut reasoning);
+        let (text, calls, reasoning) = b.finish();
         let cached_opt = p["usage"]["input_tokens_details"]["cached_tokens"].as_u64();
         Ok(ModelReply {
-            text: text.join("\n"), tool_calls: calls, reasoning,
+            text, tool_calls: calls, reasoning,
             usage: Usage {
                 input_tokens: p["usage"]["input_tokens"].as_u64().unwrap_or(0),
                 cache_creation_tokens: p["usage"]["input_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0),
@@ -517,34 +525,19 @@ impl ModelClient {
         }
         if let Some(b) = budget { body["thinking"] = json!({"type": "enabled", "budget_tokens": b}); }
         let p = self.post(session_id, &body, true, None, fast_failover, cancelled)?;
-        let (mut text, mut calls, mut reasoning) = (Vec::new(), Vec::new(), Vec::new());
-        let mut order_entries: Vec<Value> = Vec::new();
-        let (mut stage, mut non_canonical) = (0u8, false);
+        let mut b = OrderedReplyBuilder::default();
         for block in p["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {
-                Some("thinking" | "redacted_thinking") => {
-                    if stage > 0 { non_canonical = true; }
-                    reasoning.push(block.clone());
-                    order_entries.push(json!({"k": "r", "v": block}));
-                }
+                Some("thinking" | "redacted_thinking") => b.push_reasoning(block),
                 Some("text") => {
-                    if stage > 1 { non_canonical = true; }
-                    stage = stage.max(1);
-                    if let Some(t) = block["text"].as_str() { text.push(t); if !t.is_empty() { order_entries.push(json!({"k": "t"})); } }
+                    let had = block["text"].as_str().map(|t| { b.text.push(t); !t.is_empty() }).unwrap_or(false);
+                    b.push_text_group(had);
                 }
-                Some("tool_use") => {
-                    stage = 2;
-                    let cid = str_or_uuid(&block["id"]);
-                    order_entries.push(json!({"k": "c", "_pos": calls.len(), "id": cid}));
-                    calls.push(ToolCall { id: cid, name: block["name"].as_str().unwrap_or("").into(), arguments: block["input"].clone(), parse_error: None });
-                }
+                Some("tool_use") => b.push_call(str_or_uuid(&block["id"]), block["name"].as_str().unwrap_or("").into(), block["input"].clone(), None),
                 _ => {}
             }
         }
-        if non_canonical && !reasoning.is_empty() {
-            reasoning = vec![json!({"_order": order_entries})];
-        }
-        dedup_batch_call_ids(&mut calls, &mut reasoning);
+        let (text, calls, reasoning) = b.finish();
         let cache_read_opt = p["usage"]["cache_read_input_tokens"].as_u64();
         let (input, cache_create, cached) = (
             p["usage"]["input_tokens"].as_u64().unwrap_or(0),
@@ -555,7 +548,7 @@ impl ModelClient {
         let truncated = stop == Some("max_tokens");
         let incomplete = truncated || stop.is_some_and(|s| !matches!(s, "end_turn" | "tool_use" | "stop_sequence"));
         Ok(ModelReply {
-            text: text.join("\n"), tool_calls: calls, reasoning,
+            text, tool_calls: calls, reasoning,
             usage: Usage {
                 input_tokens: input.saturating_add(cache_create).saturating_add(cached),
                 cache_creation_tokens: cache_create, cached_tokens: cached,

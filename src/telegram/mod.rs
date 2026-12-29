@@ -2,9 +2,9 @@ mod api;
 #[cfg(test)]
 mod tests;
 
-pub use api::{answer_callback_query, deliver_proactive, edit_message_text, markdown_to_telegram_html, png_has_transparency, send_inline_keyboard, send_proactive_text, send_reaction, start_typing};
+pub use api::{answer_callback_query, deliver_proactive, edit_message_text, markdown_to_telegram_html, png_has_transparency, send_inline_keyboard, send_proactive_text, send_reaction, start_typing, verify_telegram_token};
 
-use crate::{chrome_cdp, daemon::{self, Request, Shared}, events::{Event, Origin}, handoff, memory, model, schedule, secrets, session::{self, env_str, floor_char_boundary, http_client, now_ms, sanitize_session_id, str_array, write_atomic, write_json, SessionPaths}};
+use crate::{chrome_cdp, daemon::{self, Request, Shared}, handoff, memory, model, schedule, secrets, session::{self, env_str, floor_char_boundary, http_client, now_ms, sanitize_session_id, str_array, write_atomic, write_json, SessionPaths}, setup};
 use anyhow::{bail, Context, Result};
 use api::{send_files_api, send_text_api, tg_json_api};
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,6 @@ struct PersistedTelegram { #[serde(default)] owner_id: Option<String>, #[serde(d
 pub struct TelegramBot {
     token: String, api_base: String, state_dir: PathBuf, providers_dir: PathBuf, shared: Arc<Shared>,
     owner_id: Mutex<Option<String>>, active_session: Mutex<String>,
-    model_override: Mutex<Option<String>>, model_profile: Mutex<Option<String>>,
     session_queues: Mutex<HashMap<String, mpsc::Sender<Value>>>,
 }
 
@@ -34,19 +33,21 @@ impl TelegramBot {
         shared.set_telegram_auth(api_base.clone(), token.clone());
         let providers_dir = shared.providers_dir.clone();
         let model_profile = saved.model_profile.or_else(|| model::active_profile_in(&providers_dir, saved.model_override.as_deref()));
-        shared.set_telegram_model_state(saved.model_override.clone(), model_profile.clone());
+        shared.set_telegram_model_state(saved.model_override, model_profile);
         Ok(Self {
             token, api_base, state_dir, providers_dir, shared, owner_id: Mutex::new(owner_id.or(saved.owner_id)),
             active_session: Mutex::new(env_str("YOHAKU_TELEGRAM_SESSION").or(saved.active_session).unwrap_or_else(|| "telegram".into())),
-            model_override: Mutex::new(saved.model_override), model_profile: Mutex::new(model_profile), session_queues: Mutex::new(HashMap::new()),
+            session_queues: Mutex::new(HashMap::new()),
         })
     }
 
-    fn persist_state(&self) -> Result<()> {
-        let data = PersistedTelegram { owner_id: self.owner_id.lock().unwrap().clone(), active_session: Some(self.active_session.lock().unwrap().clone()), model_override: self.model_override.lock().unwrap().clone(), model_profile: self.model_profile.lock().unwrap().clone() };
+    fn persist_state_with(&self, model_override: Option<String>, model_profile: Option<String>) -> Result<()> {
+        let data = PersistedTelegram { owner_id: self.owner_id.lock().unwrap().clone(), active_session: Some(self.active_session.lock().unwrap().clone()), model_override, model_profile };
         fs::create_dir_all(&self.state_dir)?;
         write_json(&self.state_dir.join("telegram.json"), &data, true)
     }
+
+    fn persist_state(&self) -> Result<()> { self.shared.with_telegram_model_state(|ov, prof| self.persist_state_with(ov.clone(), prof.clone())) }
 
     fn send_text(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> { send_text_api(&self.api_base, &self.token, chat_id, text, reply_to) }
 
@@ -74,7 +75,7 @@ impl TelegramBot {
             Ok((session, question, choice, chat_id, msg_id)) => {
                 let _ = answer_callback_query(&bot.api_base, &bot.token, &cb_id, &format!("Selected: {choice}"));
                 let _ = edit_message_text(&bot.api_base, &bot.token, chat_id, msg_id, &format!("{question}\n\n✓ {choice}"));
-                bot.shared.wake_session(&session, Event::new(Origin::Internal, format!("handoff-ask:{ask_id}"), format!("[Decision answered (id={ask_id})] Question: {question}\nChoice: {choice}"), Vec::new()), format!("Decision ({ask_id})"));
+                bot.shared.wake_ask_answer(&session, &ask_id, &question, &choice);
             }
             Err(reason) => { let _ = answer_callback_query(&bot.api_base, &bot.token, &cb_id, &reason); }
         });
@@ -160,8 +161,8 @@ impl TelegramBot {
         let result = (|| -> Result<()> {
             let (prompt, images) = self.prepare_prompt(session, msg_id, msg, attachment)?;
             if prompt.is_empty() { return Ok(()); }
-            let (model, prof) = (self.model_override.lock().unwrap().clone(), self.model_profile.lock().unwrap().clone());
-            if let Some(p) = prof.as_deref().filter(|p| !model::has_saved_profile(&self.providers_dir, p)) {
+            let (model, prof) = self.shared.telegram_model_state();
+            if let Some(p) = setup::missing_profile(&self.providers_dir, prof.as_deref()) {
                 let _ = self.send_text(chat_id, &format!("Profile '{p}' was removed. Use /model default or /model <profile> to switch."), msg_id);
                 return Ok(());
             }
@@ -184,30 +185,30 @@ impl TelegramBot {
             "model" => {
                 let fmt_cfg = |c: &model::ProviderConfig| format!("`{}` (`{:?}`, effort: `{}`)", c.model, c.protocol, c.effort.as_deref().unwrap_or("default"));
                 if arg.is_empty() || arg.eq_ignore_ascii_case("list") || arg.eq_ignore_ascii_case("ls") {
-                    let (cur_ov, cur_prof) = (self.model_override.lock().unwrap().clone(), self.model_profile.lock().unwrap().clone());
+                    let (cur_ov, cur_prof) = self.shared.telegram_model_state();
                     let profiles = model::summarize_provider_profiles(&self.providers_dir);
                     let list = if profiles.is_empty() { String::new() } else { format!("\nProviders:\n{}", profiles.iter().map(|(n, d)| format!("- `{n}` ({d})")).collect::<Vec<_>>().join("\n")) };
-                    if let Some(p) = cur_prof.as_deref().filter(|p| !model::has_saved_profile(&self.providers_dir, p)) {
+                    if let Some(p) = setup::missing_profile(&self.providers_dir, cur_prof.as_deref()) {
                         format!("Model: profile `{p}` was removed.{list}\nUse `/model default` or `/model <profile>` to switch.")
                     } else {
                         let resolved = cur_ov.as_deref().and_then(|s| self.shared.provider.resolve_override_in(s, &self.providers_dir, env_str).ok());
                         format!("Model: {}{list}\nUse `/model <profile|model> [effort]`, `/model @<effort>`, or `/model default`.", fmt_cfg(resolved.as_ref().unwrap_or(&self.shared.provider)))
                     }
                 } else {
-                    let (changed, reply) = {
-                        let (mut ov, mut prof) = (self.model_override.lock().unwrap(), self.model_profile.lock().unwrap());
-                        if arg.trim().starts_with('@') && prof.as_deref().is_some_and(|p| !model::has_saved_profile(&self.providers_dir, p)) {
-                            (None, format!("Profile '{}' was removed. Use /model default or /model <profile> to switch.", prof.as_deref().unwrap_or("")))
+                    self.shared.with_telegram_model_state(|ov, prof| {
+                        if let Some(p) = arg.trim().starts_with('@').then(|| setup::missing_profile(&self.providers_dir, prof.as_deref())).flatten() {
+                            format!("Profile '{p}' was removed. Use /model default or /model <profile> to switch.")
                         } else {
-                            match model::switch_model_override(&self.shared.provider, &mut ov, arg, &self.providers_dir, env_str) {
-                                Ok(None) => { *prof = None; (Some((None, None)), format!("Reset model to `{}`.", self.shared.provider.model)) }
-                                Ok(Some(c)) => { *prof = model::active_profile_in(&self.providers_dir, ov.as_deref()); (Some((ov.clone(), prof.clone())), format!("Switched to {}.", fmt_cfg(&c))) }
-                                Err(e) => (None, format!("Model error: {e:#}")),
+                            match model::switch_model_override(&self.shared.provider, ov, arg, &self.providers_dir, env_str) {
+                                Ok(opt) => {
+                                    *prof = opt.as_ref().and_then(|_| model::active_profile_in(&self.providers_dir, ov.as_deref()));
+                                    let _ = self.persist_state_with(ov.clone(), prof.clone());
+                                    opt.map_or_else(|| format!("Reset model to `{}`.", self.shared.provider.model), |c| format!("Switched to {}.", fmt_cfg(&c)))
+                                }
+                                Err(e) => format!("Model error: {e:#}"),
                             }
                         }
-                    };
-                    if let Some((new_ov, new_prof)) = changed { self.shared.set_telegram_model_state(new_ov, new_prof); let _ = self.persist_state(); }
-                    reply
+                    })
                 }
             }
             "sessions" => session::list_sessions(&self.shared.state_dir).map_or_else(|e| format!("Error: {e:#}"), |sessions| {
@@ -238,18 +239,15 @@ impl TelegramBot {
                 if mode != "browser" && !(mode == "secret" && target.is_some()) { "Usage: `/handoff secret <name>` or `/handoff browser`".into() } else {
                     let label = match (mode, target) { ("secret", Some(n)) => format!("One-time secret drop for `YOHAKU_SECRET_{}`", n.to_ascii_uppercase()), _ => "One-time live browser login".into() };
                     let hook = self.shared.handoff_done_hook(Some(&active), mode, target);
-                    match self.shared.handoff_hub.register(mode, target, None, 300, hook.clone()) {
-                        Ok(Some((url, _))) => format!("{label} (expires in 5 min, burns after 1 use):\n{url}"),
-                        Ok(None) => match handoff::start(&self.state_dir, mode, target, None, 300, false) {
-                            Ok(s) => {
-                                let url = s.url.clone();
-                                thread::spawn(move || { let out = s.wait(); if out != "expired" { if let Some(cb) = hook { cb(&out); } } });
-                                format!("{label} (expires in 5 min, burns after 1 use):\n{url}")
-                            }
-                            Err(e) => format!("Handoff failed: {e:#}"),
-                        },
-                        Err(e) => format!("Handoff failed: {e:#}"),
-                    }
+                    let url_res: Result<String> = (|| match self.shared.handoff_hub.register(mode, target, None, 300, hook.clone())? {
+                        Some((url, _)) => Ok(url),
+                        None => handoff::start(&self.state_dir, mode, target, None, 300, false).map(|s| {
+                            let url = s.url.clone();
+                            thread::spawn(move || { let out = s.wait(); if out != "expired" { if let Some(cb) = hook { cb(&out); } } });
+                            url
+                        }),
+                    })();
+                    url_res.map_or_else(|e| format!("Handoff failed: {e:#}"), |url| format!("{label} (expires in 5 min, burns after 1 use):\n{url}"))
                 }
             }
             "reset" => { let _ = daemon::dispatch(Request::Reset { session: active.clone() }, &self.shared); format!("Reset session `{active}`.") }

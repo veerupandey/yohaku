@@ -2,7 +2,7 @@
 
 ## 0.6.3
 
-Beat-#1 Execution, Wire, & Mathematical Upgrade — persistent/async `bash` sessions, runtime-aware lean headless prompt, strict WHATWG incremental SSE & canonical `_order` replay, exact zero-latency AC holdback, middle-first `EC-SDM+`, Anthropic-safe reasoning preservation, scoped signal cleanup, and legacy cleanup (`9,231` total / `8,588` non-blank pure Rust prod LOC across all 26 production modules; `127` Rust tests + Playwright E2E, `0` new dependencies, `100%` uncaged).
+Beat-#1 Execution, Wire, & Mathematical Upgrade — persistent/async `bash` sessions, runtime-aware lean headless prompt, strict WHATWG incremental SSE & canonical `_order` replay, exact zero-latency AC holdback, middle-first `EC-SDM+`, Anthropic-safe reasoning preservation, scoped signal cleanup, and whole-repo lossless LOC compression (`8,908` total / `8,254` non-blank pure Rust prod LOC across all 26 production modules; `127` Rust tests + Playwright E2E, `0` new dependencies, `100%` uncaged).
 
 - **Persistent/Async `bash` Sessions, Terminal Quotient (`\pi_tty`), & Middle-First `EC-SDM+` (`src/bash.rs`, `src/diag.rs`, `src/secrets.rs`, `src/main.rs`)**:
   - Extended the single uncaged `bash` tool with optional persistent shell sessions (`session`, `stdin`, `wait_ms`, `until`, `kill`, `max_output_bytes`, `pipefail`) via `SessionPool` / `PersistentSession`: `op_lock` transaction serialization, pre-lock `terminate_only()` on `kill`, `Arc::ptr_eq` map removal, `finish_drain()` metadata & log-cap accounting, Unix `O_NONBLOCK` checked poll + Windows threaded cancellable/deadline-bounded stdin writes, and strict `validate_session_name`.

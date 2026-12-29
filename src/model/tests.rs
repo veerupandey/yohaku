@@ -913,7 +913,7 @@ fn anthropic_accounts_for_cache_creation_input_tokens_and_write_pricing() {
     assert!((pricing.asymmetry_alpha(true) - 12.5).abs() < 1e-9);
 
     let mut m = Meter::default();
-    m.record_model_call_full(reply.usage.input_tokens, reply.usage.cache_creation_tokens, reply.usage.cached_tokens, reply.usage.output_tokens, 100, Some(&pricing));
+    m.record_model_call_for_protocol(reply.usage.input_tokens, reply.usage.cache_creation_tokens, reply.usage.cached_tokens, reply.usage.output_tokens, 100, Some(&pricing), true);
     // Expected: (1000*3.0 + 40000*3.75 + 60000*0.30 + 500*15.0) / 1e6 = 0.1785
     assert!((m.estimated_cost_usd - 0.1785).abs() < 1e-9, "got {}", m.estimated_cost_usd);
     assert_eq!(m.cache_write_tokens, 40_000);

@@ -79,15 +79,19 @@ impl Default for DiagBasis {
 }
 
 impl DiagBasis {
+    fn flush_cur_line(&mut self, end: u64) {
+        let mut line = std::mem::take(&mut self.cur_line);
+        self.process_line(&line, self.line_start, end);
+        line.clear();
+        self.cur_line = line;
+    }
+
     pub fn push_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
             if b == b'\n' {
-                let mut line = std::mem::take(&mut self.cur_line);
                 let end = self.byte_pos + 1;
-                self.process_line(&line, self.line_start, end);
-                line.clear();
-                self.cur_line = line;
-                self.byte_pos = end; self.line_start = self.byte_pos;
+                self.flush_cur_line(end);
+                self.byte_pos = end; self.line_start = end;
             } else {
                 if self.cur_line.len() < MAX_LINE_BYTES * 2 { self.cur_line.push(b); }
                 self.byte_pos += 1;
@@ -96,12 +100,7 @@ impl DiagBasis {
     }
 
     pub fn finish(&mut self) {
-        if !self.cur_line.is_empty() {
-            let mut line = std::mem::take(&mut self.cur_line);
-            self.process_line(&line, self.line_start, self.byte_pos);
-            line.clear();
-            self.cur_line = line;
-        }
+        if !self.cur_line.is_empty() { self.flush_cur_line(self.byte_pos); }
         self.flush_open_block();
     }
 
@@ -149,14 +148,6 @@ impl DiagBasis {
     }
 
     fn process_line(&mut self, raw: &[u8], offset: u64, line_end: u64) {
-        if raw.is_empty() {
-            if let Some(blk) = self.open_block.as_mut() {
-                if blk.quiet_gap < 5 && blk.text.len() < MAX_BLOCK_BYTES {
-                    blk.text.push('\n'); blk.quiet_gap += 1; blk.end_offset = line_end;
-                } else { self.flush_open_block(); }
-            }
-            return;
-        }
         if raw.contains(&0) { return; }
         // Clean ANSI CSI/OSC & bare-CR before binary detection and diagnostic scoring so colored output matches cleanly.
         let text = String::from_utf8_lossy(raw);
@@ -166,7 +157,7 @@ impl DiagBasis {
         let trimmed = cleaned.trim_end_matches('\r');
         let line = &trimmed[..floor_char_boundary(trimmed, MAX_LINE_BYTES)];
         let (w, is_fail) = self.score_line(line);
-        let hits = w[0] > 0 || w[1] > 0 || w[2] > 0 || w[3] > 0 || w[4] > 0 || w[5] > 0 || w[7] > 0 || w[6] >= 12_000;
+        let hits = is_fail || w[1] > 0 || w[5] > 0 || w[7] > 0 || w[6] >= 12_000;
         if hits {
             if let Some(blk) = self.open_block.as_mut() {
                 if blk.text.len() + 1 + line.len() <= MAX_BLOCK_BYTES {
@@ -300,11 +291,6 @@ fn has_source_loc(s: &str) -> bool {
     })
 }
 
-/// Exact unpacked Max-Plus stdout/stderr subset convolution conditioned on exit status.
-pub fn merge_diagnostics(out: &DiagBasis, err: &DiagBasis, exit_code: i32, timed_out: bool, cancelled: bool, budget_bytes: usize) -> String {
-    merge_inner(out, err, exit_code, timed_out, cancelled, budget_bytes)
-}
-
 /// Middle-range-conditioned exact Max-Plus convolution: selects directly from blocks overlapping
 /// omitted byte intervals `[lo, hi)` so visible head/tail blocks never evict hidden middle errors.
 #[allow(clippy::too_many_arguments)]
@@ -382,7 +368,7 @@ mod tests {
         out.push_bytes(b"error[E0308]: mismatched types\n  --> src/parser.rs:184:12\n   | expected u64, found &str\n");
         for _ in 0..30_000 { out.push_bytes(filler); }
         out.finish();
-        let merged = merge_diagnostics(&out, &err, 1, false, false, 12_288);
+        let merged = merge_inner(&out, &err, 1, false, false, 12_288);
         assert!(merged.contains("error[E0308]") && merged.contains("src/parser.rs:184:12"));
 
         // ANSI-colored failures, pytest E-assert diffs, and middle-first selection (head error must NOT evict middle error):
@@ -413,7 +399,7 @@ mod tests {
         let mut d4 = DiagBasis::default();
         d4.push_bytes(b"Traceback (most recent call last):\n\n  File \"app.py\", line 9, in run\nAssertionError: mismatch\n");
         d4.finish();
-        let m_all = merge_diagnostics(&d4, &DiagBasis::default(), 1, false, false, 4096);
+        let m_all = merge_inner(&d4, &DiagBasis::default(), 1, false, false, 4096);
         assert!(m_all.contains("Traceback (most recent call last):\n\n  File \"app.py\"") && m_all.contains("AssertionError: mismatch"));
         let m_none = merge_diagnostics_for_ranges(&d4, &DiagBasis::default(), 1, false, false, 4096, (500, 1000), (0, 0));
         assert!(m_none.is_empty(), "range filter must exclude blocks outside omitted middle");

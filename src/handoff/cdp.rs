@@ -7,22 +7,29 @@ use tungstenite::{connect, Message};
 
 const SELECT_GUARD_JS: &str = "(()=>{if(window.__yhSelGuard)return;window.__yhSelGuard=1;const isSel=e=>e.target&&e.target.closest&&e.target.closest('select:not([multiple])');document.addEventListener('mousedown',e=>{const s=isSel(e);if(s&&s.size<=1)e.preventDefault();},true);document.addEventListener('keydown',e=>{const s=isSel(e);if(s&&s.size<=1&&[' ','ArrowDown','ArrowUp','Enter'].includes(e.key))e.preventDefault();},true);})();";
 
+type CdpWs = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
+
 pub(super) struct CdpTab {
     http_base: String,
     target_id: String,
-    ws: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+    ws: CdpWs,
     seq: u64,
     last_alert: Option<(Instant, String)>,
 }
 
 impl CdpTab {
     fn list_pages(base: &str) -> Result<Vec<Value>> {
-        let pages: Vec<Value> = http_fast().get(format!("{base}/json/list")).send().context("query Chrome CDP /json/list")?.json()?;
-        Ok(pages.into_iter().filter(|p| p["type"].as_str() == Some("page") && p["webSocketDebuggerUrl"].is_string()).collect())
+        Ok(crate::chrome_cdp::list_cdp_pages(base)?.into_iter().filter(|p| p["webSocketDebuggerUrl"].is_string()).collect())
+    }
+
+    fn open_ws(page: &Value, ctx: &'static str) -> Result<CdpWs> {
+        let (mut ws, _) = connect(page["webSocketDebuggerUrl"].as_str().context("missing webSocketDebuggerUrl")?).context(ctx)?;
+        if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_mut() { let _ = s.set_read_timeout(Some(Duration::from_secs(4))); }
+        Ok(ws)
     }
 
     pub(super) fn connect(http_base: &str, filter: Option<&str>) -> Result<Self> {
-        let (base, pages) = (http_base.trim_end_matches('/'), Self::list_pages(http_base.trim_end_matches('/'))?);
+        let (base, pages) = (http_base.trim_end_matches('/'), Self::list_pages(http_base)?);
         let q = filter.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
         let page = match q.as_deref() {
             Some(f) => pages.iter().find(|p| p["id"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(f)) || p["url"].as_str().is_some_and(|s| s.to_ascii_lowercase().contains(f)) || p["title"].as_str().is_some_and(|s| s.to_ascii_lowercase().contains(f)))
@@ -31,8 +38,7 @@ impl CdpTab {
         };
         let target_id = page["id"].as_str().unwrap_or("").to_owned();
         if !target_id.is_empty() { let _ = http_fast().get(format!("{base}/json/activate/{target_id}")).send(); }
-        let (mut ws, _) = connect(page["webSocketDebuggerUrl"].as_str().context("missing webSocketDebuggerUrl")?).context("connect CDP WebSocket")?;
-        if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_mut() { let _ = s.set_read_timeout(Some(Duration::from_secs(4))); }
+        let ws = Self::open_ws(page, "connect CDP WebSocket")?;
         let mut tab = Self { http_base: base.to_owned(), target_id, ws, seq: 0, last_alert: None };
         tab.init_session()?;
         Ok(tab)
@@ -51,16 +57,11 @@ impl CdpTab {
     }
 
     fn reconnect_same_target(&mut self) -> Result<()> {
-        let base = self.http_base.clone();
-        let tid = self.target_id.clone();
-        let pages = Self::list_pages(&base)?;
-        let page = pages.iter().find(|p| p["id"].as_str() == Some(tid.as_str()))
-            .with_context(|| format!("CDP tab '{tid}' is no longer open; select a tab explicitly before retrying"))?;
-        let (mut ws, _) = connect(page["webSocketDebuggerUrl"].as_str().context("missing webSocketDebuggerUrl")?).context("reconnect CDP WebSocket")?;
-        if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_mut() { let _ = s.set_read_timeout(Some(Duration::from_secs(4))); }
-        self.ws = ws;
-        self.init_session()?;
-        Ok(())
+        let pages = Self::list_pages(&self.http_base)?;
+        let page = pages.iter().find(|p| p["id"].as_str() == Some(self.target_id.as_str()))
+            .with_context(|| format!("CDP tab '{}' is no longer open; select a tab explicitly before retrying", self.target_id))?;
+        self.ws = Self::open_ws(page, "reconnect CDP WebSocket")?;
+        self.init_session()
     }
     pub(super) fn target_id(&self) -> &str { &self.target_id }
     pub(super) fn connect_tab(&mut self, filter: Option<&str>) -> Result<()> { *self = Self::connect(&self.http_base, filter)?; Ok(()) }
@@ -115,24 +116,25 @@ impl CdpTab {
         })
     }
 
+    fn eval_value(&mut self, expr: &str, label: &str) -> Result<Value> {
+        let val = self.call("Runtime.evaluate", &json!({"expression": expr, "returnByValue": true}))?;
+        if !val["exceptionDetails"].is_null() { bail!("CDP {label} exception: {}", val["exceptionDetails"]); }
+        Ok(val.pointer("/result/value").cloned().unwrap_or(Value::Null))
+    }
+
     fn hit_select(&mut self, x: f64, y: f64) -> Result<Option<Value>> {
         if !x.is_finite() || !y.is_finite() { bail!("invalid pointer coordinates"); }
-        let expr = format!(
+        let sel = self.eval_value(&format!(
             "((x,y)=>{{let d=document,el=null;for(let i=0;i<6;i++){{el=d.elementFromPoint(x,y);if(!el)return null;while(el.shadowRoot){{const n=el.shadowRoot.elementFromPoint(x,y);if(!n||n===el)break;el=n;}}if(el.tagName==='IFRAME'){{let cd=null;try{{cd=el.contentDocument;}}catch{{}}if(cd){{const r=el.getBoundingClientRect();x-=r.left;y-=r.top;d=cd;continue;}}}}break;}}const s=el&&el.closest?el.closest('select'):null;if(!s||s.disabled||s.multiple||s.size>1)return null;window.__yhSel=s;return {{selected:s.selectedIndex,options:Array.from(s.options).map((o,i)=>({{i,l:o.text.trim(),d:!!o.disabled}}))}};}})({x},{y})"
-        );
-        let val = self.call("Runtime.evaluate", &json!({"expression": expr, "returnByValue": true}))?;
-        if !val["exceptionDetails"].is_null() { bail!("CDP select hit-test exception: {}", val["exceptionDetails"]); }
-        let sel = val.pointer("/result/value").cloned().unwrap_or(Value::Null);
+        ), "select hit-test")?;
         Ok(sel.get("options").and_then(Value::as_array).is_some().then_some(sel))
     }
 
     fn apply_select(&mut self, idx: i64) -> Result<()> {
-        let expr = format!(
+        let val = self.eval_value(&format!(
             "((i)=>{{const s=window.__yhSel;if(!s||i<0||i>=s.options.length||s.options[i].disabled)return false;const d=Object.getOwnPropertyDescriptor(s.ownerDocument.defaultView.HTMLSelectElement.prototype,'value');if(d&&d.set)d.set.call(s,s.options[i].value);s.selectedIndex=i;s.dispatchEvent(new Event('input',{{bubbles:true,composed:true}}));s.dispatchEvent(new Event('change',{{bubbles:true,composed:true}}));s.blur();return true;}})({idx})"
-        );
-        let val = self.call("Runtime.evaluate", &json!({"expression": expr, "returnByValue": true}))?;
-        if !val["exceptionDetails"].is_null() { bail!("CDP select exception: {}", val["exceptionDetails"]); }
-        if val.pointer("/result/value").and_then(Value::as_bool) != Some(true) { bail!("select option {idx} could not be applied"); }
+        ), "select")?;
+        if val.as_bool() != Some(true) { bail!("select option {idx} could not be applied"); }
         Ok(())
     }
 

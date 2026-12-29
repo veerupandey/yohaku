@@ -3,7 +3,9 @@ mod history;
 #[cfg(test)]
 mod tests;
 
-pub use history::{record_observation, repair_orphaned_tool_calls, repair_orphaned_tool_calls_with_runs};
+pub use history::{record_observation, repair_orphaned_tool_calls};
+#[cfg(test)]
+pub use history::repair_orphaned_tool_calls_with_runs;
 
 use crate::{bash, chrome_cdp, control::{RouteMode, RoutePolicy, RouterEngine, Tier}, diag, events, memory, model::{self, ModelApiError, ModelClient, ModelReply, Protocol, ToolCall}, prompt, secrets, session::{self, Meter, SessionPaths}};
 use anyhow::{bail, Result};
@@ -44,6 +46,21 @@ impl Default for AgentOptions {
             profile_key: None, provider_epoch_suffix: None, failover_specs: Vec::new(), providers_dir: None, admission_gen: None,
             daemon_active: false,
         }
+    }
+}
+
+impl AgentOptions {
+    pub fn apply_selected_route(&mut self, base: &model::ProviderConfig, paths: &SessionPaths, providers_dir: &std::path::Path) -> Result<(model::ProviderConfig, Option<crate::control::RouteDecision>)> {
+        let sel = crate::control::select_turn_provider(base, paths, providers_dir, None, &self.route_policy, self.max_rounds);
+        if let Some(reason) = sel.unavailable_reason { bail!("{reason}"); }
+        self.active_tier = sel.active_tier;
+        self.active_spec = sel.active_spec;
+        self.profile_key = sel.profile_key;
+        self.failover_specs = sel.failover_specs;
+        self.admission_gen = sel.admission_gen;
+        self.providers_dir = Some(providers_dir.to_path_buf());
+        self.provider_epoch_suffix = sel.provider_epoch_suffix;
+        Ok((sel.provider, sel.decision))
     }
 }
 
@@ -146,10 +163,7 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
     let (recovered_obs, recovered_obs_paths) = if prior_tr.is_some() && !prior_calls.is_empty() { drain_observations(paths, prior_tr, &prior_calls, &[]) } else { (Vec::new(), Vec::new()) };
     history.extend(recovered_obs);
     let max_rounds = options.max_rounds.max(1);
-    let mut user_msg = json!({"role": "user", "content": match corrupt_note { Some(n) => format!("{n}{user_text}"), None => user_text.to_owned() }});
-    if !images.is_empty() { user_msg["images"] = json!(images); }
-    if !options.ack_items.is_empty() { user_msg["event_ids"] = json!(options.ack_items.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>()); }
-    history.push(user_msg);
+    history.push(make_user_msg(match corrupt_note { Some(n) => format!("{n}{user_text}"), None => user_text.to_owned() }, images, &options.ack_items));
     memory::redact_history_with_redactor(&mut history, &turn_redactor);
     paths.save_history(&history)?;
     for p in recovered_obs_paths { let _ = fs::remove_file(p); }
@@ -205,13 +219,17 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
         let retry_note = pending_retry_note.take();
         let initial_hint = retry_note.as_deref().or_else(|| (max_rounds == 1 && round == 0).then_some("[harness] Last tool round (1/1). Complete essential actions now; a text-only reply follows if you use tools."));
         state.edit_reverted_this_round = false;
+        let fail_turn = |msg: &str| -> anyhow::Error {
+            write_turn_state(paths, &conv_id, &turn_id, "failed", round_no, &[], &[], &[]);
+            anyhow::anyhow!("{msg}")
+        };
         let reply = match call_with_recovery(model, paths, &conv_id, &sys, &mut ctx_window, options.route_policy.mode, &redactor, &mut state, initial_hint, None, true, cancelled, &mut on_event) {
             Ok(r) => r,
             Err(_) if cancelled.load(Ordering::Relaxed) => return Ok(finish_cancelled(paths, &conv_id, &turn_id, round_no, state.meter)),
             Err(err) => { write_turn_state(paths, &conv_id, &turn_id, "failed", round_no, &[], &[], &[]); return Err(err); }
         };
         let active_cfg = state.model(model).config().clone();
-        state.meter.record_model_call_for_protocol(reply.usage.input_tokens, reply.usage.cache_creation_tokens, reply.usage.cached_tokens, reply.usage.output_tokens, reply.usage.duration_ms, Some(&active_cfg.pricing), active_cfg.protocol == Protocol::Anthropic);
+        record_usage(&mut state.meter, &reply.usage, &active_cfg);
         let last_cache_pct = (reply.usage.input_tokens > 0 && reply.usage.cache_reported)
             .then(|| ((reply.usage.cached_tokens.saturating_mul(100)) / reply.usage.input_tokens).min(100) as u8);
         state.router.observe_model_usage(reply.usage.input_tokens, reply.usage.cached_tokens);
@@ -226,17 +244,9 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
                 w.record_agent(&reply, reason_txt.as_deref(), &redactor.redact_str(&reply.text), None, &redactor, &state.meter);
                 if reply.truncated && no_tool_retries < 3 { w.push_user(note, &state.meter); }
             }
-            if !reply.truncated {
-                write_turn_state(paths, &conv_id, &turn_id, "failed", round_no, &[], &[], &[]);
-                bail!("model response was incomplete (content_filter/refusal); refused to execute partial tool calls");
-            }
-            if no_tool_retries < 3 {
-                no_tool_retries += 1;
-                pending_retry_note = Some(note.to_owned());
-                continue;
-            }
-            write_turn_state(paths, &conv_id, &turn_id, "failed", round_no, &[], &[], &[]);
-            bail!("model tool call remained truncated after 3 retries");
+            if !reply.truncated { return Err(fail_turn("model response was incomplete (content_filter/refusal); refused to execute partial tool calls")); }
+            if no_tool_retries < 3 { no_tool_retries += 1; pending_retry_note = Some(note.to_owned()); continue; }
+            return Err(fail_turn("model tool call remained truncated after 3 retries"));
         }
 
         if reply.tool_calls.is_empty() {
@@ -250,23 +260,20 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
                     no_tool_retries += 1;
                     // Only persist partial assistant text when non-empty (and never on Anthropic with thinking enabled where missing thinking block causes 400).
                     if !redacted.is_empty() && active_cfg.protocol != Protocol::Anthropic {
-                        let asst = json!({"role": "assistant", "content": redacted});
-                        let usr = json!({"role": "user", "content": "[truncated: max_tokens]"});
-                        state.history.push(asst.clone()); state.last_good.push(asst);
-                        state.history.push(usr.clone()); state.last_good.push(usr);
+                        for m in [json!({"role": "assistant", "content": redacted}), json!({"role": "user", "content": "[truncated: max_tokens]"})] {
+                            state.history.push(m.clone()); state.last_good.push(m);
+                        }
                         paths.save_history(&state.history)?;
                     } else {
                         pending_retry_note = Some("[harness] [truncated: max_tokens] Continue concisely or run a bash command.".into());
                     }
                     continue;
                 }
-                write_turn_state(paths, &conv_id, &turn_id, "failed", round_no, &[], &[], &[]);
-                bail!("model output remained truncated after 3 retries");
+                return Err(fail_turn("model output remained truncated after 3 retries"));
             }
             if reply.incomplete {
                 if let Some(w) = &mut state.atif { w.record_agent(&reply, reason_txt.as_deref(), &redacted, None, &redactor, &state.meter); }
-                write_turn_state(paths, &conv_id, &turn_id, "failed", round_no, &[], &[], &[]);
-                bail!("model response was incomplete; refused to accept partial output");
+                return Err(fail_turn("model response was incomplete; refused to accept partial output"));
             }
             if redacted.is_empty() {
                 let note = "[harness] Your previous response contained no command or final reply. Run a bash command or provide your final answer.";
@@ -274,24 +281,12 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
                     w.record_agent(&reply, reason_txt.as_deref(), "", None, &redactor, &state.meter);
                     if empty_retries < 2 { w.push_user(note, &state.meter); }
                 }
-                if empty_retries < 2 {
-                    empty_retries += 1;
-                    pending_retry_note = Some(note.to_owned());
-                    continue;
-                }
-                write_turn_state(paths, &conv_id, &turn_id, "failed", round_no, &[], &[], &[]);
-                bail!("model returned empty completion without a command or reply after retries");
+                if empty_retries < 2 { empty_retries += 1; pending_retry_note = Some(note.to_owned()); continue; }
+                return Err(fail_turn("model returned empty completion without a command or reply after retries"));
             }
             if let Some(w) = &mut state.atif { w.record_agent(&reply, reason_txt.as_deref(), &redacted, None, &redactor, &state.meter); }
-            state.history.push(json!({"role": "assistant", "content": redacted}));
-            paths.save_history(&state.history)?;
             state.router.observe_turn_complete();
-            state.router.persist(paths);
-            paths.save_meter(&state.meter)?;
-            write_turn_state(paths, &conv_id, &turn_id, "completed", round_no, &[], &[], &[]);
-            on_event("done");
-            let files = paths.drain_outbox()?.into_iter().map(|p| p.display().to_string()).collect();
-            return Ok(TurnOutput { session: paths.session_id.clone(), reply: redacted, files, meter: state.meter, cancelled: false, stopped_reason: None });
+            return finish_turn(paths, &conv_id, &turn_id, round_no, &mut state, redacted, None, &mut on_event);
         }
         no_tool_retries = 0; empty_retries = 0;
 
@@ -373,40 +368,37 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
         // Factual 3-repeat observation across >= 3 distinct rounds (failures, timeouts, and identical successful polling loops; 100% uncaged).
         let mut repeat_note: Option<String> = None;
         let (mut round_fail_keys, mut round_obs_keys) = (HashSet::<(i32, u64)>::new(), HashSet::<u64>::new());
+        fn push_cap<T>(q: &mut VecDeque<T>, v: T) { if q.len() >= 12 { q.pop_front(); } q.push_back(v); }
+        let last3_csv = |it: Vec<usize>| it.iter().rev().take(3).rev().map(usize::to_string).collect::<Vec<_>>().join(", ");
         for tr in &tool_results {
             if let Ok(b) = &tr.res {
                 if !b.cancelled && (b.timed_out || b.exit_code != 0) {
                     let tail_lines: Vec<&str> = b.output.lines().rev().filter(|l| !l.trim().is_empty()).take(3).collect();
-                    let sample: String = tail_lines.into_iter().rev().collect::<Vec<_>>().join("\n");
-                    let mut norm = String::new();
+                    let sample = tail_lines.into_iter().rev().collect::<Vec<_>>().join("\n");
+                    let (mut norm, mut norm_cmd) = (String::new(), String::new());
                     diag::strip_volatile(&sample, 240, &mut norm);
-                    let mut norm_cmd = String::new();
                     diag::strip_volatile(&tr.cmd, 120, &mut norm_cmd);
                     let cmd_err_sig = memory::fnv1a_64(format!("{norm_cmd}\0{norm}\0{}", b.timed_out).as_bytes());
                     let err_only_sig = (!norm.is_empty()).then(|| memory::fnv1a_64(norm.as_bytes()));
                     let key = (b.exit_code, cmd_err_sig);
                     if round_fail_keys.insert(key) {
-                        if state.recent_failures.len() >= 12 { state.recent_failures.pop_front(); }
-                        state.recent_failures.push_back((round_no, b.exit_code, cmd_err_sig, err_only_sig));
-                        let distinct_rounds: BTreeSet<usize> = state.recent_failures.iter()
+                        push_cap(&mut state.recent_failures, (round_no, b.exit_code, cmd_err_sig, err_only_sig));
+                        let distinct: BTreeSet<usize> = state.recent_failures.iter()
                             .filter(|&&(_, ec, cs, es)| ec == b.exit_code && (cs == cmd_err_sig || (err_only_sig.is_some() && es == err_only_sig)))
                             .map(|&(r, _, _, _)| r).collect();
-                        if distinct_rounds.len() >= 3 && state.last_repeat_nudged != Some(key) {
+                        if distinct.len() >= 3 && state.last_repeat_nudged != Some(key) {
                             state.last_repeat_nudged = Some(key);
-                            let tail: Vec<String> = distinct_rounds.iter().rev().take(3).rev().map(|r| r.to_string()).collect();
-                            repeat_note = Some(format!("[harness] Same failure signature (exit={}) observed {} times (rounds {}).", b.exit_code, distinct_rounds.len(), tail.join(", ")));
+                            repeat_note = Some(format!("[harness] Same failure signature (exit={}) observed {} times (rounds {}).", b.exit_code, distinct.len(), last3_csv(distinct.into_iter().collect())));
                         }
                     }
                 } else if !b.cancelled && b.exit_code == 0 {
                     let exact_sig = memory::fnv1a_64(format!("{}\0{}", tr.cmd.trim(), b.output).as_bytes());
                     if round_obs_keys.insert(exact_sig) {
-                        if state.recent_exact_obs.len() >= 12 { state.recent_exact_obs.pop_front(); }
-                        state.recent_exact_obs.push_back((round_no, exact_sig));
+                        push_cap(&mut state.recent_exact_obs, (round_no, exact_sig));
                         let matches: Vec<usize> = state.recent_exact_obs.iter().filter(|&&(_, sg)| sg == exact_sig).map(|&(r, _)| r).collect();
                         if matches.len() >= 3 && state.last_obs_nudged != Some(exact_sig) && repeat_note.is_none() {
                             state.last_obs_nudged = Some(exact_sig);
-                            let tail: Vec<String> = matches.iter().rev().take(3).rev().map(|r| r.to_string()).collect();
-                            repeat_note = Some(format!("[observation] Rounds {} returned identical output for the same command.", tail.join(", ")));
+                            repeat_note = Some(format!("[observation] Rounds {} returned identical output for the same command.", last3_csv(matches)));
                         }
                     }
                 }
@@ -417,28 +409,23 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
         let last_idx = tool_results.len().saturating_sub(1);
         let mut rendered_bodies: Vec<(String, String)> = Vec::with_capacity(tool_results.len());
         for tr in tool_results {
-            let base = if let Ok(b) = &tr.res {
-                if compact_on && !b.timed_out && !b.cancelled && b.session_tag.is_none() && b.killed_by_signal.is_none() && !b.bg_process_alive && b.output.len() >= 1024 {
+            let dedup_stub = tr.res.as_ref().ok()
+                .filter(|b| compact_on && !b.timed_out && !b.cancelled && b.session_tag.is_none() && b.killed_by_signal.is_none() && !b.bg_process_alive && b.output.len() >= 1024)
+                .and_then(|b| {
                     let cleaned = bash::clean_terminal_preview(&post_redactor.redact_str(&b.output));
                     let k = (b.exit_code, memory::fnv1a_64(cleaned.as_bytes()), cleaned.len());
                     if let Some((prev_r, prev_s)) = state.seen_outputs.get(&k) {
                         if prev_s.as_str() == cleaned.as_str() && round_no.saturating_sub(*prev_r) <= 12 {
-                            format!("exit={} {}ms stdout={} stderr={}\n[identical to round {prev_r} ({} bytes)]", b.exit_code, b.duration_ms, b.stdout_bytes, b.stderr_bytes, cleaned.len())
-                        } else {
-                            let body = post_redactor.redact_str(&tr.model_content()).into_owned();
-                            state.seen_outputs.insert(k, (round_no, cleaned));
-                            body
+                            return Some(format!("exit={} {}ms stdout={} stderr={}\n[identical to round {prev_r} ({} bytes)]", b.exit_code, b.duration_ms, b.stdout_bytes, b.stderr_bytes, cleaned.len()));
                         }
                     } else {
-                        if state.seen_outputs.len() >= 32 {
-                            if let Some(old_k) = state.seen_output_order.pop_front() { state.seen_outputs.remove(&old_k); }
-                        }
+                        if state.seen_outputs.len() >= 32 { if let Some(old_k) = state.seen_output_order.pop_front() { state.seen_outputs.remove(&old_k); } }
                         state.seen_output_order.push_back(k);
-                        state.seen_outputs.insert(k, (round_no, cleaned));
-                        post_redactor.redact_str(&tr.model_content()).into_owned()
                     }
-                } else { post_redactor.redact_str(&tr.model_content()).into_owned() }
-            } else { post_redactor.redact_str(&tr.model_content()).into_owned() };
+                    state.seen_outputs.insert(k, (round_no, cleaned));
+                    None
+                });
+            let base = dedup_stub.unwrap_or_else(|| post_redactor.redact_str(&tr.model_content()).into_owned());
             rendered_bodies.push((tr.id, base));
         }
 
@@ -476,7 +463,7 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
     let msg = match call_with_recovery(model, paths, &conv_id, &sys, &mut ctx_window, options.route_policy.mode, &wrap_redactor, &mut state, Some(wrap_note), Some(Some("low")), false, cancelled, &mut on_event) {
         Ok(reply) => {
             let active_cfg = state.model(model).config().clone();
-            state.meter.record_model_call_for_protocol(reply.usage.input_tokens, reply.usage.cache_creation_tokens, reply.usage.cached_tokens, reply.usage.output_tokens, reply.usage.duration_ms, Some(&active_cfg.pricing), active_cfg.protocol == Protocol::Anthropic);
+            record_usage(&mut state.meter, &reply.usage, &active_cfg);
             let _ = paths.save_meter(&state.meter);
             if cancelled.load(Ordering::Relaxed) { return Ok(finish_cancelled(paths, &conv_id, &turn_id, max_rounds, state.meter)); }
             let text = if reply.tool_calls.is_empty() && !reply.truncated && !reply.incomplete && !reply.text.trim().is_empty() {
@@ -496,14 +483,31 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
         }
     };
 
-    state.history.push(json!({"role": "assistant", "content": msg}));
+    finish_turn(paths, &conv_id, &turn_id, max_rounds, &mut state, msg, Some("max_rounds".into()), &mut on_event)
+}
+
+fn make_user_msg(content: String, images: &[String], ack_items: &[(PathBuf, String)]) -> Value {
+    let mut m = json!({"role": "user", "content": content});
+    if !images.is_empty() { m["images"] = json!(images); }
+    if !ack_items.is_empty() { m["event_ids"] = json!(ack_items.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>()); }
+    m
+}
+
+fn record_usage(meter: &mut Meter, u: &model::Usage, cfg: &model::ProviderConfig) {
+    meter.record_model_call_for_protocol(u.input_tokens, u.cache_creation_tokens, u.cached_tokens, u.output_tokens, u.duration_ms, Some(&cfg.pricing), cfg.protocol == Protocol::Anthropic);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_turn(paths: &SessionPaths, conv_id: &str, turn_id: &str, round_no: usize, state: &mut TurnState, reply: String, stopped_reason: Option<String>, on_event: &mut impl FnMut(&str)) -> Result<TurnOutput> {
+    state.history.push(json!({"role": "assistant", "content": reply}));
     paths.save_history(&state.history)?;
     state.router.persist(paths);
     let _ = paths.save_meter(&state.meter);
-    write_turn_state(paths, &conv_id, &turn_id, "paused", max_rounds, &[], &[], &[]);
-    on_event("paused (max_rounds)");
+    let (st_label, ev_label) = if stopped_reason.is_some() { ("paused", "paused (max_rounds)") } else { ("completed", "done") };
+    write_turn_state(paths, conv_id, turn_id, st_label, round_no, &[], &[], &[]);
+    on_event(ev_label);
     let files = paths.drain_outbox()?.into_iter().map(|p| p.display().to_string()).collect();
-    Ok(TurnOutput { session: paths.session_id.clone(), reply: msg, files, meter: state.meter, cancelled: false, stopped_reason: Some("max_rounds".into()) })
+    Ok(TurnOutput { session: paths.session_id.clone(), reply, files, meter: state.meter.clone(), cancelled: false, stopped_reason })
 }
 
 fn drain_steer_queue(options: &AgentOptions, paths: &SessionPaths, redactor: &Arc<secrets::Redactor>, state: &mut TurnState) -> Result<()> {
@@ -514,9 +518,7 @@ fn drain_steer_queue(options: &AgentOptions, paths: &SessionPaths, redactor: &Ar
     for item in drained {
         let text = redactor.redact_str(&item.text).into_owned();
         if let Some(w) = &mut state.atif { w.push_user(&text, &state.meter); }
-        let mut m = json!({"role": "user", "content": text});
-        if !item.images.is_empty() { m["images"] = json!(item.images); }
-        if !item.ack_items.is_empty() { m["event_ids"] = json!(item.ack_items.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>()); }
+        let m = make_user_msg(text, &item.images, &item.ack_items);
         state.history.push(m.clone()); state.last_good.push(m);
         to_ack.extend(item.ack_items);
         if let Some(tx) = item.adopted { adopted_txs.push(tx); }
@@ -545,13 +547,25 @@ fn call_with_recovery(
     };
     let try_strip_images = |state: &mut TurnState, stripped: &mut u8, mtr_active: bool| -> Result<bool> {
         if *stripped >= 2 { return Ok(false); }
-        let removed = if *stripped == 0 { model::strip_latest_images_from_history(&mut state.history) } else { model::strip_images_from_history(&mut state.history) };
+        let removed = model::strip_images_from_history(&mut state.history, *stripped == 0);
         if removed > 0 {
             *stripped += 1;
             if !mtr_active { paths.save_history(&state.history)?; }
             return Ok(true);
         }
         Ok(false)
+    };
+    let snapshot_mtr = |state: &TurnState, rb: &mut Option<MtrSnapshot>| {
+        if rb.is_none() { *rb = Some((state.history.clone(), state.reasoning.clone(), state.last_good_reasoning.clone(), state.meter.clone(), state.edited_pending)); }
+    };
+    let prune_historical_reasoning = |reasoning: &mut ReasoningMap, history: &[Value], proto: &Protocol| -> bool {
+        let before = reasoning.len();
+        if *proto == Protocol::Anthropic {
+            if let Some(lu) = history.iter().rposition(|m| m["role"].as_str() == Some("user")) { reasoning.retain(|&(idx, _), _| idx > lu); }
+        } else {
+            reasoning.clear();
+        }
+        reasoning.len() < before
     };
     for _attempt in 0..10 {
         if cancelled.load(Ordering::Relaxed) { restore_mtr(state, &mut mtr_rollback); bail!("turn cancelled"); }
@@ -561,15 +575,12 @@ fn call_with_recovery(
             let msgs = outbound.get_or_insert_with(|| state.history.clone());
             // On OpenAiCompat/OpenAiResponses, append transient retry notes onto the trailing tool/user message
             // so `last_user_index` never advances (preserving KV prefix cache & avoiding [user, user] 400s).
-            if proto != Protocol::Anthropic {
-                if let Some(last) = msgs.last_mut().filter(|m| matches!(m["role"].as_str(), Some("tool" | "user"))) {
+            match msgs.last_mut().filter(|m| proto != Protocol::Anthropic && matches!(m["role"].as_str(), Some("tool" | "user"))) {
+                Some(last) => {
                     let prev = last["content"].as_str().unwrap_or("");
                     last["content"] = json!(if prev.is_empty() { note.to_owned() } else { format!("{prev}\n{note}") });
-                } else {
-                    msgs.push(json!({"role": "user", "content": note}));
                 }
-            } else {
-                msgs.push(json!({"role": "user", "content": note}));
+                None => msgs.push(json!({"role": "user", "content": note})),
             }
         }
         let fast_failover = route_mode == RouteMode::Auto && state.active_spec.is_some() && failovers < 6 && {
@@ -617,7 +628,7 @@ fn call_with_recovery(
                                             *ctx_window = cfg.context_window.unwrap_or_else(|| memory::context_window_for_model(&cfg.model));
                                             state.router.active_tier = Some(next_tier);
                                             state.router.state.router.active = next_tier;
-                                            state.router.profile_key = Some(format!("{:?}|{}|{}", cfg.protocol, cfg.url, cfg.model));
+                                            state.router.profile_key = Some(cfg.profile_key());
                                             state.router.persist(paths);
                                             state.admission_gen = Some(gen);
                                             state.active_spec = Some(next_spec.clone());
@@ -631,16 +642,8 @@ fn call_with_recovery(
                             }
                         }
                     }
-                    if !state.reasoning.is_empty() && api_err.is_reasoning_error() {
-                        if proto == Protocol::Anthropic {
-                            let last_u = state.history.iter().rposition(|m| m["role"].as_str() == Some("user"));
-                            let before_n = state.reasoning.len();
-                            if let Some(lu) = last_u { state.reasoning.retain(|&(idx, _), _| idx > lu); }
-                            if state.reasoning.len() < before_n { continue; }
-                        } else {
-                            state.reasoning.clear();
-                            continue;
-                        }
+                    if !state.reasoning.is_empty() && api_err.is_reasoning_error() && prune_historical_reasoning(&mut state.reasoning, &state.history, &proto) {
+                        continue;
                     }
                     if api_err.is_image_error() && try_strip_images(state, &mut stripped_imgs, mtr_rollback.is_some())? { continue; }
                     if state.edited_pending && !reverted && api_err.is_transcript_rejection() {
@@ -659,29 +662,16 @@ fn call_with_recovery(
                     // Lossless rung 0 before destructive MTR trimming: shed historical reasoning first (preserving active
                     // Anthropic extended-thinking tool exchange, and snapshotting reasoning into mtr_rollback!).
                     if !shed_reasoning && reason_tok >= 4_000 && (api_err.is_context_overflow() || high_ctx_400) {
-                        let keep_after = if proto == Protocol::Anthropic {
-                            state.history.iter().rposition(|m| m["role"].as_str() == Some("user"))
-                        } else { None };
-                        let before_n = state.reasoning.len();
                         let mut pruned = state.reasoning.clone();
-                        match keep_after {
-                            Some(last_u) => pruned.retain(|&(idx, _), _| idx > last_u),
-                            None if proto == Protocol::Anthropic => {}
-                            None => pruned.clear(),
-                        }
-                        if pruned.len() < before_n {
-                            if mtr_rollback.is_none() {
-                                mtr_rollback = Some((state.history.clone(), state.reasoning.clone(), state.last_good_reasoning.clone(), state.meter.clone(), state.edited_pending));
-                            }
+                        if prune_historical_reasoning(&mut pruned, &state.history, &proto) {
+                            snapshot_mtr(state, &mut mtr_rollback);
                             shed_reasoning = true;
                             state.reasoning = pruned;
                             continue;
                         }
                     }
                     if overflow_trims < 2 && (api_err.is_context_overflow() || high_ctx_400) {
-                        if mtr_rollback.is_none() {
-                            mtr_rollback = Some((state.history.clone(), state.reasoning.clone(), state.last_good_reasoning.clone(), state.meter.clone(), state.edited_pending));
-                        }
+                        snapshot_mtr(state, &mut mtr_rollback);
                         if let Ok(Some(src_map)) = memory::archive_and_trim_history_mtr_with_map(paths, &mut state.history, &mut state.meter, redactor, overflow_trims > 0, Some(est_tok)) {
                             overflow_trims += 1;
                             remap_reasoning_by_source(&mut state.reasoning, &state.history, &src_map);
@@ -707,39 +697,27 @@ fn parse_opt_u64(v: &Value) -> Option<u64> {
 }
 
 fn execute_call(pool: &bash::SessionPool, paths: &SessionPaths, chrome: Option<&chrome_cdp::ChromeEndpoints>, turn_id: &str, call: &ToolCall, cancelled: &Arc<AtomicBool>) -> ToolResult {
-    if call.name != "bash" {
-        return ToolResult { id: call.id.clone(), cmd: String::new(), res: Err(json!({"error": format!("unknown tool '{}'; only 'bash' is available", call.name)}).to_string()) };
-    }
-    if let Some(err) = &call.parse_error {
-        return ToolResult { id: call.id.clone(), cmd: String::new(), res: Err(json!({"error": err}).to_string()) };
-    }
-    let session_name = call.arguments["session"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let err_res = |msg: String| ToolResult { id: call.id.clone(), cmd: String::new(), res: Err(json!({"error": msg}).to_string()) };
+    if call.name != "bash" { return err_res(format!("unknown tool '{}'; only 'bash' is available", call.name)); }
+    if let Some(err) = &call.parse_error { return err_res(err.clone()); }
     let max_output_bytes = parse_opt_u64(&call.arguments["max_output_bytes"]).map(|n| n as usize);
-    if let Some(sname) = session_name {
+    if let Some(sname) = call.arguments["session"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         let command = call.arguments["command"].as_str().unwrap_or("");
-        let stdin_text = call.arguments["stdin"].as_str();
-        let wait_ms = parse_opt_u64(&call.arguments["wait_ms"]);
-        let kill = call.arguments["kill"].as_bool().unwrap_or(false);
         let until: Vec<String> = match &call.arguments["until"] {
             Value::String(s) if !s.is_empty() => vec![s.clone()],
             Value::Array(arr) => arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).take(16).map(str::to_owned).collect(),
             _ => Vec::new(),
         };
-        let res = match bash::run_session_call(pool, paths, chrome, Some(turn_id), &call.id, sname, command, stdin_text, wait_ms, &until, kill, max_output_bytes, cancelled) {
-            Ok(b) => Ok(b),
-            Err(err) => Err(json!({"error": format!("{err:#}")}).to_string()),
-        };
+        let res = bash::run_session_call(pool, paths, chrome, Some(turn_id), &call.id, sname, command, call.arguments["stdin"].as_str(), parse_opt_u64(&call.arguments["wait_ms"]), &until, call.arguments["kill"].as_bool().unwrap_or(false), max_output_bytes, cancelled)
+            .map_err(|err| json!({"error": format!("{err:#}")}).to_string());
         return ToolResult { id: call.id.clone(), cmd: format!("session:{sname} {command}"), res };
     }
     let Some(command) = call.arguments["command"].as_str() else {
         let keys: Vec<&str> = call.arguments.as_object().map(|m| m.keys().map(String::as_str).collect()).unwrap_or_default();
-        return ToolResult { id: call.id.clone(), cmd: String::new(), res: Err(json!({"error": format!("missing required string argument 'command' (got keys: {keys:?})")}).to_string()) };
+        return err_res(format!("missing required string argument 'command' (got keys: {keys:?})"));
     };
     let timeout_s = parse_opt_u64(&call.arguments["timeout_s"]).filter(|&n| n >= 1).unwrap_or(120);
-    let pipefail = call.arguments["pipefail"].as_bool().unwrap_or(false);
-    let res = match bash::run_call_in_turn(paths, chrome, Some(turn_id), &call.id, command, timeout_s, max_output_bytes, pipefail, cancelled) {
-        Ok(b) => Ok(b),
-        Err(err) => Err(json!({"error": format!("{err:#}")}).to_string()),
-    };
+    let res = bash::run_call_in_turn(paths, chrome, Some(turn_id), &call.id, command, timeout_s, max_output_bytes, call.arguments["pipefail"].as_bool().unwrap_or(false), cancelled)
+        .map_err(|err| json!({"error": format!("{err:#}")}).to_string());
     ToolResult { id: call.id.clone(), cmd: command.to_owned(), res }
 }

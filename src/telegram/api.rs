@@ -12,19 +12,33 @@ pub(super) fn tg_json_api(api_base: &str, token: &str, method: &str, body: &Valu
     Ok(data["result"].clone())
 }
 
+fn send_html_or_plain(api_base: &str, token: &str, mut body: Value, plain: &str) -> Result<Value> {
+    body["text"] = json!(markdown_to_telegram_html(plain));
+    body["parse_mode"] = json!("HTML");
+    tg_json_api(api_base, token, "sendMessage", &body).or_else(|_| {
+        body["text"] = json!(plain);
+        if let Some(obj) = body.as_object_mut() { obj.remove("parse_mode"); }
+        tg_json_api(api_base, token, "sendMessage", &body)
+    })
+}
+
 pub(super) fn send_text_api(api_base: &str, token: &str, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> {
     let clean = text.replace('\0', "");
     let clean = if clean.trim().is_empty() { "Done." } else { clean.trim() };
     for (i, chunk) in split_chunks(clean, 3900).iter().enumerate() {
-        let mut body = json!({"chat_id": chat_id, "text": markdown_to_telegram_html(chunk), "parse_mode": "HTML", "link_preview_options": {"is_disabled": true}});
+        let mut body = json!({"chat_id": chat_id, "link_preview_options": {"is_disabled": true}});
         if i == 0 { if let Some(mid) = reply_to { body["reply_parameters"] = json!({"message_id": mid, "allow_sending_without_reply": true}); } }
-        if tg_json_api(api_base, token, "sendMessage", &body).is_err() {
-            body["text"] = json!(chunk);
-            if let Some(obj) = body.as_object_mut() { obj.remove("parse_mode"); }
-            tg_json_api(api_base, token, "sendMessage", &body)?;
-        }
+        send_html_or_plain(api_base, token, body, chunk)?;
     }
     Ok(())
+}
+
+pub fn verify_telegram_token(token: &str) -> Result<String> {
+    let data: Value = http_fast().get(format!("https://api.telegram.org/bot{token}/getMe")).send()
+        .map_err(|e| anyhow!("Telegram getMe failed: {}", e.without_url()))?.json()
+        .map_err(|e| anyhow!("Telegram getMe decode failed: {}", e.without_url()))?;
+    if data["ok"].as_bool() != Some(true) { bail!("getMe failed"); }
+    Ok(data["result"]["username"].as_str().unwrap_or("bot").to_owned())
 }
 
 fn post_multipart(base: &str, token: &str, method: &str, mut form: multipart::Form, reply_to: Option<i64>) -> Result<()> {
@@ -99,8 +113,7 @@ pub fn send_reaction(api_base: &str, token: &str, chat_id: i64, message_id: i64,
 
 pub fn send_inline_keyboard(api_base: &str, token: &str, chat_id: i64, question: &str, ask_id: &str, options: &[String]) -> Result<i64> {
     let rows: Vec<Value> = options.iter().enumerate().map(|(i, label)| json!([{"text": label, "callback_data": format!("ask:{ask_id}:{i}")}])).collect();
-    let res = tg_json_api(api_base, token, "sendMessage", &json!({"chat_id": chat_id, "text": markdown_to_telegram_html(question), "parse_mode": "HTML", "reply_markup": {"inline_keyboard": rows}}))
-        .or_else(|_| tg_json_api(api_base, token, "sendMessage", &json!({"chat_id": chat_id, "text": question, "reply_markup": {"inline_keyboard": rows}})))?;
+    let res = send_html_or_plain(api_base, token, json!({"chat_id": chat_id, "reply_markup": {"inline_keyboard": rows}}), question)?;
     Ok(res["message_id"].as_i64().unwrap_or(0))
 }
 
@@ -113,8 +126,10 @@ pub fn edit_message_text(api_base: &str, token: &str, chat_id: i64, message_id: 
     Ok(())
 }
 
-fn is_photo(path: &str) -> bool { let l = path.to_ascii_lowercase(); l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".png") || l.ends_with(".webp") }
-fn is_sendable_photo_bytes(path: &str, bytes: &[u8]) -> bool { is_photo(path) && !(path.to_ascii_lowercase().ends_with(".png") && png_has_transparency(bytes)) }
+fn is_sendable_photo_bytes(path: &str, bytes: &[u8]) -> bool {
+    let l = path.to_ascii_lowercase();
+    (l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".webp")) || (l.ends_with(".png") && !png_has_transparency(bytes))
+}
 #[cfg(test)]
 pub(super) fn is_sendable_photo(path: &str) -> bool { fs::read(path).is_ok_and(|b| is_sendable_photo_bytes(path, &b)) }
 

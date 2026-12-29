@@ -1,8 +1,9 @@
-use crate::{chrome_cdp, daemon, model::{self, ProviderConfig}, secrets, session::{self, env_str, http_fast, write_atomic}};
+use crate::{chrome_cdp, daemon, model::{self, ProviderConfig}, secrets, session::{self, env_str, write_atomic}, telegram};
 use anyhow::{bail, ensure, Context, Result};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{fmt::Write as _, fs, io::{self, BufRead, Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}};
 
+pub fn missing_profile<'a>(dir: &Path, prof: Option<&'a str>) -> Option<&'a str> { prof.filter(|p| !model::has_saved_profile(dir, p)) }
 fn fmt_provider(c: &ProviderConfig) -> String { format!("{} ({:?}, effort: {})", c.model, c.protocol, c.effort.as_deref().unwrap_or("default")) }
 fn ensure_private_dir(dir: &Path) -> Result<()> { fs::create_dir_all(dir)?; #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)); } Ok(()) }
 
@@ -12,9 +13,10 @@ fn prompt_provider_env(req_m: bool) -> Result<(Vec<String>, &'static str)> {
     let ask_key = |label| read_hidden(&format!("{label} API key{kh}: ")).map(Some);
     let Some(choice) = prompt_raw("Provider [1/2/3/4/5/6] (default 1): ")? else { bail!("interactive setup aborted (EOF); pass --protocol for non-interactive use"); };
     let (proto, sug, url, key) = match choice.as_str() {
-        "" | "1" => ("openai", "openai", None, ask_key("OpenAI")?),
-        "2" => ("anthropic", "anthropic", None, ask_key("Anthropic")?),
-        "3" => ("gemini", "gemini", None, ask_key("Gemini")?),
+        "" | "1" | "2" | "3" | "6" => {
+            let (p, lbl) = match choice.as_str() { "2" => ("anthropic", "Anthropic"), "3" => ("gemini", "Gemini"), "6" => ("openrouter", "OpenRouter"), _ => ("openai", "OpenAI") };
+            (p, p, None, ask_key(lbl)?)
+        }
         "4" => {
             let u = Some(prompt_line(&format!("Base URL (Enter for Ollama {}): ", model::OLLAMA_URL))?).filter(|s| !s.is_empty()).unwrap_or_else(|| model::OLLAMA_URL.into());
             model::validate_base_url(&u)?;
@@ -25,7 +27,6 @@ fn prompt_provider_env(req_m: bool) -> Result<(Vec<String>, &'static str)> {
             if !auth.is_file() { println!("  Note: {} not found — run `codex login` before chatting.", auth.display()); }
             ("codex", "codex", None, None)
         }
-        "6" => ("openrouter", "openrouter", None, ask_key("OpenRouter")?),
         other => bail!("invalid provider choice '{other}' (enter 1-6)"),
     };
     let m = if req_m { Some(prompt_required(mp)?) } else { Some(prompt_line(mp)?).filter(|s| !s.is_empty()) };
@@ -42,19 +43,20 @@ pub fn run_setup(state_dir: &Path) -> Result<()> {
     let tg = read_hidden("\nTelegram BotFather token (Enter to skip): ")?;
     if !tg.trim().is_empty() {
         env_lines.push(format!("TELEGRAM_BOT_TOKEN={}", tg.trim()));
-        match verify_telegram_token(tg.trim()) { Ok(u) => println!("  Verified Telegram bot: @{u}"), Err(_) => println!("  Saved Telegram token (offline).") }
+        match telegram::verify_telegram_token(tg.trim()) { Ok(u) => println!("  Verified Telegram bot: @{u}"), Err(_) => println!("  Saved Telegram token (offline).") }
     }
     let cfg = config_dir.join("config.env");
     write_atomic(&cfg, format!("{}\n", env_lines.join("\n")).as_bytes(), true)?;
     println!("Saved config to {}", cfg.display());
     if matches!(prompt_line("Open Yohaku's signed-in Chrome now? [y/N]: ")?.to_ascii_lowercase().as_str(), "y" | "yes") {
-        if let Err(e) = chrome_cdp::launch_browser(state_dir, 9222, false, None) { eprintln!("Browser launch skipped: {e:#}"); }
+        if let Err(e) = chrome_cdp::launch_browser_with_profile(state_dir, None, 9222, false, None) { eprintln!("Browser launch skipped: {e:#}"); }
     }
     if !matches!(prompt_line("Install & start background service? [Y/n]: ")?.to_ascii_lowercase().as_str(), "n" | "no") { service_cmd(state_dir, "install")?; }
     println!("Done! Run `yohaku` to chat, or `yohaku doctor` to verify.");
     Ok(())
 }
 
+#[cfg(test)]
 pub fn format_model_overview(active: Option<&ProviderConfig>, fallback: Option<&str>) -> String { format_model_overview_in(&model::providers_dir(), active, fallback) }
 pub fn format_model_overview_with_health(state_dir: &Path, active: Option<&ProviderConfig>, fallback: Option<&str>) -> String {
     let mut out = format_model_overview_in(&model::providers_dir(), active, fallback);
@@ -109,14 +111,16 @@ pub fn run_model_remove_in(dir: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn handle_repl_model_cmd(arg: &str, base: Option<&ProviderConfig>, daemon_model: Option<&str>, active: &mut Option<String>, local: &mut Option<model::ModelClient>) { handle_repl_model_cmd_in(&model::providers_dir(), arg, base, daemon_model, active, local); }
+#[cfg(test)]
 pub fn handle_repl_model_cmd_in(dir: &Path, arg: &str, base: Option<&ProviderConfig>, daemon_model: Option<&str>, active: &mut Option<String>, local: &mut Option<model::ModelClient>) { let mut p = model::active_profile_in(dir, active.as_deref()); handle_repl_model_cmd_tracked(dir, arg, base, daemon_model, active, &mut p, local); }
 pub fn handle_repl_model_cmd_tracked(dir: &Path, arg: &str, base: Option<&ProviderConfig>, daemon_model: Option<&str>, active: &mut Option<String>, active_profile: &mut Option<String>, local: &mut Option<model::ModelClient>) {
     let a = arg.trim();
     let (sub, rest) = a.split_once(char::is_whitespace).map_or((a, ""), |(l, r)| (l, r.trim()));
     match sub.to_ascii_lowercase().as_str() {
         "" | "list" | "ls" => {
-            let missing = active_profile.as_deref().filter(|p| !model::has_saved_profile(dir, p)).map(|p| format!("profile '{p}' (profile removed — run /model default or /model <profile>)"));
+            let missing = missing_profile(dir, active_profile.as_deref()).map(|p| format!("profile '{p}' (profile removed — run /model default or /model <profile>)"));
             let resolved = if local.is_some() || missing.is_some() { None } else { active.as_deref().and_then(|s| base.and_then(|b| b.resolve_override_in(s, dir, env_str).ok()).or_else(|| ProviderConfig::from_lookup_with_override(env_str, dir, Some(s)).ok())) };
             let cur = if missing.is_some() { None } else { resolved.as_ref().or_else(|| local.as_ref().map(model::ModelClient::config)).or(base) };
             eprintln!("{}\nUse: /model <profile|model> [effort], /model @<effort>, /model add [name], /model rm <name>, /model default", format_model_overview_in(dir, cur, missing.as_deref().or(active.as_deref()).or(daemon_model)));
@@ -132,36 +136,38 @@ pub fn handle_repl_model_cmd_tracked(dir: &Path, arg: &str, base: Option<&Provid
             }
         }) { eprintln!("Model remove error: {e:#}"); },
         _ => {
-            if a.starts_with('@') { if let Some(p) = active_profile.as_deref().filter(|p| !model::has_saved_profile(dir, p)) { eprintln!("Model error: profile '{p}' was removed (run /model default or switch with /model <profile>)"); return; } }
-            if let Some(b) = base {
-                match model::switch_model_override(b, active, a, dir, env_str) {
-                    Ok(opt) => {
-                        let (verb, cfg) = opt.as_ref().map_or(("Reset model", b), |c| ("Switched", c));
-                        if let Some(lc) = local { match model::ModelClient::new(cfg.clone()) { Ok(c) => *lc = c, Err(e) => { eprintln!("Model error: {e:#}"); return; } } }
-                        *active_profile = model::active_profile_in(dir, active.as_deref());
-                        eprintln!("{verb} to {}.", fmt_provider(cfg));
-                    }
-                    Err(e) => eprintln!("Model error: {e:#}"),
+            let res: Result<String> = (|| {
+                if a.starts_with('@') { if let Some(p) = missing_profile(dir, active_profile.as_deref()) { bail!("profile '{p}' was removed (run /model default or switch with /model <profile>)"); } }
+                if let Some(b) = base {
+                    let opt = model::switch_model_override(b, active, a, dir, env_str)?;
+                    let (verb, cfg) = opt.as_ref().map_or(("Reset model", b), |c| ("Switched", c));
+                    if let Some(lc) = local { *lc = model::ModelClient::new(cfg.clone())?; }
+                    *active_profile = model::active_profile_in(dir, active.as_deref());
+                    return Ok(format!("{verb} to {}.", fmt_provider(cfg)));
                 }
-            } else {
                 let raw = model::normalize_model_switch_in(active.as_deref(), a, dir);
                 if raw.eq_ignore_ascii_case("default") {
-                    if local.is_some() { eprintln!("Model error: no default provider configured (run `yohaku setup`)"); }
-                    else { *active = None; *active_profile = None; eprintln!("Reset model to {}.", daemon_model.unwrap_or("daemon default")); }
-                    return;
+                    ensure!(local.is_none(), "no default provider configured (run `yohaku setup`)");
+                    *active = None; *active_profile = None;
+                    return Ok(format!("Reset model to {}.", daemon_model.unwrap_or("daemon default")));
                 }
-                let spec = match model::split_model_spec(&raw) { Ok((t, Some(e))) => format!("{t}@{e}"), Ok((t, None)) => t.to_owned(), Err(e) => { eprintln!("Model error: {e:#}"); return; } };
+                let spec = match model::split_model_spec(&raw)? { (t, Some(e)) => format!("{t}@{e}"), (t, None) => t.to_owned() };
                 let resolved = ProviderConfig::from_lookup_with_override(env_str, dir, Some(&spec));
-                if let Some(lc) = local {
-                    match resolved.and_then(model::ModelClient::new) {
-                        Ok(c) => { eprintln!("Switched to {}.", fmt_provider(c.config())); *lc = c; *active = Some(spec); *active_profile = model::active_profile_in(dir, active.as_deref()); }
-                        Err(e) => eprintln!("Model error: {e:#}"),
-                    }
+                let msg = if let Some(lc) = local {
+                    let c = model::ModelClient::new(resolved?)?;
+                    let s = format!("Switched to {}.", fmt_provider(c.config()));
+                    *lc = c;
+                    s
                 } else {
-                    eprintln!("{}", match resolved { Ok(c) => format!("Switched to {}.", fmt_provider(&c)), Err(_) => match (spec.strip_prefix('@'), daemon_model) { (Some(eff), Some(dm)) => format!("Switched to {dm} (effort: {eff})."), _ => format!("Switched model override to '{spec}'.") } });
-                    *active = Some(spec); *active_profile = model::active_profile_in(dir, active.as_deref());
-                }
-            }
+                    match resolved {
+                        Ok(c) => format!("Switched to {}.", fmt_provider(&c)),
+                        Err(_) => match (spec.strip_prefix('@'), daemon_model) { (Some(eff), Some(dm)) => format!("Switched to {dm} (effort: {eff})."), _ => format!("Switched model override to '{spec}'.") },
+                    }
+                };
+                *active = Some(spec); *active_profile = model::active_profile_in(dir, active.as_deref());
+                Ok(msg)
+            })();
+            match res { Ok(m) => eprintln!("{m}"), Err(e) => eprintln!("Model error: {e:#}") }
         }
     }
 }
@@ -185,7 +191,7 @@ pub fn run_doctor(state_dir: &Path) -> Result<()> {
         Err(_) => status_line(false, "Background daemon", "not running (`yohaku serve` or `yohaku service install`)"),
     }
     match env_str("TELEGRAM_BOT_TOKEN") {
-        Some(t) => match verify_telegram_token(t.trim()) {
+        Some(t) => match telegram::verify_telegram_token(t.trim()) {
             Ok(u) => status_line(true, "Telegram bot", &format!("@{u}")),
             Err(e) => status_line(false, "Telegram bot", &format!("error ({e:#})")),
         },
@@ -195,10 +201,12 @@ pub fn run_doctor(state_dir: &Path) -> Result<()> {
         Some(ep) => status_line(true, "Chrome CDP", &ep.ws_url),
         None => status_line(false, "Chrome CDP", "none active (`yohaku browser`)"),
     }
-    let pw = if cfg!(windows) { &[["py", "-3"], ["python", "-c"], ["python3", "-c"]][..] } else { &[["python3", "-c"], ["python", "-c"]][..] }
-        .iter().any(|c| if c[1] == "-3" { run_quiet("py", &["-3", "-c", "import playwright"]) } else { run_quiet(c[0], &["-c", "import playwright"]) });
+    let pw_cmds: &[&[&str]] = if cfg!(windows) { &[&["py", "-3", "-c", "import playwright"], &["python", "-c", "import playwright"], &["python3", "-c", "import playwright"]] }
+        else { &[&["python3", "-c", "import playwright"], &["python", "-c", "import playwright"]] };
+    let pw = pw_cmds.iter().any(|c| run_quiet(c[0], &c[1..]));
     status_line(pw, "Python Playwright", if pw { "installed" } else { "not found" });
-    let (ts, cf) = (run_quiet(if cfg!(windows) { "where" } else { "which" }, &["tailscale"]), run_quiet(if cfg!(windows) { "where" } else { "which" }, &["cloudflared"]));
+    let which = if cfg!(windows) { "where" } else { "which" };
+    let (ts, cf) = (run_quiet(which, &["tailscale"]), run_quiet(which, &["cloudflared"]));
     status_line(ts || cf, "Remote handoff", match (ts, cf) { (true, true) => "tailscale + cloudflared", (true, false) => "tailscale", (false, true) => "cloudflared", _ => "localhost only" });
     status_line(true, "Learned skills", &fmt_list(&session::list_skills(state_dir)));
     status_line(true, "Blind secrets", &format!("{} stored", secrets::list_names(state_dir).len()));
@@ -206,6 +214,7 @@ pub fn run_doctor(state_dir: &Path) -> Result<()> {
 }
 
 pub fn service_cmd(state_dir: &Path, action: &str) -> Result<()> {
+    ensure!(matches!(action, "install" | "uninstall" | "start" | "stop" | "status" | "logs"), "Unknown action '{action}'. Use: install, uninstall, start, stop, status, logs");
     let (exe, log_path) = (std::env::current_exe().context("locate yohaku")?, state_dir.join("yohaku.log"));
     if action == "status" && !cfg!(all(unix, not(target_os = "macos"))) {
         println!("{}", daemon::call(state_dir, &json!({"action": "ping"})).map_or_else(|_| "Not running".into(), |v| format!("Running (model: {})", v["model"].as_str().unwrap_or("?"))));
@@ -236,7 +245,7 @@ pub fn service_cmd(state_dir: &Path, action: &str) -> Result<()> {
             "uninstall" => { let _ = run_quiet("launchctl", &["bootout", &domain, &ps]); let _ = fs::remove_file(&plist); println!("Uninstalled LaunchAgent."); }
             "start" => { if !run_quiet("launchctl", &["kickstart", "-k", &label]) && !Command::new("launchctl").args(["bootstrap", &domain, &ps]).status()?.success() { bail!("run `yohaku service install` first"); } println!("Started Yohaku service."); }
             "stop" => { let _ = run_quiet("launchctl", &["bootout", &domain, &ps]); println!("Stopped Yohaku service."); }
-            other => bail!("Unknown action '{other}'. Use: install, uninstall, start, stop, status, logs"),
+            _ => unreachable!(),
         }
         Ok(())
     }
@@ -264,7 +273,7 @@ pub fn service_cmd(state_dir: &Path, action: &str) -> Result<()> {
             "stop" => { Command::new("systemctl").args(["--user", "stop", "yohaku.service"]).status()?; println!("Stopped Yohaku service."); }
             "status" => { Command::new("systemctl").args(["--user", "status", "--no-pager", "yohaku.service"]).status()?; }
             "logs" => { Command::new("journalctl").args(["--user", "-u", "yohaku.service", "-n", "50", "--no-pager"]).status()?; }
-            other => bail!("Unknown action '{other}'. Use: install, uninstall, start, stop, status, logs"),
+            _ => unreachable!(),
         }
         Ok(())
     }
@@ -290,7 +299,7 @@ pub fn service_cmd(state_dir: &Path, action: &str) -> Result<()> {
             "uninstall" => { stop_win(); let _ = run_quiet("schtasks", &["/Delete", "/F", "/TN", "Yohaku"]); let _ = fs::remove_file(&script); println!("Removed Scheduled Task 'Yohaku'."); }
             "start" => { stop_win(); Command::new("schtasks").args(["/Run", "/TN", "Yohaku"]).status()?; println!("Started Yohaku service."); }
             "stop" => { stop_win(); println!("Stopped Yohaku service."); }
-            other => bail!("Unknown action '{other}'. Use: install, uninstall, start, stop, status, logs"),
+            _ => unreachable!(),
         }
         Ok(())
     }
@@ -330,14 +339,6 @@ pub fn read_hidden(prompt: &str) -> Result<String> {
 fn windows_service_script(exe: &Path, state_dir: &Path, log_path: &Path) -> String {
     let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
     format!("$ErrorActionPreference = 'Continue'\r\n$env:PATH = '{};' + $env:PATH\r\n$env:YOHAKU_STATE_DIR = '{}'\r\nwhile ($true) {{\r\n  & '{}' serve *>> '{}'\r\n  Start-Sleep -Seconds 3\r\n}}\r\n", exe.parent().map(esc).unwrap_or_default(), esc(state_dir), esc(exe), esc(log_path))
-}
-
-fn verify_telegram_token(token: &str) -> Result<String> {
-    let data: Value = http_fast().get(format!("https://api.telegram.org/bot{token}/getMe")).send()
-        .map_err(|e| anyhow::anyhow!("Telegram getMe failed: {}", e.without_url()))?.json()
-        .map_err(|e| anyhow::anyhow!("Telegram getMe decode failed: {}", e.without_url()))?;
-    if data["ok"].as_bool() != Some(true) { bail!("getMe failed"); }
-    Ok(data["result"]["username"].as_str().unwrap_or("bot").to_owned())
 }
 
 fn prompt_raw(label: &str) -> Result<Option<String>> {

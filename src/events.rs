@@ -56,9 +56,12 @@ pub fn enqueue(state_dir: &Path, session: &str, event: &Event) -> Result<PathBuf
     Ok(dest)
 }
 
+fn is_json_file(p: &Path) -> bool { p.is_file() && p.extension().is_some_and(|x| x == "json") }
+fn adopted_path(paths: &SessionPaths) -> PathBuf { paths.session_dir.join("adopted-events.json") }
+
 pub fn drain_pending(state_dir: &Path, session: &str) -> Vec<(PathBuf, Event)> {
     let Ok(rd) = fs::read_dir(&SessionPaths::from_root(state_dir, session).events) else { return Vec::new() };
-    let mut files: Vec<PathBuf> = rd.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "json")).collect();
+    let mut files: Vec<PathBuf> = rd.filter_map(Result::ok).map(|e| e.path()).filter(|p| is_json_file(p)).collect();
     files.sort();
     files.into_iter().filter_map(|p| read_json::<Event>(&p).map(|ev| (p, ev))).collect()
 }
@@ -68,8 +71,7 @@ pub fn sessions_with_pending(state_dir: &Path) -> Vec<String> {
     let mut out: Vec<String> = rd.filter_map(Result::ok).filter_map(|entry| {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == crate::memory::CONSOLIDATOR_SESSION { return None; }
-        fs::read_dir(entry.path().join("events")).ok()?.filter_map(Result::ok)
-            .any(|f| f.path().is_file() && f.path().extension().is_some_and(|x| x == "json")).then_some(name)
+        fs::read_dir(entry.path().join("events")).ok()?.filter_map(Result::ok).any(|f| is_json_file(&f.path())).then_some(name)
     }).collect();
     out.sort();
     out
@@ -81,7 +83,7 @@ pub fn ack(path: &Path) -> std::io::Result<()> {
 
 pub fn adopted_ids(state_dir: &Path, session: &str) -> Vec<String> {
     let paths = SessionPaths::from_root(state_dir, session);
-    let mut ids: Vec<String> = read_json(&paths.session_dir.join("adopted-events.json")).unwrap_or_default();
+    let mut ids: Vec<String> = read_json(&adopted_path(&paths)).unwrap_or_default();
     for msg in paths.load_history().into_iter().flatten() {
         for id in msg["event_ids"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) {
             if !ids.iter().any(|x| x == id) { ids.push(id.to_owned()); }
@@ -92,7 +94,7 @@ pub fn adopted_ids(state_dir: &Path, session: &str) -> Vec<String> {
 
 pub fn record_adopted(state_dir: &Path, session: &str, new_ids: &[String]) -> Result<()> {
     if new_ids.is_empty() { return Ok(()); }
-    let p = SessionPaths::from_root(state_dir, session).session_dir.join("adopted-events.json");
+    let p = adopted_path(&SessionPaths::from_root(state_dir, session));
     let mut ids: Vec<String> = read_json(&p).unwrap_or_default();
     for id in new_ids { if !ids.iter().any(|x| x == id) { ids.push(id.clone()); } }
     if ids.len() > 256 { ids.drain(..ids.len() - 256); }

@@ -25,33 +25,24 @@ fn sse_api_error(val: &Value) -> anyhow::Error {
 /// LF/CRLF/CR immediately without blocking CR-only streams on EOF, assembles multi-line events, ignores `:` comments).
 fn for_each_sse_data<R: BufRead>(mut reader: R, mut on_data: impl FnMut(&str) -> Result<bool>) -> Result<()> {
     let (mut line_bytes, mut buf, mut first_line, mut skip_leading_lf) = (Vec::<u8>::new(), String::new(), true, false);
+    fn flush_buf(buf: &mut String, on_data: &mut impl FnMut(&str) -> Result<bool>) -> Result<bool> {
+        if buf.is_empty() { return Ok(false); }
+        let stop = on_data(buf)?;
+        buf.clear();
+        Ok(stop)
+    }
     let mut dispatch_line = |raw: &[u8], buf: &mut String, first_line: &mut bool| -> Result<bool> {
         let s = String::from_utf8_lossy(raw);
         let sub = if *first_line { *first_line = false; s.strip_prefix('\u{FEFF}').unwrap_or(&s) } else { &s };
-        if sub.is_empty() {
-            if !buf.is_empty() {
-                let stop = on_data(buf)?;
-                buf.clear();
-                if stop { return Ok(true); }
-            }
-            return Ok(false);
-        }
+        if sub.is_empty() { return flush_buf(buf, &mut on_data); }
         if sub.starts_with(':') { return Ok(false); }
         if let Some(rest) = sub.strip_prefix("data:") {
             let payload = rest.strip_prefix(' ').unwrap_or(rest);
             if payload.trim() == "[DONE]" {
-                if !buf.is_empty() {
-                    let stop = on_data(buf)?;
-                    buf.clear();
-                    if stop { return Ok(true); }
-                }
+                if flush_buf(buf, &mut on_data)? { return Ok(true); }
                 return on_data("[DONE]");
             }
-            if !buf.is_empty() && serde_json::from_str::<Value>(buf).is_ok() {
-                let stop = on_data(buf)?;
-                buf.clear();
-                if stop { return Ok(true); }
-            }
+            if !buf.is_empty() && serde_json::from_str::<Value>(buf).is_ok() && flush_buf(buf, &mut on_data)? { return Ok(true); }
             if !buf.is_empty() { buf.push('\n'); }
             buf.push_str(payload);
         }
@@ -170,6 +161,12 @@ pub(super) fn assemble_compat_sse<R: BufRead>(reader: R) -> Result<Value> {
         for tc in delta["tool_calls"].as_array().into_iter().flatten() {
             let id_opt = tc["id"].as_str().filter(|s| !s.is_empty());
             let idx_opt = tc["index"].as_u64().map(|n| n as usize);
+            fn alloc_slot(calls: &mut Vec<(String, String, String, Option<Value>)>, map: &mut BTreeMap<usize, usize>, bind_idx: Option<usize>) -> usize {
+                let np = calls.len();
+                calls.push((String::new(), String::new(), String::new(), None));
+                if let Some(i) = bind_idx { map.insert(i, np); }
+                np
+            }
             // Resolve existing index binding FIRST so duplicate provider IDs across distinct indices stay isolated!
             let pos = if let Some(idx) = idx_opt {
                 if let Some(&p) = slot_by_idx.get(&idx) {
@@ -178,12 +175,8 @@ pub(super) fn assemble_compat_sse<R: BufRead>(reader: R) -> Result<Value> {
                             let prev_complete = !tool_calls[p].1.is_empty()
                                 && parse_tool_args_checked(&Value::String(tool_calls[p].2.clone()), false).1.is_none();
                             ensure!(prev_complete, "conflicting SSE tool_call index reuse before previous call completed");
-                            let np = tool_calls.len();
-                            tool_calls.push((String::new(), String::new(), String::new(), None));
-                            slot_by_idx.insert(idx, np);
-                            np
+                            alloc_slot(&mut tool_calls, &mut slot_by_idx, Some(idx))
                         } else if tool_calls[p].0.is_empty() {
-                            // If another unindexed slot already owns `nid`, reject conflicting populated anonymous slot.
                             if let Some(other) = tool_calls.iter().rposition(|e| e.0 == nid) {
                                 if other != p && (!tool_calls[p].1.is_empty() || !tool_calls[p].2.is_empty()) {
                                     bail!("conflicting SSE tool_call index/id reconciliation");
@@ -194,36 +187,15 @@ pub(super) fn assemble_compat_sse<R: BufRead>(reader: R) -> Result<Value> {
                         } else { p }
                     } else { p }
                 } else if let Some(existing) = id_opt.and_then(|nid| tool_calls.iter().rposition(|e| e.0 == nid)) {
-                    // Only bind an unbound existing ID slot to this new index; if already bound elsewhere, allocate new slot.
-                    if slot_by_idx.values().any(|&p| p == existing) {
-                        let np = tool_calls.len();
-                        tool_calls.push((String::new(), String::new(), String::new(), None));
-                        slot_by_idx.insert(idx, np);
-                        np
-                    } else {
-                        slot_by_idx.insert(idx, existing);
-                        existing
-                    }
-                } else {
-                    let np = tool_calls.len();
-                    tool_calls.push((String::new(), String::new(), String::new(), None));
-                    slot_by_idx.insert(idx, np);
-                    np
-                }
+                    if slot_by_idx.values().any(|&p| p == existing) { alloc_slot(&mut tool_calls, &mut slot_by_idx, Some(idx)) }
+                    else { slot_by_idx.insert(idx, existing); existing }
+                } else { alloc_slot(&mut tool_calls, &mut slot_by_idx, Some(idx)) }
             } else if let Some(nid) = id_opt {
                 let matches: Vec<usize> = tool_calls.iter().enumerate().filter(|(_, e)| e.0 == nid).map(|(i, _)| i).collect();
                 ensure!(matches.len() <= 1, "ambiguous unindexed SSE tool_call id '{nid}' matches {} slots", matches.len());
-                if let Some(&existing) = matches.first() {
-                    existing
-                } else {
-                    let np = tool_calls.len();
-                    tool_calls.push((String::new(), String::new(), String::new(), None));
-                    np
-                }
+                matches.first().copied().unwrap_or_else(|| alloc_slot(&mut tool_calls, &mut slot_by_idx, None))
             } else if tool_calls.is_empty() {
-                let np = tool_calls.len();
-                tool_calls.push((String::new(), String::new(), String::new(), None));
-                np
+                alloc_slot(&mut tool_calls, &mut slot_by_idx, None)
             } else {
                 ensure!(tool_calls.len() == 1, "ambiguous unindexed SSE tool_call fragment across {} active calls", tool_calls.len());
                 0
@@ -402,8 +374,7 @@ fn strip_images(history: &mut [Value], only_latest: bool) -> usize {
     removed
 }
 
-pub fn strip_latest_images_from_history(history: &mut [Value]) -> usize { strip_images(history, true) }
-pub fn strip_images_from_history(history: &mut [Value]) -> usize { strip_images(history, false) }
+pub fn strip_images_from_history(history: &mut [Value], only_latest: bool) -> usize { strip_images(history, only_latest) }
 
 fn append_msg_note(obj: &mut serde_json::Map<String, Value>, note: &str) {
     let prev = obj.get("content").and_then(Value::as_str).unwrap_or("");

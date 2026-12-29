@@ -56,13 +56,13 @@ impl Shared {
 
     fn dispatch_proactive_say(self: &Arc<Self>, sid: &str, text: String, workspace: Option<String>, ack_items: Vec<(PathBuf, String)>, err_label: &str) -> bool {
         let tg = self.resolve_telegram_chat(sid);
-        let (model, prof) = if self.is_telegram_session(sid) { self.telegram_model_override.lock().unwrap().clone() } else { (None, None) };
-        if let Some(p) = prof.filter(|p| !crate::model::has_saved_profile(&self.providers_dir, p)) {
+        let (model, prof) = if self.is_telegram_session(sid) { self.telegram_model_state() } else { (None, None) };
+        if let Some(p) = crate::setup::missing_profile(&self.providers_dir, prof.as_deref()) {
             self.deliver_proactive_result(sid, tg, Err(anyhow::anyhow!("Profile '{p}' was removed. Use /model default or /model <profile> to switch.")), err_label);
             return false;
         }
         let stop_typing = tg.as_ref().map(|(base, tok, cid)| telegram::start_typing(base, tok, *cid));
-        let res = run_say_with_acks(self, sid.to_owned(), text, Vec::new(), None, model, None, false, workspace, None, None, None, ack_items);
+        let res = run_say_with_acks(self, SayArgs { session: sid.to_owned(), text, model, workspace, ack_items, ..SayArgs::default() });
         if let Some(flag) = stop_typing { flag.store(true, Ordering::Relaxed); }
         let ok = res.as_ref().is_ok_and(|v| v["cancelled"].as_bool() != Some(true));
         self.deliver_proactive_result(sid, tg, res, err_label);
@@ -117,15 +117,21 @@ impl Shared {
     }
 
     pub fn drain_spooled_events(self: &Arc<Self>, session: &str, err_label: String) {
+        let prep_batch = |batch: Vec<(PathBuf, Event)>| {
+            let ws = batch[0].1.workspace.clone();
+            let prompt = batch.iter().map(|(_, ev)| ev.format_prompt()).collect::<Vec<_>>().join("\n\n");
+            let items: Vec<(PathBuf, String)> = batch.into_iter().map(|(p, ev)| (p, ev.id)).collect();
+            let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+            (ws, prompt, items, paths)
+        };
         let sid = session::sanitize_session_id(session);
         {
             let _eg = self.events_lock.lock().unwrap();
             if self.is_steerable(&sid) {
                 let batch = self.claim_next_batch(&sid, true);
                 if !batch.is_empty() {
-                    let text = batch.iter().map(|(_, ev)| ev.format_prompt()).collect::<Vec<_>>().join("\n\n");
-                    let items: Vec<(PathBuf, String)> = batch.into_iter().map(|(p, ev)| (p, ev.id)).collect();
-                    let mut cg = ClaimGuard(self, items.iter().map(|(p, _)| p.clone()).collect());
+                    let (_, text, items, paths) = prep_batch(batch);
+                    let mut cg = ClaimGuard(self, paths);
                     if self.try_steer_with_acks(&sid, text, Vec::new(), items, None) { cg.1.clear(); return; }
                 }
             }
@@ -138,10 +144,7 @@ impl Shared {
         loop {
             let pending = { let _eg = self.events_lock.lock().unwrap(); self.claim_next_batch(&sid, false) };
             if pending.is_empty() { break; }
-            let workspace = pending[0].1.workspace.clone();
-            let prompt = pending.iter().map(|(_, ev)| ev.format_prompt()).collect::<Vec<_>>().join("\n\n");
-            let ack_items: Vec<(PathBuf, String)> = pending.into_iter().map(|(p, ev)| (p, ev.id)).collect();
-            let claim_paths: Vec<PathBuf> = ack_items.iter().map(|(p, _)| p.clone()).collect();
+            let (workspace, prompt, ack_items, claim_paths) = prep_batch(pending);
             let _cg = ClaimGuard(self, claim_paths.clone());
             if !self.dispatch_proactive_say(&sid, prompt, workspace, ack_items, &err_label) || claim_paths.iter().any(|p| p.exists()) { break; }
         }
@@ -182,6 +185,11 @@ impl Shared {
         }))
     }
 
+    pub fn wake_ask_answer(self: &Arc<Self>, session: &str, ask_id: &str, question: &str, choice: &str) {
+        let ev = Event::new(Origin::Internal, format!("handoff-ask:{ask_id}"), format!("[Decision answered (id={ask_id})] Question: {question}\nChoice: {choice}"), Vec::new());
+        self.wake_session(session, ev, format!("Decision ({ask_id})"));
+    }
+
     pub(crate) fn start_ask(self: &Arc<Self>, session: &str, question: String, options: Vec<String>, ttl: Option<u64>) -> Result<Value> {
         anyhow::ensure!(!question.trim().is_empty() && !options.is_empty(), "ask requires a question and at least one option");
         let (sid, ttl_s, ask_id) = (session::sanitize_session_id(session), ttl.unwrap_or(300).clamp(30, 1800), format!("q-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
@@ -193,10 +201,7 @@ impl Shared {
             return Ok(json!({"id": ask_id, "status": "pending", "channel": "telegram", "expires_in_s": ttl_s}));
         }
         let (sh, sid2, q2, id2) = (self.clone(), sid.clone(), question.clone(), ask_id.clone());
-        let hook: handoff::DoneHook = Arc::new(move |choice| {
-            let ev = Event::new(Origin::Internal, format!("handoff-ask:{id2}"), format!("[Decision answered (id={id2})] Question: {q2}\nChoice: {choice}"), Vec::new());
-            sh.wake_session(&sid2, ev, format!("Decision ({id2})"));
-        });
+        let hook: handoff::DoneHook = Arc::new(move |choice| sh.wake_ask_answer(&sid2, &id2, &q2, choice));
         match self.handoff_hub.register_ask(&question, options, ttl_s, Some(hook))? {
             Some((url, exp)) => Ok(json!({"id": ask_id, "status": "pending", "channel": "url", "url": url, "expires_in_s": exp})),
             None => Ok(json!({"id": ask_id, "status": "unavailable", "ready": false})),
@@ -223,57 +228,50 @@ pub(super) fn spawn_disconnect_watcher(stream: &TcpStream, shared: &Arc<Shared>,
     (Some(done), Some(cancel))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_say(shared: &Shared, session: String, text: String, images: Vec<String>, parent_session: Option<String>, model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, workspace: Option<String>, route: Option<String>, route_mode: Option<String>, external_cancel: Option<Arc<AtomicBool>>) -> Result<Value> {
-    run_say_with_acks(shared, session, text, images, parent_session, model_ov, max_rounds, fresh, workspace, route, route_mode, external_cancel, Vec::new())
+#[derive(Default)]
+pub(super) struct SayArgs {
+    pub session: String, pub text: String, pub images: Vec<String>, pub parent_session: Option<String>,
+    pub model: Option<String>, pub max_rounds: Option<usize>, pub fresh: bool, pub workspace: Option<String>,
+    pub route: Option<String>, pub route_mode: Option<String>, pub external_cancel: Option<Arc<AtomicBool>>,
+    pub ack_items: Vec<(PathBuf, String)>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_say_with_acks(shared: &Shared, session: String, text: String, images: Vec<String>, parent_session: Option<String>, model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, workspace: Option<String>, route: Option<String>, route_mode: Option<String>, external_cancel: Option<Arc<AtomicBool>>, ack_items: Vec<(PathBuf, String)>) -> Result<Value> {
-    let paths = SessionPaths::from_root_with_workspace(&shared.state_dir, &session, workspace.map(PathBuf::from));
+pub(super) fn run_say_with_acks(shared: &Shared, mut args: SayArgs) -> Result<Value> {
+    let paths = SessionPaths::from_root_with_workspace(&shared.state_dir, &args.session, args.workspace.take().map(PathBuf::from));
     let lock = shared.session_lock(&paths.session_id);
     let _g = lock.lock().unwrap();
-    let cancel = external_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    let clean_parent = parent_session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(session::sanitize_session_id);
+    let cancel = args.external_cancel.take().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let clean_parent = args.parent_session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(session::sanitize_session_id);
     if clean_parent.as_deref().is_some_and(|p| shared.active_cancels.lock().unwrap().get(p).is_some_and(|f| f.load(Ordering::Relaxed))) { cancel.store(true, Ordering::Relaxed); }
     if cancel.load(Ordering::Relaxed) {
         return Ok(serde_json::to_value(agent::TurnOutput { session: paths.session_id.clone(), reply: "Stopped.".into(), files: Vec::new(), meter: paths.load_meter(), cancelled: true, stopped_reason: Some("cancelled".into()) })?);
     }
     let _turn_guard = shared.register_turn(&paths.session_id, clean_parent.as_deref(), cancel.clone())?;
-    let val = run_say_registered(shared, &paths, text, images, clean_parent, model_ov, max_rounds, fresh, route, route_mode, cancel, ack_items)?;
+    let val = run_say_registered(shared, &paths, args, clean_parent, cancel)?;
     let _ = write_json(&paths.last_turn_path(), &val, true);
     Ok(val)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_say_registered(shared: &Shared, paths: &SessionPaths, text: String, images: Vec<String>, clean_parent: Option<String>, model_ov: Option<String>, max_rounds: Option<usize>, fresh: bool, route: Option<String>, route_mode: Option<String>, cancel: Arc<AtomicBool>, initial_acks: Vec<(PathBuf, String)>) -> Result<Value> {
+fn run_say_registered(shared: &Shared, paths: &SessionPaths, args: SayArgs, clean_parent: Option<String>, cancel: Arc<AtomicBool>) -> Result<Value> {
     let _session_lock = crate::control::acquire_session_lock(paths, 2_000)?;
-    if fresh { paths.ensure_dirs()?; paths.reset()?; }
+    if args.fresh { paths.ensure_dirs()?; paths.reset()?; }
     let mut opts = shared.options.clone();
-    if let Some(cap) = max_rounds { opts.max_rounds = cap.clamp(1, agent::MAX_ALLOWED_ROUNDS); }
-    if route.is_some() || route_mode.is_some() { opts.route_policy = crate::control::RoutePolicy::from_args(route.as_deref(), route_mode.as_deref()); }
-    let effective_text = if clean_parent.is_some() { format!("[Subagent worker: complete your task directly in bash; do NOT spawn nested `yohaku chat` subagents, and do NOT modify `$YOHAKU_GLOBAL_MEMORY`, `$YOHAKU_MEMORY_DIR`, or `$YOHAKU_SKILLS`—return findings to your parent.]\n{text}") } else { text };
+    if let Some(cap) = args.max_rounds { opts.max_rounds = cap.clamp(1, agent::MAX_ALLOWED_ROUNDS); }
+    if args.route.is_some() || args.route_mode.is_some() { opts.route_policy = crate::control::RoutePolicy::from_args(args.route.as_deref(), args.route_mode.as_deref()); }
+    let effective_text = if clean_parent.is_some() { format!("[Subagent worker: complete your task directly in bash; do NOT spawn nested `yohaku chat` subagents, and do NOT modify `$YOHAKU_GLOBAL_MEMORY`, `$YOHAKU_MEMORY_DIR`, or `$YOHAKU_SKILLS`—return findings to your parent.]\n{}", args.text) } else { args.text };
     let allow_steer = clean_parent.is_none() && !effective_text.starts_with("[Scheduled task:");
     let mut provider = shared.provider.clone();
-    if let Some(m) = model_ov.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(m) = args.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         provider = provider.resolve_override_in(m, &shared.providers_dir, session::env_str)?;
     } else if allow_steer && opts.route_policy.is_active() {
-        let sel = crate::control::select_turn_provider(&provider, paths, &shared.providers_dir, None, &opts.route_policy, opts.max_rounds);
-        if let Some(reason) = sel.unavailable_reason { bail!("{reason}"); }
-        provider = sel.provider;
-        opts.active_tier = sel.active_tier;
-        opts.active_spec = sel.active_spec;
-        opts.profile_key = sel.profile_key;
-        opts.failover_specs = sel.failover_specs;
-        opts.admission_gen = sel.admission_gen;
-        opts.providers_dir = Some(shared.providers_dir.clone());
-        opts.provider_epoch_suffix = sel.provider_epoch_suffix;
-        if let Some(d) = sel.decision { shared.log_event(&paths.session_id, &format!("route {:?}->{:?} ({:?}: {})", d.from, d.to, d.mode, d.reason)); }
+        let (routed, dec) = opts.apply_selected_route(&provider, paths, &shared.providers_dir)?;
+        provider = routed;
+        if let Some(d) = dec { shared.log_event(&paths.session_id, &format!("route {:?}->{:?} ({:?}: {})", d.from, d.to, d.mode, d.reason)); }
     }
     let (client, sid) = (ModelClient::new(provider)?, paths.session_id.clone());
-    opts.ack_items = initial_acks;
+    opts.ack_items = args.ack_items;
     if allow_steer { opts.steer_queue = Some(shared.attach_steer_queue(&sid)); }
-    let result = agent::run_turn(&client, paths, &opts, &effective_text, &images, &cancel, |ev| shared.log_event(&sid, ev));
+    let result = agent::run_turn(&client, paths, &opts, &effective_text, &args.images, &cancel, |ev| shared.log_event(&sid, ev));
     if allow_steer {
         let (_unconsumed, held_claims) = shared.detach_steer_queue_keeping_claims(&sid);
         let _cg = ClaimGuard(shared, held_claims);
@@ -281,11 +279,10 @@ fn run_say_registered(shared: &Shared, paths: &SessionPaths, text: String, image
     Ok(serde_json::to_value(result?)?)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_detached_say(shared: &Arc<Shared>, session: String, text: String, images: Vec<String>, parent_session: Option<String>, model: Option<String>, max_rounds: Option<usize>, fresh: bool, workspace: Option<String>, route: Option<String>, route_mode: Option<String>) -> Result<Value> {
-    let paths = SessionPaths::from_root_with_workspace(&shared.state_dir, &session, workspace.map(PathBuf::from));
+pub(super) fn spawn_detached_say(shared: &Arc<Shared>, mut args: SayArgs) -> Result<Value> {
+    let paths = SessionPaths::from_root_with_workspace(&shared.state_dir, &args.session, args.workspace.take().map(PathBuf::from));
     let sid = paths.session_id.clone();
-    let clean_parent = parent_session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(session::sanitize_session_id);
+    let clean_parent = args.parent_session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(session::sanitize_session_id);
     anyhow::ensure!(clean_parent.as_deref() != Some(sid.as_str()), "cannot --detach into the current session '{sid}'; specify a distinct -s <worker>");
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = shared.register_detached_turn(&sid, clean_parent.as_deref(), cancel.clone())?;
@@ -293,7 +290,7 @@ pub(super) fn spawn_detached_say(shared: &Arc<Shared>, session: String, text: St
     thread::spawn(move || {
         let lock = sh.session_lock(&paths.session_id);
         let _g = lock.lock().unwrap();
-        let payload = run_say_registered(&sh, &paths, text, images, clean_parent, model, max_rounds, fresh, route, route_mode, cancel, Vec::new())
+        let payload = run_say_registered(&sh, &paths, args, clean_parent, cancel)
             .unwrap_or_else(|e| json!({"session": paths.session_id, "error": format!("{e:#}"), "completed_at_ms": session::now_ms()}));
         let _ = write_json(&paths.last_turn_path(), &payload, true);
         drop(guard);

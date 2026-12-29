@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}, sync::Arc};
 
 pub fn repair_orphaned_tool_calls(history: Vec<Value>) -> Vec<Value> { repair_orphaned_tool_calls_inner(None, None, history) }
+#[cfg(test)]
 pub fn repair_orphaned_tool_calls_with_runs(paths: &SessionPaths, history: Vec<Value>) -> Vec<Value> { repair_orphaned_tool_calls_inner(Some(paths), None, history) }
 pub(super) fn repair_orphaned_tool_calls_for_turn(paths: &SessionPaths, turn_round: Option<(&str, usize)>, history: Vec<Value>) -> Vec<Value> { repair_orphaned_tool_calls_inner(Some(paths), turn_round, history) }
 
@@ -97,31 +98,26 @@ pub(super) fn attach_in_turn_reasoning(history: &[Value], reasoning: &ReasoningM
     attached.then_some(out)
 }
 
-pub(super) fn estimate_reasoning_map_tokens(reasoning: &ReasoningMap) -> u64 {
-    fn est_block(blk: &Value) -> u64 {
-        let mut tok = 0u64;
-        if let Some(s) = blk["reasoning_content"].as_str().filter(|s| !s.is_empty()).or_else(|| blk["thinking"].as_str().filter(|s| !s.is_empty())) {
-            tok += memory::estimate_str_tokens(s);
-        }
-        if let Some(enc) = blk["encrypted_content"].as_str() { tok += (enc.len() as u64).div_ceil(4); }
-        if let Some(arr) = blk["summary"].as_array() {
-            for part in arr { if let Some(t) = part["text"].as_str() { tok += memory::estimate_str_tokens(t); } }
-        }
-        if let Some(arr) = blk["reasoning_details"].as_array() {
-            for d in arr {
-                if let Some(t) = d["text"].as_str().or_else(|| d["summary"].as_str()) { tok += memory::estimate_str_tokens(t); }
-                if let Some(enc) = d["data"].as_str() { tok += (enc.len() as u64).div_ceil(4); }
-            }
-        }
-        if let Some(arr) = blk["_order"].as_array() {
-            for entry in arr { if entry["k"].as_str() == Some("r") { tok += est_block(&entry["v"]); } }
-        }
-        tok
+pub(super) fn walk_reasoning(blk: &Value, visit: &mut impl FnMut(&str, bool)) {
+    if let Some(s) = blk["reasoning_content"].as_str().filter(|s| !s.is_empty()).or_else(|| blk["thinking"].as_str().filter(|s| !s.is_empty())) { visit(s, false); }
+    if let Some(enc) = blk["encrypted_content"].as_str() { visit(enc, true); }
+    for part in blk["summary"].as_array().into_iter().flatten() { if let Some(t) = part["text"].as_str().filter(|s| !s.is_empty()) { visit(t, false); } }
+    for d in blk["reasoning_details"].as_array().into_iter().flatten() {
+        if let Some(t) = d["text"].as_str().filter(|s| !s.is_empty()).or_else(|| d["summary"].as_str().filter(|s| !s.is_empty())) { visit(t, false); }
+        if let Some(enc) = d["data"].as_str() { visit(enc, true); }
     }
+    for entry in blk["_order"].as_array().into_iter().flatten() {
+        if entry["k"].as_str() == Some("r") { walk_reasoning(&entry["v"], visit); }
+    }
+}
+
+pub(super) fn estimate_reasoning_map_tokens(reasoning: &ReasoningMap) -> u64 {
     let (mut seen, mut tok) = (HashSet::<usize>::new(), 0u64);
     for entry in reasoning.values() {
         if seen.insert(Arc::as_ptr(entry) as usize) {
-            for blk in &entry.2 { tok += est_block(blk); }
+            for blk in &entry.2 {
+                walk_reasoning(blk, &mut |s, opaque| tok += if opaque { (s.len() as u64).div_ceil(4) } else { memory::estimate_str_tokens(s) });
+            }
         }
     }
     tok
@@ -233,7 +229,7 @@ pub fn record_observation(paths: &SessionPaths, files: &[PathBuf], note: Option<
         media_paths.push(dest.display().to_string());
         sources.push(p.display().to_string());
     }
-    let clean_note = note.map(str::trim).filter(|s| !s.is_empty()).map(|s| secrets::redact(s, &secrets::resolve_all(&paths.root))).unwrap_or_default();
+    let clean_note = note.map(str::trim).filter(|s| !s.is_empty()).map(|s| secrets::resolve_with_redactor(&paths.root).1.redact_str(s).into_owned()).unwrap_or_default();
     let manifest_name = format!("observe-{}-{}.json", now_ms(), &uuid::Uuid::new_v4().simple().to_string()[..8]);
     let manifest_path = match run_dir { Some(dir) => { fs::create_dir_all(dir)?; dir.join(manifest_name) } None => paths.runs.join(manifest_name) };
     write_json(&manifest_path, &json!({"note": clean_note, "media": media_paths, "sources": sources}), true)?;

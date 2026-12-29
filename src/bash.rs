@@ -22,7 +22,7 @@ const DEFAULT_MAX_RUN_DIRS: usize = 200;
 const OVERSIZED_CMD_BYTES: usize = if cfg!(windows) { 24 * 1024 } else { 64 * 1024 };
 const STRIPPED_PROVIDER_KEYS: &[&str] = &["TELEGRAM_BOT_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "YOHAKU_MODEL_KEY", "YOHAKU_ATIF_PATH"];
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct BashResult {
     pub exit_code: i32, pub timed_out: bool, pub cancelled: bool, pub duration_ms: u64, pub output: String,
     #[serde(skip_serializing_if = "Option::is_none")] pub truncated_log: Option<String>,
@@ -39,7 +39,7 @@ pub(crate) fn compact_receipts_enabled() -> bool {
 }
 
 impl BashResult {
-    fn cancelled(duration_ms: u64) -> Self { Self { exit_code: -1, timed_out: false, cancelled: true, duration_ms, output: String::new(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: 0, stderr_bytes: 0, bg_process_alive: false, killed_by_signal: None, session_tag: None } }
+    fn cancelled(duration_ms: u64) -> Self { Self { exit_code: -1, cancelled: true, duration_ms, ..Self::default() } }
 
     /// Lossless Marginal Receipt Coding for ALL clean outputs (successes, failures, timeouts, truncations, sessions):
     /// applies terminal quotient pi_tty ONLY to the model-facing view (leaving `self.output` & ATIF verbatim),
@@ -58,8 +58,9 @@ impl BashResult {
                 if self.cancelled { compact.push_str(" cancelled"); }
                 compact.push_str(&format!(" {}ms stdout={} stderr={}", self.duration_ms, self.stdout_bytes, self.stderr_bytes));
                 if let Some(p) = &self.truncated_log { compact.push_str(" log="); compact.push_str(p); }
-                if let Some(p) = &self.stdout_path { if self.truncated_log.as_deref() != Some(p.as_str()) { compact.push_str(" stdout_path="); compact.push_str(p); } }
-                if let Some(p) = &self.stderr_path { if self.truncated_log.as_deref() != Some(p.as_str()) { compact.push_str(" stderr_path="); compact.push_str(p); } }
+                for (k, v) in [(" stdout_path=", &self.stdout_path), (" stderr_path=", &self.stderr_path)] {
+                    if let Some(p) = v.as_deref().filter(|&p| self.truncated_log.as_deref() != Some(p)) { compact.push_str(k); compact.push_str(p); }
+                }
                 if !cleaned.is_empty() { compact.push('\n'); compact.push_str(&cleaned); }
                 return compact;
             }
@@ -95,13 +96,14 @@ pub(crate) fn clean_terminal_preview(raw: &str) -> String {
     enum St { Text, Esc, Csi(usize), Osc(usize), OscEsc(usize) }
     let cr_only = !raw.contains('\n');
     let (mut st, mut out, mut line_start, mut pending_cr) = (St::Text, String::with_capacity(raw.len()), 0usize, false);
+    let push_nl = |out: &mut String, line_start: &mut usize, pending_cr: &mut bool| { *pending_cr = false; out.push('\n'); *line_start = out.len(); };
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
         match st {
             St::Text => match c {
                 '\x1b' => st = St::Esc,
                 '\r' => { pending_cr = true; }
-                '\n' => { pending_cr = false; out.push('\n'); line_start = out.len(); }
+                '\n' => push_nl(&mut out, &mut line_start, &mut pending_cr),
                 '\x08' => { if out.len() > line_start { out.pop(); } }
                 '\u{FEFF}' => {}
                 _ => {
@@ -118,37 +120,48 @@ pub(crate) fn clean_terminal_preview(raw: &str) -> String {
                 '(' | ')' | '*' | '+' => { let _ = chars.next(); st = St::Text; }
                 _ => st = St::Text,
             },
-            St::Csi(n) => if c == '\n' { pending_cr = false; out.push('\n'); line_start = out.len(); st = St::Text; } else if ('@'..='~').contains(&c) || n >= 256 { st = St::Text; } else { st = St::Csi(n + 1); },
+            St::Csi(n) => if c == '\n' { push_nl(&mut out, &mut line_start, &mut pending_cr); st = St::Text; } else if ('@'..='~').contains(&c) || n >= 256 { st = St::Text; } else { st = St::Csi(n + 1); },
             St::Osc(n) => match c {
                 '\x07' => st = St::Text,
                 '\x1b' => st = St::OscEsc(n + 1),
-                '\n' => { pending_cr = false; out.push('\n'); line_start = out.len(); st = St::Text; }
+                '\n' => { push_nl(&mut out, &mut line_start, &mut pending_cr); st = St::Text; }
                 _ if n >= 256 => st = St::Text,
                 _ => st = St::Osc(n + 1),
             },
-            St::OscEsc(n) => st = if c == '\\' { St::Text } else if c == '\n' { pending_cr = false; out.push('\n'); line_start = out.len(); St::Text } else if n >= 256 { St::Text } else { St::Osc(n + 1) },
+            St::OscEsc(n) => st = if c == '\\' { St::Text } else if c == '\n' { push_nl(&mut out, &mut line_start, &mut pending_cr); St::Text } else if n >= 256 { St::Text } else { St::Osc(n + 1) },
         }
     }
     out
 }
 
-struct StreamOut {
-    file: Option<File>, file_written: usize, file_cap: usize, file_capped: bool, write_failed: bool,
-    head: Vec<u8>, tail: VecDeque<u8>, total_bytes: usize,
-    diag: Option<diag::DiagBasis>,
+struct CappedLog { file: Option<File>, written: usize, cap: usize, capped: bool, write_failed: bool }
+impl CappedLog {
+    fn open(path: &Path, cap: usize) -> Self {
+        let (file, write_failed) = match open_private_file(path) { Ok(f) => (Some(f), false), Err(_) => (None, true) };
+        Self { file, written: 0, cap, capped: false, write_failed }
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let Some(f) = self.file.as_mut() else { return };
+        if self.written < self.cap {
+            let take = (self.cap - self.written).min(bytes.len());
+            if f.write_all(&bytes[..take]).is_ok() { self.written += take; if take < bytes.len() { self.capped = true; } } else { self.write_failed = true; }
+        } else { self.capped = true; }
+    }
+    fn flush(&mut self) { if let Some(mut f) = self.file.take() { let _ = f.flush(); } }
+    fn note(&self, path: &Path) -> String {
+        if self.write_failed { "log file write failed".into() }
+        else if self.capped { format!("first {} bytes saved at {}", self.written, path.display()) }
+        else { format!("saved at {}", path.display()) }
+    }
 }
+
+struct StreamOut { log: CappedLog, head: Vec<u8>, tail: VecDeque<u8>, total_bytes: usize, diag: Option<diag::DiagBasis> }
 
 impl StreamOut {
     fn emit(&mut self, bytes: &[u8]) {
         if bytes.is_empty() { return; }
         self.total_bytes += bytes.len();
-        if let Some(f) = self.file.as_mut() {
-            if self.file_written < self.file_cap {
-                let take = (self.file_cap - self.file_written).min(bytes.len());
-                if f.write_all(&bytes[..take]).is_ok() { self.file_written += take; } else { self.write_failed = true; }
-                if take < bytes.len() { self.file_capped = true; }
-            } else { self.file_capped = true; }
-        }
+        self.log.write(bytes);
         if self.head.len() < STREAM_HEAD_CAP { self.head.extend_from_slice(&bytes[..(STREAM_HEAD_CAP - self.head.len()).min(bytes.len())]); }
         if bytes.len() >= STREAM_TAIL_CAP {
             self.tail.clear(); self.tail.extend(&bytes[bytes.len() - STREAM_TAIL_CAP..]);
@@ -169,11 +182,7 @@ impl StreamOut {
     }
 
     fn ensure_diag_finished(&mut self) -> &diag::DiagBasis {
-        let d = self.diag.get_or_insert_with(|| {
-            let mut basis = diag::DiagBasis::default();
-            basis.push_bytes(&self.head);
-            basis
-        });
+        let d = self.diag.get_or_insert_with(|| { let mut basis = diag::DiagBasis::default(); basis.push_bytes(&self.head); basis });
         d.finish();
         d
     }
@@ -183,8 +192,7 @@ struct StreamSink { out: StreamOut, closed: bool, redactor: secrets::RedactorStr
 
 impl StreamSink {
     fn new(path: &Path, redactor: Arc<secrets::Redactor>, file_cap: usize) -> Self {
-        let (file, write_failed) = match open_private_file(path) { Ok(f) => (Some(f), false), Err(_) => (None, true) };
-        Self { out: StreamOut { file, file_written: 0, file_cap, file_capped: false, write_failed, head: Vec::new(), tail: VecDeque::new(), total_bytes: 0, diag: None }, closed: false, redactor: secrets::RedactorStream::new(redactor) }
+        Self { out: StreamOut { log: CappedLog::open(path, file_cap), head: Vec::new(), tail: VecDeque::new(), total_bytes: 0, diag: None }, closed: false, redactor: secrets::RedactorStream::new(redactor) }
     }
 
     fn push(&mut self, chunk: &[u8]) {
@@ -198,29 +206,29 @@ impl StreamSink {
         let out = &mut self.out;
         self.redactor.finish(&mut |b| out.emit(b));
         if let Some(d) = self.out.diag.as_mut() { d.finish(); }
-        if let Some(mut f) = self.out.file.take() { let _ = f.flush(); }
+        self.out.log.flush();
         self.closed = true;
     }
 
     fn preview_bounded(&self, path: &Path, max_bytes: usize, head_pct: usize) -> (String, bool) {
         let o = &self.out;
         if o.total_bytes == 0 || max_bytes == 0 { return (String::new(), o.total_bytes > 0); }
-        let note = if o.write_failed { "log file write failed".into() }
-            else if o.file_capped { format!("first {} bytes saved at {}", o.file_written, path.display()) }
-            else { format!("saved at {}", path.display()) };
-        if o.total_bytes <= STREAM_HEAD_CAP {
-            let s = String::from_utf8_lossy(&o.head);
+        let note = o.log.note(path);
+        let full_raw: Option<std::borrow::Cow<'_, [u8]>> = if o.total_bytes <= STREAM_HEAD_CAP {
+            Some(std::borrow::Cow::Borrowed(&o.head))
+        } else {
+            let cap = o.head.len() + o.tail.len();
+            (o.total_bytes <= cap).then(|| {
+                let tail: Vec<u8> = o.tail.iter().copied().collect();
+                std::borrow::Cow::Owned([o.head.as_slice(), &tail[cap - o.total_bytes..]].concat())
+            })
+        };
+        if let Some(raw) = full_raw {
+            let s = String::from_utf8_lossy(&raw);
             if s.len() <= max_bytes { return (s.into_owned(), false); }
-            return (format_raw_head_tail_bounded(&o.head, &o.head, o.total_bytes, max_bytes, head_pct, &note), true);
+            return (format_raw_head_tail_bounded(&raw, &raw, o.total_bytes, max_bytes, head_pct, &note), true);
         }
         let tail: Vec<u8> = o.tail.iter().copied().collect();
-        let cap = o.head.len() + tail.len();
-        if o.total_bytes <= cap {
-            let full = [o.head.as_slice(), &tail[cap - o.total_bytes..]].concat();
-            let s = String::from_utf8_lossy(&full);
-            if s.len() <= max_bytes { return (s.into_owned(), false); }
-            return (format_raw_head_tail_bounded(&full, &full, o.total_bytes, max_bytes, head_pct, &note), true);
-        }
         (format_raw_head_tail_bounded(&o.head, &tail, o.total_bytes, max_bytes, head_pct, &note), true)
     }
 }
@@ -269,9 +277,11 @@ fn format_raw_head_tail_bounded(head_raw: &[u8], tail_raw: &[u8], total_bytes: u
     if out.len() <= max_bytes { out } else { out[..floor_char_boundary(&out, max_bytes)].to_owned() }
 }
 
-fn clamp_utf8_head_tail(s: &str, max_bytes: usize, orig_total: usize, note: &str) -> String {
-    if s.len() <= max_bytes { return s.to_owned(); }
-    format_raw_head_tail_bounded(s.as_bytes(), s.as_bytes(), orig_total.max(s.len()), max_bytes, 50, note)
+fn create_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)); }
+    Ok(())
 }
 
 fn open_private_file(path: &Path) -> Result<File> {
@@ -298,6 +308,7 @@ pub fn run(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, command: &str
     run_call_inner(paths, chrome, None, &format!("run-{}-{}", now_ms(), &uuid::Uuid::new_v4().simple().to_string()[..8]), command, timeout_s, None, false, cancelled, true)
 }
 
+#[cfg(test)]
 pub fn run_call(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, call_id: &str, command: &str, timeout_s: u64, cancelled: &Arc<AtomicBool>) -> Result<BashResult> {
     run_call_inner(paths, chrome, None, call_id, command, timeout_s, None, false, cancelled, true)
 }
@@ -307,7 +318,14 @@ pub fn run_call_in_turn(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, 
     run_call_inner(paths, chrome, turn_id, call_id, command, timeout_s, max_output_bytes, pipefail, cancelled, false)
 }
 
-pub fn prune_old_runs_in(runs_dir: &Path) { prune_old_runs(runs_dir, env_parse("YOHAKU_MAX_RUN_DIRS", DEFAULT_MAX_RUN_DIRS)); }
+pub fn prune_old_runs_in(runs_dir: &Path) {
+    let max_dirs = env_parse("YOHAKU_MAX_RUN_DIRS", DEFAULT_MAX_RUN_DIRS);
+    let Ok(rd) = fs::read_dir(runs_dir) else { return };
+    let mut dirs: Vec<_> = rd.filter_map(Result::ok).filter(|e| e.path().is_dir() && e.path().join("meta.json").is_file()).map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), e.path())).collect();
+    if dirs.len() <= max_dirs { return; }
+    dirs.sort_by_key(|(t, _)| *t);
+    for (_, p) in &dirs[..dirs.len() - max_dirs] { let _ = fs::remove_dir_all(p); }
+}
 
 fn configure_child_env(cmd: &mut Command, paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, safe_id: &str, run_dir: &Path) -> Arc<secrets::Redactor> {
     cmd.current_dir(&paths.workspace)
@@ -339,9 +357,7 @@ fn run_call_inner(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, turn_i
     let out_budget = max_output_bytes.unwrap_or_else(|| env_parse("YOHAKU_MAX_OUTPUT_BYTES", MAX_OUTPUT_BYTES)).clamp(1024, 65_536);
     let run_dir = run_dir_for_turn(paths, turn_id, call_id);
     let safe_id = run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("run").to_owned();
-    fs::create_dir_all(&run_dir).with_context(|| format!("create {}", run_dir.display()))?;
-    #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)); }
+    create_private_dir(&run_dir)?;
     let (stdout_file, stderr_file) = (run_dir.join("stdout"), run_dir.join("stderr"));
 
     let effective_cmd = if pipefail && cfg!(unix) { format!("set -o pipefail\n{command}") } else { command.to_owned() };
@@ -403,12 +419,20 @@ fn run_call_inner(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, turn_i
 
 struct SessionBuf {
     unread: Vec<u8>, dropped_unread: usize, total_bytes: usize, last_rx: Instant, exited: Option<i32>,
-    readers_alive: usize, log: Option<File>, log_written: usize, log_cap: usize, log_capped: bool, log_write_failed: bool,
+    readers_alive: usize, log: CappedLog,
 }
 
 impl SessionBuf {
-    fn drain_unread(&mut self) -> (Vec<u8>, usize) {
-        (std::mem::take(&mut self.unread), std::mem::take(&mut self.dropped_unread))
+    fn drain_formatted(&mut self, log_path: &Path, max_bytes: usize) -> (String, bool, usize, usize, Option<i32>) {
+        let (raw, dropped) = (std::mem::take(&mut self.unread), std::mem::take(&mut self.dropped_unread));
+        let note = self.log.note(log_path);
+        let (out, trunc) = if raw.is_empty() && dropped == 0 { (String::new(), false) } else {
+            let prefix = if dropped > 0 { format!("[dropped {dropped} earlier unread bytes; {note}]\n") } else { String::new() };
+            let s = String::from_utf8_lossy(&raw);
+            if prefix.len() + s.len() <= max_bytes { (format!("{prefix}{s}"), false) }
+            else { (format!("{prefix}{}", format_raw_head_tail_bounded(&raw, &raw, raw.len(), max_bytes.saturating_sub(prefix.len()), 25, &note)), true) }
+        };
+        (out, trunc, raw.len(), dropped, self.exited)
     }
 }
 
@@ -444,8 +468,8 @@ impl PersistentSession {
             g = ng;
             if res.timed_out() { break; }
         }
-        if let Some(mut f) = g.log.take() { let _ = f.flush(); }
-        let (code, written, total) = (g.exited.unwrap_or(-1), g.log_written, g.total_bytes);
+        g.log.flush();
+        let (code, written, total) = (g.exited.unwrap_or(-1), g.log.written, g.total_bytes);
         drop(g);
         let _ = write_json(&self.run_dir.join("meta.json"), &json!({"session": self.name, "exit_code": code, "stdout_bytes": total, "stdout_persisted_bytes": written, "stdout_path": self.log_path.display().to_string(), "completed_at_ms": now_ms()}), true);
     }
@@ -545,6 +569,17 @@ fn write_stdin_bounded(sess: &PersistentSession, payload: &[u8], deadline: Insta
     }
 }
 
+fn read_retry(r: &mut impl Read, buf: &mut [u8]) -> Option<usize> {
+    loop {
+        match r.read(buf) {
+            Ok(0) => return None,
+            Ok(n) => return Some(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
 fn spawn_session_reader<R: Read + Send + 'static>(pipe: Option<R>, state: Arc<(Mutex<SessionBuf>, Condvar)>, redactor: Arc<secrets::Redactor>) {
     let Some(mut r) = pipe else {
         let mut g = state.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -559,16 +594,7 @@ fn spawn_session_reader<R: Read + Send + 'static>(pipe: Option<R>, state: Arc<(M
             let mut g = state.0.lock().unwrap_or_else(|e| e.into_inner());
             g.total_bytes += b.len();
             g.last_rx = Instant::now();
-            let (cap, written) = (g.log_cap, g.log_written);
-            if written < cap {
-                let take = (cap - written).min(b.len());
-                let wrote = g.log.as_mut().map(|f| f.write_all(&b[..take]).is_ok());
-                match wrote {
-                    Some(true) => { g.log_written += take; if take < b.len() { g.log_capped = true; } }
-                    Some(false) => { g.log_write_failed = true; }
-                    None => {}
-                }
-            } else if g.log.is_some() { g.log_capped = true; }
+            g.log.write(b);
             if g.unread.len() + b.len() > 1024 * 1024 {
                 let drop_n = (g.unread.len() + b.len()).saturating_sub(1024 * 1024).min(g.unread.len());
                 g.unread.drain(..drop_n);
@@ -577,14 +603,7 @@ fn spawn_session_reader<R: Read + Send + 'static>(pipe: Option<R>, state: Arc<(M
             g.unread.extend_from_slice(b);
             state.1.notify_all();
         };
-        loop {
-            match r.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => rs.push(&chunk[..n], &mut emit),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
+        while let Some(n) = read_retry(&mut r, &mut chunk) { rs.push(&chunk[..n], &mut emit); }
         rs.finish(&mut emit);
         let mut g = state.0.lock().unwrap_or_else(|e| e.into_inner());
         g.readers_alive = g.readers_alive.saturating_sub(1);
@@ -604,21 +623,19 @@ pub fn run_session_call(
     let out_budget = max_output_bytes.unwrap_or_else(|| env_parse("YOHAKU_MAX_OUTPUT_BYTES", MAX_OUTPUT_BYTES)).clamp(1024, 65_536);
 
     if kill {
-        let removed = pool.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-        let Some(sess) = removed else {
-            return Ok(BashResult { exit_code: 0, timed_out: false, cancelled: false, duration_ms: 0, output: String::new(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: 0, stderr_bytes: 0, bg_process_alive: false, killed_by_signal: None, session_tag: Some(format!("{key} alive=false killed=not_found")) });
+        let Some(sess) = pool.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&key) else {
+            return Ok(BashResult { session_tag: Some(format!("{key} alive=false killed=not_found")), ..BashResult::default() });
         };
         // Kill process group immediately to unblock any active waiter/writer, then acquire op_lock before draining final output.
         sess.terminate_only();
         let _op_guard = sess.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         sess.finish_drain(Duration::from_millis(200));
-        let (drained, dropped, exit_code, log_capped, log_failed, log_written) = {
-            let mut g = sess.state.0.lock().unwrap_or_else(|e| e.into_inner());
-            let (d, dr) = g.drain_unread();
-            (d, dr, g.exited.unwrap_or(0), g.log_capped, g.log_write_failed, g.log_written)
-        };
-        let (out, trunc) = format_session_output(&drained, dropped, &sess.log_path, log_capped, log_failed, log_written, out_budget);
-        return Ok(BashResult { exit_code, timed_out: false, cancelled: false, duration_ms: start.elapsed().as_millis() as u64, output: out, truncated_log: trunc.then(|| sess.log_path.display().to_string()), stdout_path: None, stderr_path: None, stdout_bytes: drained.len(), stderr_bytes: 0, bg_process_alive: false, killed_by_signal: None, session_tag: Some(format!("{key} alive=false killed=true")) });
+        let (out, trunc, nbytes, _, exited) = sess.state.0.lock().unwrap_or_else(|e| e.into_inner()).drain_formatted(&sess.log_path, out_budget);
+        return Ok(BashResult {
+            exit_code: exited.unwrap_or(0), duration_ms: start.elapsed().as_millis() as u64, output: out,
+            truncated_log: trunc.then(|| sess.log_path.display().to_string()), stdout_bytes: nbytes,
+            session_tag: Some(format!("{key} alive=false killed=true")), ..BashResult::default()
+        });
     }
 
     let sess = {
@@ -628,9 +645,7 @@ pub fn run_session_call(
         } else {
             if map.len() >= 16 { bail!("too many active persistent sessions (max 16); kill an unused session first"); }
             let run_dir = run_dir_for_turn(paths, turn_id, call_id);
-            fs::create_dir_all(&run_dir).with_context(|| format!("create {}", run_dir.display()))?;
-            #[cfg(unix)]
-            { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)); }
+            create_private_dir(&run_dir)?;
             let log_path = run_dir.join(format!("session-{key}.log"));
             let file_cap = env_parse("YOHAKU_MAX_RUN_LOG_BYTES", DEFAULT_MAX_RUN_LOG_BYTES);
             let mut cmd = build_persistent_shell_command();
@@ -639,10 +654,9 @@ pub fn run_session_call(
             let mut child = cmd.spawn().context("spawn persistent shell")?;
             let pid = child.id();
             let stdin = child.stdin.take();
-            let (log, log_write_failed) = match open_private_file(&log_path) { Ok(f) => (Some(f), false), Err(_) => (None, true) };
             let state = Arc::new((Mutex::new(SessionBuf {
                 unread: Vec::new(), dropped_unread: 0, total_bytes: 0, last_rx: Instant::now(), exited: None,
-                readers_alive: 2, log, log_written: 0, log_cap: file_cap, log_capped: false, log_write_failed,
+                readers_alive: 2, log: CappedLog::open(&log_path, file_cap),
             }), Condvar::new()));
             spawn_session_reader(child.stdout.take(), state.clone(), redactor.clone());
             spawn_session_reader(child.stderr.take(), state.clone(), redactor);
@@ -707,35 +721,17 @@ pub fn run_session_call(
         remove_exact(pool, &key, &sess);
     }
 
-    let (drained, dropped, exited, log_capped, log_failed, log_written) = {
-        let mut g = sess.state.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (d, dr) = g.drain_unread();
-        (d, dr, g.exited, g.log_capped, g.log_write_failed, g.log_written)
-    };
-    let (out, trunc) = format_session_output(&drained, dropped, &sess.log_path, log_capped, log_failed, log_written, out_budget);
+    let (out, trunc, nbytes, dropped, exited) = sess.state.0.lock().unwrap_or_else(|e| e.into_inner()).drain_formatted(&sess.log_path, out_budget);
     let alive = exited.is_none();
     let mut tag = format!("{key} alive={alive}");
     if let Some(pat) = &matched { tag.push_str(&format!(" matched={}", pat.replace(['\n', '\r'], " "))); }
     if dropped > 0 { tag.push_str(&format!(" dropped_bytes={dropped}")); }
     Ok(BashResult {
-        exit_code: exited.unwrap_or(0), timed_out: false, cancelled: cancelled.load(Ordering::Relaxed),
+        exit_code: exited.unwrap_or(0), cancelled: cancelled.load(Ordering::Relaxed),
         duration_ms: start.elapsed().as_millis() as u64, output: out,
         truncated_log: (trunc || dropped > 0).then(|| sess.log_path.display().to_string()),
-        stdout_path: None, stderr_path: None, stdout_bytes: drained.len(), stderr_bytes: 0,
-        bg_process_alive: alive, killed_by_signal: None, session_tag: Some(tag),
+        stdout_bytes: nbytes, bg_process_alive: alive, session_tag: Some(tag), ..BashResult::default()
     })
-}
-
-fn format_session_output(raw: &[u8], dropped: usize, log_path: &Path, log_capped: bool, log_failed: bool, log_written: usize, max_bytes: usize) -> (String, bool) {
-    if raw.is_empty() && dropped == 0 { return (String::new(), false); }
-    let note = if log_failed { "log file write failed".into() }
-        else if log_capped { format!("first {log_written} bytes saved at {}", log_path.display()) }
-        else { format!("saved at {}", log_path.display()) };
-    let prefix = if dropped > 0 { format!("[dropped {dropped} earlier unread bytes; {note}]\n") } else { String::new() };
-    let s = String::from_utf8_lossy(raw);
-    if prefix.len() + s.len() <= max_bytes { return (format!("{prefix}{s}"), false); }
-    let body = format_raw_head_tail_bounded(raw, raw, raw.len(), max_bytes.saturating_sub(prefix.len()), 25, &note);
-    (format!("{prefix}{body}"), true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -747,7 +743,7 @@ fn render_final_output(
     let mut es = err_sink.lock().unwrap_or_else(|e| e.into_inner());
     os.finish();
     es.finish();
-    let (ob, ow, eb, ew) = (os.out.total_bytes, os.out.file_written, es.out.total_bytes, es.out.file_written);
+    let (ob, ow, eb, ew) = (os.out.total_bytes, os.out.log.written, es.out.total_bytes, es.out.log.written);
     let failed = exit_code != 0 || timed_out || cancelled;
     let head_pct = if failed { 25 } else { 50 };
     let truncated = ob + eb > max_output_bytes;
@@ -796,17 +792,9 @@ fn render_final_output(
     if eb > 0 { parts.push(format!("[stderr]\n{}", es.preview_bounded(stderr_file, err_cap.max(512), head_pct).0)); }
     let mut combined = parts.join("\n\n");
     if combined.len() > max_output_bytes {
-        combined = clamp_utf8_head_tail(&combined, max_output_bytes, combined.len(), &format!("logs in {}", run_dir.display()));
+        combined = format_raw_head_tail_bounded(combined.as_bytes(), combined.as_bytes(), combined.len(), max_output_bytes, 50, &format!("logs in {}", run_dir.display()));
     }
     (ob, ow, eb, ew, combined, true)
-}
-
-fn prune_old_runs(runs_dir: &Path, max_dirs: usize) {
-    let Ok(rd) = fs::read_dir(runs_dir) else { return };
-    let mut dirs: Vec<_> = rd.filter_map(Result::ok).filter(|e| e.path().is_dir() && e.path().join("meta.json").is_file()).map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), e.path())).collect();
-    if dirs.len() <= max_dirs { return; }
-    dirs.sort_by_key(|(t, _)| *t);
-    for (_, p) in &dirs[..dirs.len() - max_dirs] { let _ = fs::remove_dir_all(p); }
 }
 
 #[cfg(unix)]
@@ -834,15 +822,7 @@ impl ReaderHandle {
     }
 
     fn wait_cut(self, deadline: Instant) {
-        let (mtx, cv) = &*self.done;
-        let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
-        while !*guard {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
-            let (g, res) = cv.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
-            guard = g;
-            if res.timed_out() { break; }
-        }
-        drop(guard);
+        self.wait_natural_eof(deadline);
         if self.handle.is_finished() { let _ = self.handle.join(); }
     }
 }
@@ -873,12 +853,9 @@ fn drain_nonblocking_bounded<R: Read + AsRawFd>(r: &mut R, sink: &Mutex<StreamSi
     if old < 0 || unsafe { libc::fcntl(pfd, libc::F_SETFL, old | libc::O_NONBLOCK) } != 0 { return; }
     let mut drained = 0usize;
     while drained < 256 * 1024 {
-        match r.read(chunk) {
-            Ok(0) => break,
-            Ok(n) => { sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]); drained += n; }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
+        let Some(n) = read_retry(r, chunk) else { break };
+        sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]);
+        drained += n;
     }
     let _ = unsafe { libc::fcntl(pfd, libc::F_SETFL, old) };
 }
@@ -907,12 +884,9 @@ fn spawn_reader<R: Read + AsRawFd + Send + 'static>(pipe: Option<R>, wake: (Owne
                     let mut rem = avail.max(0) as usize;
                     while rem > 0 {
                         let want = rem.min(chunk.len());
-                        match r.read(&mut chunk[..want]) {
-                            Ok(0) => break,
-                            Ok(n) => { sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]); rem = rem.saturating_sub(n); }
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => break,
-                        }
+                        let Some(n) = read_retry(&mut r, &mut chunk[..want]) else { break };
+                        sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]);
+                        rem = rem.saturating_sub(n);
                     }
                 } else { drain_nonblocking_bounded(&mut r, &sink, &mut chunk); }
                 cut = true; signal_done(); break;
@@ -931,14 +905,7 @@ fn spawn_reader<R: Read + AsRawFd + Send + 'static>(pipe: Option<R>, wake: (Owne
             struct DrainGuard;
             impl Drop for DrainGuard { fn drop(&mut self) { DETACHED_DRAINERS.fetch_sub(1, Ordering::Relaxed); } }
             let _g = DrainGuard;
-            loop {
-                match r.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(_) => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
+            while read_retry(&mut r, &mut chunk).is_some() {}
         } else { DETACHED_DRAINERS.fetch_sub(1, Ordering::Relaxed); }
     });
     Some(ReaderHandle { wake_w: Some(wake_w), done, handle })
@@ -958,66 +925,46 @@ impl ReaderHandle {
 fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>, sink: Arc<Mutex<StreamSink>>) -> Option<ReaderHandle> {
     pipe.map(|mut r| ReaderHandle(thread::spawn(move || {
         let mut chunk = [0u8; 4096];
-        loop {
-            match r.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
+        while let Some(n) = read_retry(&mut r, &mut chunk) { sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]); }
     })))
+}
+
+fn resolve_shell() -> (String, bool) {
+    if let Some(custom) = env_str("YOHAKU_SHELL") {
+        let l = custom.to_ascii_lowercase();
+        let is_ps = ["pwsh", "pwsh.exe", "powershell", "powershell.exe"].iter().any(|s| l.ends_with(s));
+        return (custom, is_ps);
+    }
+    #[cfg(unix)]
+    { (if Path::new("/bin/bash").is_file() { "/bin/bash" } else { "/bin/sh" }.into(), false) }
+    #[cfg(windows)]
+    { (if Command::new("pwsh").arg("-Version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() { "pwsh" } else { "powershell.exe" }.into(), true) }
 }
 
 fn build_shell_command(command: &str, run_dir: &Path) -> Result<(Command, EphemeralScript)> {
     let oversized = command.len() > OVERSIZED_CMD_BYTES || (cfg!(windows) && command.encode_utf16().count() > 24 * 1024);
     let script_path = if oversized {
-        let ext = if cfg!(windows) { "ps1" } else { "sh" };
-        let p = run_dir.join(format!("cmd-{}.{ext}", uuid::Uuid::new_v4().simple()));
-        let mut f = open_private_file(&p)?;
-        f.write_all(command.as_bytes())?;
+        let p = run_dir.join(format!("cmd-{}.{}", uuid::Uuid::new_v4().simple(), if cfg!(windows) { "ps1" } else { "sh" }));
+        open_private_file(&p)?.write_all(command.as_bytes())?;
         Some(p)
     } else { None };
     let guard = EphemeralScript(script_path.clone());
-    if let Some(custom) = env_str("YOHAKU_SHELL") {
-        let mut c = Command::new(&custom);
-        let l = custom.to_ascii_lowercase();
-        if ["pwsh", "pwsh.exe", "powershell", "powershell.exe"].iter().any(|s| l.ends_with(s)) {
-            if let Some(sp) = script_path { c.args(["-NoProfile", "-NonInteractive", "-File"]).arg(sp); }
-            else { c.args(["-NoProfile", "-NonInteractive", "-Command", command]); }
-        } else if let Some(sp) = script_path { c.arg(sp); } else { c.args(["-c", command]); }
-        return Ok((c, guard));
+    let (shell, is_ps) = resolve_shell();
+    let mut c = Command::new(&shell);
+    match (is_ps, script_path) {
+        (true, Some(sp)) => { c.args(["-NoProfile", "-NonInteractive", "-File"]).arg(sp); }
+        (true, None) => { c.args(["-NoProfile", "-NonInteractive", "-Command", command]); }
+        (false, Some(sp)) => { c.arg(sp); }
+        (false, None) => { c.args(["-c", command]); }
     }
-    #[cfg(unix)]
-    {
-        let mut c = Command::new(if std::path::Path::new("/bin/bash").is_file() { "/bin/bash" } else { "/bin/sh" });
-        if let Some(sp) = script_path { c.arg(sp); } else { c.args(["-c", command]); }
-        Ok((c, guard))
-    }
-    #[cfg(windows)]
-    {
-        let mut c = Command::new(if Command::new("pwsh").arg("-Version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() { "pwsh" } else { "powershell.exe" });
-        if let Some(sp) = script_path { c.args(["-NoProfile", "-NonInteractive", "-File"]).arg(sp); }
-        else { c.args(["-NoProfile", "-NonInteractive", "-Command", command]); }
-        Ok((c, guard))
-    }
+    Ok((c, guard))
 }
 
 fn build_persistent_shell_command() -> Command {
-    if let Some(custom) = env_str("YOHAKU_SHELL") {
-        let mut c = Command::new(&custom);
-        let l = custom.to_ascii_lowercase();
-        if ["pwsh", "pwsh.exe", "powershell", "powershell.exe"].iter().any(|s| l.ends_with(s)) { c.args(["-NoProfile", "-NoLogo", "-Command", "-"]); }
-        return c;
-    }
-    #[cfg(unix)]
-    { Command::new(if std::path::Path::new("/bin/bash").is_file() { "/bin/bash" } else { "/bin/sh" }) }
-    #[cfg(windows)]
-    {
-        let mut c = Command::new(if Command::new("pwsh").arg("-Version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() { "pwsh" } else { "powershell.exe" });
-        c.args(["-NoProfile", "-NoLogo", "-Command", "-"]);
-        c
-    }
+    let (shell, is_ps) = resolve_shell();
+    let mut c = Command::new(&shell);
+    if is_ps { c.args(["-NoProfile", "-NoLogo", "-Command", "-"]); }
+    c
 }
 
 fn kill_tree(pid: u32) {

@@ -1,6 +1,5 @@
 use crate::session::{read_json, write_json};
 use anyhow::{ensure, Context, Result};
-use base64::Engine;
 use std::{borrow::Cow, collections::{BTreeMap, HashMap, VecDeque}, fs, io::Write, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, Mutex, OnceLock}, time::{Duration, Instant, SystemTime}};
 
 const KEYCHAIN_SERVICE: &str = "yohaku-secret";
@@ -208,18 +207,6 @@ impl AcMatcher {
 #[derive(Clone)]
 pub struct Redactor { raw_ac: AcMatcher, dec_ac: AcMatcher, max_b64_span: usize, max_hex_span: usize }
 
-fn secret_variants(secrets: &BTreeMap<String, String>) -> Vec<String> {
-    let mut out = Vec::new();
-    for val in secrets.values().filter(|v| v.len() >= 4) {
-        out.push(val.clone());
-        if val.contains("\r\n") {
-            let lf = val.replace("\r\n", "\n");
-            if lf.len() >= 4 { out.push(lf); }
-        }
-    }
-    out
-}
-
 impl Redactor {
     fn from_matchers(raw_ac: AcMatcher, dec_ac: AcMatcher) -> Self {
         let max_b64_span = if dec_ac.max_len > 0 { ((dec_ac.max_len * 4) / 3).saturating_mul(2).saturating_add(256) } else { 0 };
@@ -229,24 +216,30 @@ impl Redactor {
 
     pub fn from_map(secrets: &BTreeMap<String, String>) -> Self {
         let (mut raw_pats, mut dec_pats): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
-        for val in secret_variants(secrets) {
+        let mut add = |val: &str| {
             raw_pats.push(val.as_bytes().to_vec());
             dec_pats.push(val.as_bytes().to_vec());
             let enc: String = url::form_urlencoded::byte_serialize(val.as_bytes()).collect();
             if enc != val { raw_pats.push(enc.into_bytes()); }
-            if let Ok(js) = serde_json::to_string(&val) {
+            if let Ok(js) = serde_json::to_string(val) {
                 let inner = js.trim_matches('"');
                 if inner != val && inner.len() >= 4 { raw_pats.push(inner.as_bytes().to_vec()); }
+            }
+        };
+        for val in secrets.values().filter(|v| v.len() >= 4) {
+            add(val);
+            if val.contains("\r\n") {
+                let lf = val.replace("\r\n", "\n");
+                if lf.len() >= 4 { add(&lf); }
             }
         }
         Self::from_matchers(AcMatcher::build(raw_pats.iter().map(Vec::as_slice)), AcMatcher::build(dec_pats.iter().map(Vec::as_slice)))
     }
 
+    #[cfg(test)]
     pub fn from_needles(needles: &[String]) -> Self {
         let pats: Vec<&[u8]> = needles.iter().filter(|s| !s.is_empty()).map(String::as_bytes).collect();
-        let raw_ac = AcMatcher::build(pats.iter().copied());
-        let dec_ac = AcMatcher::build(pats.into_iter().filter(|p| p.len() >= 4));
-        Self::from_matchers(raw_ac, dec_ac)
+        Self::from_matchers(AcMatcher::build(pats.iter().copied()), AcMatcher::build(pats.into_iter().filter(|p| p.len() >= 4)))
     }
 
     pub fn is_empty(&self) -> bool { self.raw_ac.max_len == 0 && self.dec_ac.max_len == 0 }
@@ -261,66 +254,61 @@ impl Redactor {
     }
 }
 
-pub fn redact_with_redactor<'a>(input: &'a str, red: &Arc<Redactor>) -> Cow<'a, str> { red.redact_str(input) }
+#[derive(Default)]
+struct PosRing { base: u64, pos: VecDeque<u64> }
+impl PosRing {
+    fn clear(&mut self) { self.base = 0; self.pos.clear(); }
+    fn evict_span(&mut self, pos: u64, max_span: u64) { while self.pos.front().is_some_and(|&p| pos.saturating_sub(p) > max_span) { self.pos.pop_front(); self.base += 1; } }
+    fn push_capped(&mut self, pos: u64, cap: usize) { self.pos.push_back(pos); while self.pos.len() > cap { self.pos.pop_front(); self.base += 1; } }
+    fn tail_holdback(&self, keep: usize) -> Option<u64> { (keep > 0).then(|| self.pos.get(self.pos.len().saturating_sub(keep)).copied()).flatten() }
+    fn resolve(&self, abs_idx: u64) -> Option<u64> { abs_idx.checked_sub(self.base).and_then(|i| self.pos.get(i as usize).copied()).or_else(|| self.pos.front().copied()) }
+}
 
 pub struct RedactorStream {
     red: Arc<Redactor>, pos: u64, held_base: u64, held: VecDeque<u8>, active_end: Option<u64>, pending: VecDeque<(u64, u64)>,
-    q_raw: u32, q_b64: [u32; 4], acc24: u32, b64_n: u64, b64_base: u64, b64_pos: VecDeque<u64>, b64_pad_rem: u8,
-    q_hex: [u32; 2], acc8: u8, hex_n: u64, hex_base: u64, hex_pos: VecDeque<u64>, csi: u8, pending_bs: bool, any_match: bool,
+    q_raw: u32, q_b64: [u32; 4], acc24: u32, b64_n: u64, b64_ring: PosRing, b64_pad_rem: u8,
+    q_hex: [u32; 2], acc8: u8, hex_n: u64, hex_ring: PosRing, csi: u8, pending_bs: bool, any_match: bool,
 }
 
 impl RedactorStream {
     pub fn new(red: Arc<Redactor>) -> Self {
         Self {
             red, pos: 0, held_base: 0, held: VecDeque::new(), active_end: None, pending: VecDeque::new(),
-            q_raw: 0, q_b64: [0; 4], acc24: 0, b64_n: 0, b64_base: 0, b64_pos: VecDeque::new(), b64_pad_rem: 0,
-            q_hex: [0; 2], acc8: 0, hex_n: 0, hex_base: 0, hex_pos: VecDeque::new(), csi: 0, pending_bs: false, any_match: false,
+            q_raw: 0, q_b64: [0; 4], acc24: 0, b64_n: 0, b64_ring: PosRing::default(), b64_pad_rem: 0,
+            q_hex: [0; 2], acc8: 0, hex_n: 0, hex_ring: PosRing::default(), csi: 0, pending_bs: false, any_match: false,
         }
     }
-    pub fn is_noop(&self) -> bool { self.red.is_empty() }
-    fn reset_b64(&mut self) { self.q_b64 = [0; 4]; self.acc24 = 0; self.b64_n = 0; self.b64_base = 0; self.b64_pos.clear(); }
-    fn reset_hex(&mut self) { self.q_hex = [0; 2]; self.acc8 = 0; self.hex_n = 0; self.hex_base = 0; self.hex_pos.clear(); }
+    fn reset_b64(&mut self) { self.q_b64 = [0; 4]; self.acc24 = 0; self.b64_n = 0; self.b64_ring.clear(); }
+    fn reset_hex(&mut self) { self.q_hex = [0; 2]; self.acc8 = 0; self.hex_n = 0; self.hex_ring.clear(); }
     fn reset_encoded(&mut self) { self.reset_b64(); self.reset_hex(); self.b64_pad_rem = 0; }
 
     fn safe_limit(&self) -> u64 {
         // Exact zero-latency holdback: no future raw_ac match can start before `pos - depth(q_raw)`.
         let mut safe = self.pos.saturating_sub(u64::from(self.red.raw_ac.depth(self.q_raw)));
-        if !self.b64_pos.is_empty() {
+        if !self.b64_ring.pos.is_empty() {
             let max_d = self.q_b64.iter().map(|&q| self.red.dec_ac.depth(q) as usize).max().unwrap_or(0);
-            let keep = if max_d > 0 {
-                ((max_d * 8 + 12) / 6) + 3
-            } else {
-                // Only hold trailing partial base64 symbols if their unresolved bits can complete into a dec_ac start byte.
+            let keep = if max_d > 0 { ((max_d * 8 + 12) / 6) + 3 } else {
                 let bits = self.b64_n * 6;
                 let can_complete = (0..4usize).any(|p| {
                     let off = 2 * p as u64;
                     if bits <= off { return false; }
                     let rem = ((bits - off) & 7) as u32;
                     if rem == 0 { return false; }
-                    let prefix = self.acc24 & ((1u32 << rem) - 1);
-                    let shift = 8 - rem;
+                    let (prefix, shift) = (self.acc24 & ((1u32 << rem) - 1), 8 - rem);
                     (0..(1u32 << shift)).any(|lo| self.red.dec_ac.can_start(((prefix << shift) | lo) as u8))
                 });
                 if can_complete { 3 } else { 0 }
             };
-            if keep > 0 {
-                let idx = self.b64_pos.len().saturating_sub(keep);
-                if let Some(&p) = self.b64_pos.get(idx) { safe = safe.min(p); }
-            }
+            if let Some(p) = self.b64_ring.tail_holdback(keep) { safe = safe.min(p); }
         }
-        if !self.hex_pos.is_empty() {
+        if !self.hex_ring.pos.is_empty() {
             let max_d = self.q_hex.iter().map(|&q| self.red.dec_ac.depth(q) as usize).max().unwrap_or(0);
-            let keep = if max_d > 0 {
-                max_d * 2 + 2
-            } else {
+            let keep = if max_d > 0 { max_d * 2 + 2 } else {
                 // Trailing hex digit is always the unresolved high nibble for the alternate hex phase regardless of hex_n parity.
                 let hi = (self.acc8 & 0x0F) << 4;
-                if (0..16u8).any(|lo| self.red.dec_ac.can_start(hi | lo)) { 1 } else { 0 }
+                usize::from((0..16u8).any(|lo| self.red.dec_ac.can_start(hi | lo)))
             };
-            if keep > 0 {
-                let idx = self.hex_pos.len().saturating_sub(keep);
-                if let Some(&p) = self.hex_pos.get(idx) { safe = safe.min(p); }
-            }
+            if let Some(p) = self.hex_ring.tail_holdback(keep) { safe = safe.min(p); }
         }
         safe
     }
@@ -354,9 +342,8 @@ impl RedactorStream {
 
     fn step_encoded(&mut self, b: u8, pos: u64) {
         if self.red.dec_ac.max_len == 0 { return; }
-        let (bs, hs) = (self.red.max_b64_span as u64, self.red.max_hex_span as u64);
-        while self.b64_pos.front().is_some_and(|&p| pos.saturating_sub(p) > bs) { self.b64_pos.pop_front(); self.b64_base += 1; }
-        while self.hex_pos.front().is_some_and(|&p| pos.saturating_sub(p) > hs) { self.hex_pos.pop_front(); self.hex_base += 1; }
+        self.b64_ring.evict_span(pos, self.red.max_b64_span as u64);
+        self.hex_ring.evict_span(pos, self.red.max_hex_span as u64);
         if b == b'=' && self.b64_pad_rem > 0 {
             if self.active_end == Some(pos) || self.pending.back().is_some_and(|&(_, e)| e == pos) { self.add_interval(pos, pos + 1); }
             self.b64_pad_rem -= 1; self.reset_b64(); self.reset_hex(); return;
@@ -378,9 +365,8 @@ impl RedactorStream {
         let d64 = B64_LUT[b as usize];
         if d64 < 64 {
             self.acc24 = ((self.acc24 << 6) | u32::from(d64)) & 0x00FF_FFFF;
-            self.b64_n += 1; self.b64_pos.push_back(pos);
-            let cap = (self.red.dec_ac.max_len * 4) / 3 + 8;
-            while self.b64_pos.len() > cap { self.b64_pos.pop_front(); self.b64_base += 1; }
+            self.b64_n += 1;
+            self.b64_ring.push_capped(pos, (self.red.dec_ac.max_len * 4) / 3 + 8);
             let (bits, mut pad_need) = (self.b64_n * 6, 0u8);
             for p in 0..4usize {
                 let o = (bits + 8 - (2 * p as u64)) & 7;
@@ -389,7 +375,7 @@ impl RedactorStream {
                     self.q_b64[p] = ns;
                     let ml = self.red.dec_ac.match_len(ns);
                     if ml > 0 {
-                        if let Some(rs) = ((bits - o - u64::from(ml) * 8) / 6).checked_sub(self.b64_base).and_then(|i| self.b64_pos.get(i as usize).copied()).or_else(|| self.b64_pos.front().copied()) {
+                        if let Some(rs) = self.b64_ring.resolve((bits - o - u64::from(ml) * 8) / 6) {
                             self.add_interval(rs, pos + 1);
                             pad_need = pad_need.max(match o { 4 if (self.acc24 & 0x0F) == 0 => 2, 2 if (self.acc24 & 0x03) == 0 => 1, _ => 0 });
                         }
@@ -402,16 +388,15 @@ impl RedactorStream {
         let d16 = HEX_LUT[b as usize];
         if d16 < 16 {
             self.acc8 = (self.acc8 << 4) | d16;
-            self.hex_n += 1; self.hex_pos.push_back(pos);
-            let cap = self.red.dec_ac.max_len * 2 + 4;
-            while self.hex_pos.len() > cap { self.hex_pos.pop_front(); self.hex_base += 1; }
+            self.hex_n += 1;
+            self.hex_ring.push_capped(pos, self.red.dec_ac.max_len * 2 + 4);
             if self.hex_n >= 2 {
                 let p = (self.hex_n & 1) as usize;
                 let ns = self.red.dec_ac.step(self.q_hex[p], self.acc8);
                 self.q_hex[p] = ns;
                 let ml = self.red.dec_ac.match_len(ns);
                 if ml > 0 {
-                    if let Some(rs) = (self.hex_n - u64::from(ml) * 2).checked_sub(self.hex_base).and_then(|i| self.hex_pos.get(i as usize).copied()).or_else(|| self.hex_pos.front().copied()) {
+                    if let Some(rs) = self.hex_ring.resolve(self.hex_n - u64::from(ml) * 2) {
                         self.add_interval(rs, pos + 1);
                     }
                 }
@@ -468,35 +453,6 @@ impl RedactorStream {
     fn finish_collect(&mut self, out: &mut Vec<u8>) -> bool { if !self.any_match { return false; } self.flush_to(self.pos, true, &mut |c| out.extend_from_slice(c)); true }
 }
 
-pub fn needles(secrets: &BTreeMap<String, String>) -> Vec<String> {
-    let mut list = Vec::new();
-    for val in secret_variants(secrets) {
-        let enc: String = url::form_urlencoded::byte_serialize(val.as_bytes()).collect();
-        if enc != val { list.push(enc); }
-        let b64 = base64::engine::general_purpose::STANDARD.encode(val.as_bytes());
-        if b64.len() >= 6 { list.push(b64); }
-        let b64u = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(val.as_bytes());
-        if b64u.len() >= 6 { list.push(b64u); }
-        if let Ok(js) = serde_json::to_string(&val) {
-            let inner = js.trim_matches('"');
-            if inner != val && inner.len() >= 4 { list.push(inner.to_owned()); }
-        }
-        list.push(val);
-    }
-    list.sort_by_key(|b| std::cmp::Reverse(b.len()));
-    list.dedup();
-    list
-}
-
-pub fn redact_cow<'a>(input: &'a str, needles: &[String]) -> Cow<'a, str> {
-    if input.is_empty() || needles.is_empty() { return Cow::Borrowed(input); }
-    Arc::new(Redactor::from_needles(needles)).redact_str(input)
-}
-pub fn redact_with_needles(input: &str, needles: &[String]) -> String { redact_cow(input, needles).into_owned() }
-pub fn redact(input: &str, secrets: &BTreeMap<String, String>) -> String {
-    if input.is_empty() || secrets.is_empty() { input.to_owned() } else { Arc::new(Redactor::from_map(secrets)).redact_str(input).into_owned() }
-}
-
 fn update_index(state_dir: &Path, name: &str, insert: bool) -> Result<bool> {
     let mut names = list_names(state_dir);
     let changed = if insert { let add = !names.iter().any(|n| n == name); if add { names.push(name.to_owned()); names.sort(); } add }
@@ -516,6 +472,7 @@ fn load_file_vault(state_dir: &Path) -> BTreeMap<String, String> { read_json(&st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
 
     #[test]
     fn normalizes_and_redacts_secrets() {
@@ -523,7 +480,7 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert("STORE_API_KEY".into(), "S3cr3t!Pass#9".into());
         let b64 = base64::engine::general_purpose::STANDARD.encode("S3cr3t!Pass#9");
-        let scrubbed = redact(&format!("logged in with S3cr3t!Pass#9 and encoded {b64} and S3cr3t%21Pass%239"), &map);
+        let scrubbed = redactor_for_map(&map).redact_str(&format!("logged in with S3cr3t!Pass#9 and encoded {b64} and S3cr3t%21Pass%239")).into_owned();
         assert!(!scrubbed.contains("S3cr3t!Pass#9") && !scrubbed.contains(&b64) && !scrubbed.contains("S3cr3t%21Pass%239"));
         assert_eq!(scrubbed.matches("[REDACTED]").count(), 3);
 

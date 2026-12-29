@@ -336,7 +336,7 @@ fn detached_turn_survives_eof_propagates_workspace_and_writes_status() {
     assert!(!tail["events"].as_array().unwrap().is_empty());
 
     // Self-targeting --detach must fail cleanly instead of deadlocking.
-    let self_err = spawn_detached_say(&shared, "same".into(), "hi".into(), vec![], Some("same".into()), None, None, false, None, None, None);
+    let self_err = spawn_detached_say(&shared, SayArgs { session: "same".into(), text: "hi".into(), parent_session: Some("same".into()), ..SayArgs::default() });
     assert!(self_err.is_err());
 }
 
@@ -469,8 +469,8 @@ fn concurrent_detached_registration_rejects_duplicate_and_proactive_non_tg_ignor
     let (sh1, sh2) = (shared.clone(), shared.clone());
     let b = Arc::new(std::sync::Barrier::new(2));
     let (b1, b2) = (b.clone(), b.clone());
-    let r1 = thread::spawn(move || { b1.wait(); spawn_detached_say(&sh1, "dup".into(), "a".into(), vec![], None, None, None, false, None, None, None) });
-    let r2 = thread::spawn(move || { b2.wait(); spawn_detached_say(&sh2, "dup".into(), "b".into(), vec![], None, None, None, false, None, None, None) });
+    let r1 = thread::spawn(move || { b1.wait(); spawn_detached_say(&sh1, SayArgs { session: "dup".into(), text: "a".into(), ..SayArgs::default() }) });
+    let r2 = thread::spawn(move || { b2.wait(); spawn_detached_say(&sh2, SayArgs { session: "dup".into(), text: "b".into(), ..SayArgs::default() }) });
     let oks = [r1.join().unwrap().is_ok(), r2.join().unwrap().is_ok()].into_iter().filter(|&x| x).count();
     assert_eq!(oks, 1);
 

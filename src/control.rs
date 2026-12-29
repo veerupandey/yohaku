@@ -19,6 +19,9 @@ const BENIGN_EXIT1_CMDS: &[&str] = &["grep", "rg", "egrep", "fgrep", "ag", "ack"
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteMode { #[default] Off, Shadow, Auto }
+impl RouteMode {
+    pub fn as_str(self) -> &'static str { match self { Self::Auto => "auto", Self::Shadow => "shadow", Self::Off => "off" } }
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,10 +74,12 @@ impl RoutePolicy {
 
 // ---- Cross-Process Kernel-Managed Session & Health Locks (RAII, thread-reentrant) ----
 
-#[cfg(unix)]
-struct HeldLock { refs: usize, file: File }
-#[cfg(not(unix))]
-struct HeldLock { refs: usize, path: PathBuf }
+enum LockHandle {
+    File(File),
+    #[cfg(not(unix))]
+    Sentinel(PathBuf),
+}
+struct HeldLock { refs: usize, handle: LockHandle }
 thread_local! { static HELD_LOCKS: RefCell<HashMap<PathBuf, HeldLock>> = RefCell::new(HashMap::new()); }
 pub struct SessionLockGuard { key: PathBuf, _not_send: PhantomData<*const ()> }
 
@@ -86,10 +91,11 @@ impl Drop for SessionLockGuard {
                 entry.refs = entry.refs.saturating_sub(1);
                 if entry.refs == 0 {
                     if let Some(removed) = m.remove(&self.key) {
-                        #[cfg(unix)]
-                        { let _ = removed.file.unlock(); drop(removed.file); }
-                        #[cfg(not(unix))]
-                        { let _ = fs::remove_file(removed.path); }
+                        match removed.handle {
+                            LockHandle::File(f) => { let _ = f.unlock(); drop(f); }
+                            #[cfg(not(unix))]
+                            LockHandle::Sentinel(p) => { let _ = fs::remove_file(p); }
+                        }
                     }
                 }
             }
@@ -97,45 +103,59 @@ impl Drop for SessionLockGuard {
     }
 }
 
+fn lock_key(lock_path: &Path) -> Result<PathBuf> {
+    if let Some(dir) = lock_path.parent() { fs::create_dir_all(dir)?; }
+    Ok(lock_path.parent().and_then(|d| fs::canonicalize(d).ok())
+        .map_or_else(|| lock_path.to_path_buf(), |d| d.join(lock_path.file_name().unwrap_or_default())))
+}
+
+fn reenter_lock(key: &Path) -> Option<SessionLockGuard> {
+    HELD_LOCKS.with(|m| m.borrow_mut().get_mut(key).is_some_and(|e| { e.refs += 1; true }))
+        .then(|| SessionLockGuard { key: key.to_path_buf(), _not_send: PhantomData })
+}
+
+pub(crate) fn acquire_flock(lock_path: &Path, wait_ms: u64, busy_msg: &str) -> Result<SessionLockGuard> {
+    let key = lock_key(lock_path)?;
+    if let Some(g) = reenter_lock(&key) { return Ok(g); }
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+    let file = opts.open(lock_path).with_context(|| format!("open lock {}", lock_path.display()))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                HELD_LOCKS.with(|m| { m.borrow_mut().insert(key.clone(), HeldLock { refs: 1, handle: LockHandle::File(file) }); });
+                return Ok(SessionLockGuard { key, _not_send: PhantomData });
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline { bail!("{busy_msg}"); }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("lock {}", lock_path.display())),
+        }
+    }
+}
+
 pub fn acquire_session_lock(paths: &SessionPaths, wait_ms: u64) -> Result<SessionLockGuard> {
     acquire_lock_file(&paths.lock_path(), wait_ms, &format!("session '{}' is locked by another active turn", paths.session_id))
 }
 
-pub(crate) fn acquire_lock_file(lock_path: &Path, wait_ms: u64, busy_msg: &str) -> Result<SessionLockGuard> {
-    if let Some(dir) = lock_path.parent() { fs::create_dir_all(dir)?; }
-    let key = lock_path.parent().and_then(|d| fs::canonicalize(d).ok())
-        .map_or_else(|| lock_path.to_path_buf(), |d| d.join(lock_path.file_name().unwrap_or_default()));
-    if HELD_LOCKS.with(|m| m.borrow_mut().get_mut(&key).is_some_and(|e| { e.refs += 1; true })) {
-        return Ok(SessionLockGuard { key, _not_send: PhantomData });
-    }
-    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+fn acquire_lock_file(lock_path: &Path, wait_ms: u64, busy_msg: &str) -> Result<SessionLockGuard> {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600).open(lock_path)
-            .with_context(|| format!("open lock {}", lock_path.display()))?;
-        loop {
-            match file.try_lock() {
-                Ok(()) => {
-                    HELD_LOCKS.with(|m| { m.borrow_mut().insert(key.clone(), HeldLock { refs: 1, file }); });
-                    return Ok(SessionLockGuard { key, _not_send: PhantomData });
-                }
-                Err(fs::TryLockError::WouldBlock) => {
-                    if Instant::now() >= deadline { bail!("{busy_msg}"); }
-                    thread::sleep(Duration::from_millis(15));
-                }
-                Err(fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("lock {}", lock_path.display())),
-            }
-        }
-    }
+    { acquire_flock(lock_path, wait_ms, busy_msg) }
     #[cfg(not(unix))]
     {
         use std::io::Write;
+        let key = lock_key(lock_path)?;
+        if let Some(g) = reenter_lock(&key) { return Ok(g); }
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
         loop {
             match OpenOptions::new().write(true).create_new(true).open(lock_path) {
                 Ok(mut f) => {
                     let _ = writeln!(f, "{}", std::process::id()); let _ = f.flush();
-                    HELD_LOCKS.with(|m| { m.borrow_mut().insert(key.clone(), HeldLock { refs: 1, path: lock_path.to_path_buf() }); });
+                    HELD_LOCKS.with(|m| { m.borrow_mut().insert(key.clone(), HeldLock { refs: 1, handle: LockHandle::Sentinel(lock_path.to_path_buf()) }); });
                     return Ok(SessionLockGuard { key, _not_send: PhantomData });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -332,24 +352,18 @@ fn provider_health_path(state_dir: &Path) -> PathBuf { state_dir.join("provider-
 fn provider_health_seq_path(state_dir: &Path) -> PathBuf { state_dir.join(".provider-health.seq") }
 pub fn profile_base_name(spec: &str) -> &str { spec.trim().split([':', '@']).next().unwrap_or("").trim() }
 pub fn format_health_key(key: &str) -> &str { key.strip_prefix("profile:").or_else(|| key.strip_prefix("spec:")).unwrap_or(key) }
+fn health_keys(spec: &str) -> [String; 2] { let t = spec.trim(); [format!("profile:{}", profile_base_name(t)), format!("spec:{t}")] }
+fn lock_health(state_dir: &Path) -> Result<SessionLockGuard> { acquire_lock_file(&state_dir.join(".provider-health.lock"), 1_000, "provider-health lock busy") }
 
-fn load_raw_health_strict(state_dir: &Path) -> Result<BTreeMap<String, ProviderCooldown>> {
-    let p = provider_health_path(state_dir);
-    match fs::read_to_string(&p) {
-        Ok(raw) => serde_json::from_str(&raw).with_context(|| format!("corrupt {}", p.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+fn read_or_default<T: Default>(p: &Path, parse: impl FnOnce(&str) -> Result<T>) -> Result<T> {
+    match fs::read_to_string(p) {
+        Ok(raw) => parse(&raw).with_context(|| format!("corrupt {}", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
     }
 }
-
-fn read_health_seq_strict(state_dir: &Path) -> Result<u64> {
-    let p = provider_health_seq_path(state_dir);
-    match fs::read_to_string(&p) {
-        Ok(s) => s.trim().parse::<u64>().with_context(|| format!("corrupt {}", p.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
-    }
-}
+fn load_raw_health_strict(state_dir: &Path) -> Result<BTreeMap<String, ProviderCooldown>> { read_or_default(&provider_health_path(state_dir), |s| Ok(serde_json::from_str(s)?)) }
+fn read_health_seq_strict(state_dir: &Path) -> Result<u64> { read_or_default(&provider_health_seq_path(state_dir), |s| Ok(s.trim().parse::<u64>()?)) }
 
 fn next_health_gen(state_dir: &Path, map: &BTreeMap<String, ProviderCooldown>) -> Result<u64> {
     let next = map.values().map(|c| c.gen).max().unwrap_or(0).max(read_health_seq_strict(state_dir)?).saturating_add(1);
@@ -367,49 +381,40 @@ pub fn load_provider_health_strict(state_dir: &Path) -> Result<BTreeMap<String, 
 pub fn load_provider_health(state_dir: &Path) -> BTreeMap<String, ProviderCooldown> { load_provider_health_strict(state_dir).unwrap_or_default() }
 
 pub fn spec_cooldown_until(health: &BTreeMap<String, ProviderCooldown>, spec: &str, now: u64) -> Option<u64> {
-    let trim = spec.trim();
-    let a = health.get(&format!("profile:{}", profile_base_name(trim))).filter(|c| c.until_ms > now).map(|c| c.until_ms);
-    let b = health.get(&format!("spec:{trim}")).filter(|c| c.until_ms > now).map(|c| c.until_ms);
-    a.into_iter().chain(b).max()
+    health_keys(spec).into_iter().filter_map(|k| health.get(&k).filter(|c| c.until_ms > now).map(|c| c.until_ms)).max()
 }
 
 /// True iff `spec` has neither an active cooldown nor an active probe lease (and health state is readable).
 pub fn is_spec_admissible_now(state_dir: &Path, spec: &str, now: u64) -> bool {
     let Ok(map) = load_raw_health_strict(state_dir) else { return false; };
     if read_health_seq_strict(state_dir).is_err() { return false; }
-    let trim = spec.trim();
-    [format!("profile:{}", profile_base_name(trim)), format!("spec:{trim}")].iter().all(|k| {
-        map.get(k).is_none_or(|c| c.until_ms <= now && c.probe_lease_until_ms <= now)
-    })
+    health_keys(spec).iter().all(|k| map.get(k).is_none_or(|c| c.until_ms <= now && c.probe_lease_until_ms <= now))
 }
 
+#[cfg(test)]
 pub fn record_provider_failure(state_dir: &Path, spec: &str, err: &ModelApiError) -> Option<(String, u64)> {
     record_provider_failure_fenced(state_dir, spec, err, None)
 }
 
 pub fn record_provider_failure_fenced(state_dir: &Path, spec: &str, err: &ModelApiError, admission_gen: Option<u64>) -> Option<(String, u64)> {
     if !err.is_failover_eligible() { return None; }
-    let (trim, base) = (spec.trim(), profile_base_name(spec));
-    if base.is_empty() { return None; }
+    if profile_base_name(spec).is_empty() { return None; }
+    let [pkey, skey] = health_keys(spec);
     let (key, reason, base_s) = if err.is_quota_exhausted() {
-        (format!("profile:{base}"), "quota_exhausted", 7_200u64)
+        (pkey.clone(), "quota_exhausted", 7_200u64)
     } else if err.is_auth_error() {
-        (format!("profile:{base}"), "auth_error", 900u64)
+        (pkey.clone(), "auth_error", 900u64)
     } else if err.is_rate_limited() {
-        (format!("spec:{trim}"), "rate_limited", err.retry_after_s.unwrap_or(30).clamp(15, 3_600))
+        (skey.clone(), "rate_limited", err.retry_after_s.unwrap_or(30).clamp(15, 3_600))
     } else {
-        (format!("spec:{trim}"), "unavailable", err.retry_after_s.unwrap_or(45).clamp(15, 3_600))
+        (skey.clone(), "unavailable", err.retry_after_s.unwrap_or(45).clamp(15, 3_600))
     };
-    let Ok(_g) = acquire_lock_file(&state_dir.join(".provider-health.lock"), 1_000, "provider-health lock busy") else {
-        return Some((reason.into(), base_s));
-    };
+    let Ok(_g) = lock_health(state_dir) else { return Some((reason.into(), base_s)); };
     let now = now_ms();
     let Ok(mut map) = load_raw_health_strict(state_dir) else { return Some((reason.into(), base_s)); };
     map.retain(|_, v| v.until_ms.saturating_add(600_000) > now || v.probe_lease_until_ms > now);
     if let Some(g) = admission_gen {
-        for k in [format!("profile:{base}"), format!("spec:{trim}")] {
-            if let Some(c) = map.get_mut(&k) { if c.gen <= g { c.probe_lease_until_ms = 0; } }
-        }
+        for k in [&pkey, &skey] { if let Some(c) = map.get_mut(k) { if c.gen <= g { c.probe_lease_until_ms = 0; } } }
     }
     let prev = map.get(&key);
     let fails = prev.map_or(0, |c| c.fails).saturating_add(1);
@@ -434,9 +439,8 @@ pub fn record_provider_failure_fenced(state_dir: &Path, spec: &str, err: &ModelA
 /// Atomically inspects/reserves a single half-open probe lease under `.provider-health.lock`.
 /// Fails closed (`None`) on active probe lease (even past cooldown expiry), lock contention, or corrupt/unwritable state.
 pub fn try_admit_provider(state_dir: &Path, spec: &str, lease_ms: u64) -> Option<u64> {
-    let trim = spec.trim();
-    let keys = [format!("profile:{}", profile_base_name(trim)), format!("spec:{trim}")];
-    let Ok(_g) = acquire_lock_file(&state_dir.join(".provider-health.lock"), 1_000, "provider-health lock busy") else { return None; };
+    let keys = health_keys(spec);
+    let Ok(_g) = lock_health(state_dir) else { return None; };
     let now = now_ms();
     let mut map = load_raw_health_strict(state_dir).ok()?;
     let cur_seq = read_health_seq_strict(state_dir).ok()?;
@@ -455,12 +459,10 @@ pub fn record_provider_success(state_dir: &Path, spec: &str, admission_gen: Opti
     let Some(g) = admission_gen else { return; };
     let p = provider_health_path(state_dir);
     if !p.exists() { return; }
-    let trim = spec.trim();
-    let (pkey, skey) = (format!("profile:{}", profile_base_name(trim)), format!("spec:{trim}"));
-    let Ok(_g) = acquire_lock_file(&state_dir.join(".provider-health.lock"), 1_000, "provider-health lock busy") else { return; };
+    let Ok(_g) = lock_health(state_dir) else { return; };
     let Ok(mut map) = load_raw_health_strict(state_dir) else { return; };
     let mut changed = false;
-    for k in [&pkey, &skey] { if map.get(k).is_some_and(|c| c.gen <= g) { map.remove(k); changed = true; } }
+    for k in &health_keys(spec) { if map.get(k).is_some_and(|c| c.gen <= g) { map.remove(k); changed = true; } }
     if changed { let _ = write_json_durable(&p, &map, true); }
 }
 
@@ -468,7 +470,7 @@ pub fn clear_provider_health(state_dir: &Path, target: Option<&str>) -> Result<u
     let target_clean = target.map(str::trim).filter(|s| !s.is_empty());
     let (p, seq_p) = (provider_health_path(state_dir), provider_health_seq_path(state_dir));
     if !p.exists() && (target_clean.is_some() || read_health_seq_strict(state_dir).is_ok()) { return Ok(0); }
-    let _g = acquire_lock_file(&state_dir.join(".provider-health.lock"), 1_000, "provider-health lock busy")?;
+    let _g = lock_health(state_dir)?;
     let mut repaired_seq = 0usize;
     if target_clean.is_none() && read_health_seq_strict(state_dir).is_err() && fs::remove_file(&seq_p).is_ok() { sync_parent_dir(&seq_p)?; repaired_seq = 1; }
     if !p.exists() { return Ok(repaired_seq); }
@@ -537,16 +539,18 @@ pub fn select_turn_provider(
     let mut st = ControlState::load_or_default(paths);
     if st.corrupt { return abstain(); }
     let l_tok = paths.load_meter().last_context_tokens.max(4_096);
-    let pkey_of = |c: &ProviderConfig| format!("{:?}|{}|{}", c.protocol, c.url, c.model);
     fn pick_rep(cands: &[PoolCand]) -> Option<&ProviderConfig> {
         cands.iter().find(|(_, _, u)| u.is_none()).or_else(|| cands.iter().min_by_key(|(_, _, u)| u.unwrap_or(u64::MAX))).map(|(_, c, _)| c)
     }
+    let pools_for = |t: Tier| -> [(Tier, &[PoolCand]); 2] {
+        match t { Tier::Fast => [(Tier::Fast, &fast_cands), (Tier::Frontier, &front_cands)], Tier::Frontier => [(Tier::Frontier, &front_cands), (Tier::Fast, &fast_cands)] }
+    };
     let (theta_up, theta_down) = match (pick_rep(&fast_cands), pick_rep(&front_cands)) {
         (Some(fc), Some(hc)) => {
             let (fa, ha) = (fc.protocol == Protocol::Anthropic, hc.protocol == Protocol::Anthropic);
             dixit_pindyck_bands(
-                l_tok, router_cached_rate(&fc.pricing, fa, 0.20), fc.pricing.asymmetry_alpha(fa), fresh_cache_ratio(&st.router.fast_cache, &pkey_of(fc), now),
-                router_cached_rate(&hc.pricing, ha, 1.00), hc.pricing.asymmetry_alpha(ha), fresh_cache_ratio(&st.router.frontier_cache, &pkey_of(hc), now),
+                l_tok, router_cached_rate(&fc.pricing, fa, 0.20), fc.pricing.asymmetry_alpha(fa), fresh_cache_ratio(&st.router.fast_cache, &fc.profile_key(), now),
+                router_cached_rate(&hc.pricing, ha, 1.00), hc.pricing.asymmetry_alpha(ha), fresh_cache_ratio(&st.router.frontier_cache, &hc.profile_key(), now),
                 st.horizon.conservative_remaining(max_rounds),
             )
         }
@@ -561,12 +565,8 @@ pub fn select_turn_provider(
         else if cur == Tier::Frontier && u < theta_down && can_switch { (Tier::Fast, format!("u={u:.2}<theta_down={theta_down:.2} (L={}k)", l_tok / 1000)) }
         else { (cur, format!("hold u={u:.2} band=[{theta_down:.2},{theta_up:.2}] dwell={eff_dwell}")) };
 
-    let ordered_pools: [(Tier, &[PoolCand]); 2] = match desired_tier {
-        Tier::Fast => [(Tier::Fast, &fast_cands), (Tier::Frontier, &front_cands)],
-        Tier::Frontier => [(Tier::Frontier, &front_cands), (Tier::Fast, &fast_cands)],
-    };
     let (mut healthy, mut cooled, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
-    for (rank, (t, pool)) in ordered_pools.iter().enumerate() {
+    for (rank, (t, pool)) in pools_for(desired_tier).iter().enumerate() {
         for (spec, cfg, until) in *pool {
             if !seen.insert(spec.as_str()) { continue; }
             match *until {
@@ -603,21 +603,17 @@ pub fn select_turn_provider(
     let _ = st.save(paths);
 
     if applied {
-        let pkey = pkey_of(&chosen_cfg);
+        let pkey = chosen_cfg.profile_key();
         let suffix = format!("{}-{}", match target { Tier::Fast => "fast", Tier::Frontier => "frontier" }, chosen_spec.replace([':', '@'], "-"));
-        let failover_pools: [(Tier, &[PoolCand]); 2] = match target {
-            Tier::Fast => [(Tier::Fast, &fast_cands), (Tier::Frontier, &front_cands)],
-            Tier::Frontier => [(Tier::Frontier, &front_cands), (Tier::Fast, &fast_cands)],
-        };
         let mut failover_specs: Vec<(Tier, String)> = Vec::new();
-        for (t, pool) in failover_pools {
+        for (t, pool) in pools_for(target) {
             for (s, _, until) in pool {
                 if s != &chosen_spec && until.is_none() && !failover_specs.iter().any(|(_, x)| x == s) { failover_specs.push((t, s.clone())); }
             }
         }
         SelectedTurnRoute { provider: chosen_cfg, active_tier: Some(target), active_spec: Some(chosen_spec), profile_key: Some(pkey), failover_specs, decision: Some(dec), provider_epoch_suffix: Some(suffix), admission_gen, unavailable_reason: None }
     } else {
-        SelectedTurnRoute { provider: base.clone(), active_tier: None, active_spec: None, profile_key: None, failover_specs: Vec::new(), decision: Some(dec), provider_epoch_suffix: None, admission_gen: None, unavailable_reason: None }
+        SelectedTurnRoute { decision: Some(dec), ..abstain() }
     }
 }
 

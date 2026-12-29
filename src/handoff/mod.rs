@@ -21,6 +21,16 @@ pub struct HandoffHub {
     tunnel_lock: Arc<Mutex<()>>, port: Mutex<Option<u16>>, last_used: Arc<Mutex<Instant>>, shutdown_flag: Arc<AtomicBool>,
 }
 
+fn run_accept_loop(listener: TcpListener, stop: &AtomicBool, deadline: Option<Instant>, mut on_stream: impl FnMut(TcpStream)) {
+    while !stop.load(Ordering::Relaxed) && deadline.is_none_or(|d| Instant::now() < d) {
+        match listener.accept() {
+            Ok((stream, _)) => { let _ = stream.set_nonblocking(false); on_stream(stream); }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(35)),
+            Err(_) => break,
+        }
+    }
+}
+
 impl HandoffHub {
     pub fn new(state_dir: PathBuf) -> Self {
         Self { state_dir, tokens: Arc::default(), exposure: Arc::default(), tunnel_lock: Arc::default(), port: Mutex::default(), last_used: Arc::new(Mutex::new(Instant::now())), shutdown_flag: Arc::default() }
@@ -35,17 +45,10 @@ impl HandoffHub {
         let (tokens, state_dir, stop) = (self.tokens.clone(), Arc::new(self.state_dir.clone()), self.shutdown_flag.clone());
         let _ = listener.set_nonblocking(true);
         let _ = thread::Builder::new().name("yohaku-handoff-hub".into()).spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let (t, s) = (tokens.clone(), state_dir.clone());
-                        thread::spawn(move || { let _ = serve_one_http(stream, &t, &s); });
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(40)),
-                    Err(_) => break,
-                }
-            }
+            run_accept_loop(listener, &stop, None, |stream| {
+                let (t, s) = (tokens.clone(), state_dir.clone());
+                thread::spawn(move || { let _ = serve_one_http(stream, &t, &s); });
+            });
         });
         let (exp_slot, tlock, tokens2, last_used, stop2) = (self.exposure.clone(), self.tunnel_lock.clone(), self.tokens.clone(), self.last_used.clone(), self.shutdown_flag.clone());
         let idle_s = env_parse("YOHAKU_TUNNEL_IDLE_S", 900u64).clamp(60, 86_400);
@@ -120,24 +123,16 @@ fn start_entry(state_dir: &Path, (token, ttl_s, entry): (String, u64, TokenEntry
     let (stop, outcome, exp_slot) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None::<String>)), Arc::new(Mutex::new(None::<Exposure>)));
     let (ec, stc) = (exp_slot.clone(), Arc::new(state_dir.to_path_buf()));
     let handle = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(ttl_s);
-        while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let (t, s, st, out) = (tokens.clone(), stc.clone(), stop.clone(), outcome.clone());
-                    thread::spawn(move || {
-                        let _ = stream.set_nonblocking(false);
-                        if let Some(done) = serve_one_http(stream, &t, &s) {
-                            let mut g = out.lock().unwrap();
-                            if g.is_none() { *g = Some(done); }
-                            st.store(true, Ordering::Relaxed);
-                        }
-                    });
+        run_accept_loop(listener, &stop, Some(Instant::now() + Duration::from_secs(ttl_s)), |stream| {
+            let (t, s, st, out) = (tokens.clone(), stc.clone(), stop.clone(), outcome.clone());
+            thread::spawn(move || {
+                if let Some(done) = serve_one_http(stream, &t, &s) {
+                    let mut g = out.lock().unwrap();
+                    if g.is_none() { *g = Some(done); }
+                    st.store(true, Ordering::Relaxed);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(30)),
-                Err(_) => break,
-            }
-        }
+            });
+        });
         ec.lock().unwrap().take();
         outcome.lock().unwrap().clone().unwrap_or_else(|| "expired".into())
     });
@@ -162,86 +157,94 @@ fn new_token_entry(state_dir: &Path, mode: &str, target_name: Option<&str>, cdp_
 }
 
 fn serve_one_http(mut stream: TcpStream, tokens: &Mutex<HashMap<String, TokenEntry>>, state_dir: &Path) -> Option<String> {
+    let txt = |s: &mut TcpStream, code: u16, msg: &[u8]| write_http(s, code, "text/plain", "", msg);
+    let html = |s: &mut TcpStream, body: String| write_http(s, 200, "text/html; charset=utf-8", "", body.as_bytes());
+    let json_resp = |s: &mut TcpStream, code: u16, body: &[u8]| write_http(s, code, "application/json", "", body);
+    let claim = |s: &mut TcpStream, tok: &str, expired: &[u8]| -> Option<TokenEntry> {
+        let claimed = tokens.lock().unwrap().remove(tok);
+        if claimed.is_none() { txt(s, 404, expired); }
+        claimed
+    };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let (method, path, body) = read_http_request(&mut stream).ok()?;
-    if method == "GET" && path == "/_health" { write_http(&mut stream, 200, "text/plain", "", b"ok"); return None; }
+    if method == "GET" && path == "/_health" { txt(&mut stream, 200, b"ok"); return None; }
     let token = path.trim_start_matches('/').split('/').next().unwrap_or("");
     let entry = {
         let mut map = tokens.lock().unwrap();
         map.retain(|_, v| v.expires_at > Instant::now());
         map.get(token).map(|e| (e.mode.clone(), e.secret_name.clone(), e.cdp.clone(), e.ask.clone()))
     };
-    let Some((mode, secret_name, cdp, ask)) = entry else { write_http(&mut stream, 404, "text/plain", "", b"Expired or invalid link."); return None; };
+    let Some((mode, secret_name, cdp, ask)) = entry else { txt(&mut stream, 404, b"Expired or invalid link."); return None; };
     let sub = path.strip_prefix(&format!("/{token}")).unwrap_or("");
     let claimed_done: Option<(String, Option<DoneHook>)> = match (mode.as_str(), method.as_str(), sub) {
-        ("secret", "GET", "") => { write_http(&mut stream, 200, "text/html; charset=utf-8", "", secret_page_html(secret_name.as_deref()?, token).as_bytes()); None }
+        ("secret", "GET", "") => { html(&mut stream, secret_page_html(secret_name.as_deref()?, token)); None }
         ("secret", "POST", "") => {
             let val = serde_json::from_slice::<Value>(&body).ok()?["value"].as_str().unwrap_or("").to_owned();
-            if val.trim().is_empty() { write_http(&mut stream, 400, "text/plain", "", b"Missing secret value"); None }
+            if val.trim().is_empty() { txt(&mut stream, 400, b"Missing secret value"); None }
             else {
-                let Some(claimed) = tokens.lock().unwrap().remove(token) else { write_http(&mut stream, 404, "text/plain", "", b"Expired or already used."); return None; };
+                let claimed = claim(&mut stream, token, b"Expired or already used.")?;
                 match secrets::set(state_dir, secret_name.as_deref()?, &val) {
-                    Ok(_) => { write_http(&mut stream, 200, "application/json", "", br#"{"ok":true}"#); Some(("saved".into(), claimed.on_done)) }
-                    Err(e) => { write_http(&mut stream, 500, "text/plain", "", format!("{e:#}").as_bytes()); None }
+                    Ok(_) => { json_resp(&mut stream, 200, br#"{"ok":true}"#); Some(("saved".into(), claimed.on_done)) }
+                    Err(e) => { txt(&mut stream, 500, format!("{e:#}").as_bytes()); None }
                 }
             }
         }
-        ("ask", "GET", "") => { let (q, opts) = ask.as_ref()?; write_http(&mut stream, 200, "text/html; charset=utf-8", "", ask_page_html(q, opts, token).as_bytes()); None }
+        ("ask", "GET", "") => { let (q, opts) = ask.as_ref()?; html(&mut stream, ask_page_html(q, opts, token)); None }
         ("ask", "POST", "") => {
             let choice = serde_json::from_slice::<Value>(&body).ok()?["choice"].as_str().unwrap_or("").trim().to_owned();
-            if !ask.as_ref()?.1.iter().any(|o| o == &choice) { write_http(&mut stream, 400, "text/plain", "", b"Invalid option"); None }
+            if !ask.as_ref()?.1.iter().any(|o| o == &choice) { txt(&mut stream, 400, b"Invalid option"); None }
             else {
-                let Some(claimed) = tokens.lock().unwrap().remove(token) else { write_http(&mut stream, 404, "text/plain", "", b"Expired or already answered."); return None; };
-                write_http(&mut stream, 200, "application/json", "", br#"{"ok":true}"#);
+                let claimed = claim(&mut stream, token, b"Expired or already answered.")?;
+                json_resp(&mut stream, 200, br#"{"ok":true}"#);
                 Some((choice, claimed.on_done))
             }
         }
-        ("browser", "GET", "") => { write_http(&mut stream, 200, "text/html; charset=utf-8", "", browser_page_html(token).as_bytes()); None }
+        ("browser", "GET", "") => { html(&mut stream, browser_page_html(token)); None }
         ("browser", "GET", "/frame") => {
             if let Some((w, h, jpeg, alert, tid)) = cdp.as_ref()?.lock().ok().and_then(|mut t| { let (w, h, j) = t.screenshot().ok()?; Some((w, h, j, t.active_alert().map(str::to_owned), t.target_id().to_owned())) }) {
                 let mut hdr = format!("X-Viewport-W: {w}\r\nX-Viewport-H: {h}\r\nX-Target-Id: {tid}\r\n");
                 if let Some(a) = alert { hdr.push_str(&format!("X-Alert: {a}\r\n")); }
                 write_http(&mut stream, 200, "image/jpeg", &hdr, &jpeg);
-            } else { write_http(&mut stream, 500, "text/plain", "", b"CDP frame error"); }
+            } else { txt(&mut stream, 500, b"CDP frame error"); }
             None
         }
         ("browser", "GET", "/tabs") => {
             match cdp.as_ref()?.lock().ok().and_then(|t| t.tabs_json().ok()) {
-                Some(v) => write_http(&mut stream, 200, "application/json", "", v.to_string().as_bytes()),
-                None => write_http(&mut stream, 502, "application/json", "", br#"{"ok":false,"error":"CDP tab enumeration failed"}"#),
+                Some(v) => json_resp(&mut stream, 200, v.to_string().as_bytes()),
+                None => json_resp(&mut stream, 502, br#"{"ok":false,"error":"CDP tab enumeration failed"}"#),
             }
             None
         }
         ("browser", "POST", "/tab") => {
             let ok = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["id"].as_str().map(str::to_owned)).and_then(|id| cdp.as_ref()?.lock().ok().map(|mut t| t.connect_tab(Some(&id)).is_ok())).unwrap_or(false);
-            write_http(&mut stream, if ok { 200 } else { 500 }, "application/json", "", if ok { br#"{"ok":true}"# } else { br#"{"ok":false}"# }); None
+            json_resp(&mut stream, if ok { 200 } else { 500 }, if ok { br#"{"ok":true}"# } else { br#"{"ok":false}"# }); None
         }
         ("browser", "POST", "/input") => {
-            if !tokens.lock().unwrap().contains_key(token) { write_http(&mut stream, 404, "text/plain", "", b"Expired or handed back."); return None; }
-            let Ok(ev) = serde_json::from_slice::<Value>(&body) else { write_http(&mut stream, 400, "application/json", "", br#"{"ok":false,"error":"invalid input JSON"}"#); return None; };
-            let Ok(mut t) = cdp.as_ref()?.lock() else { write_http(&mut stream, 502, "application/json", "", br#"{"ok":false,"error":"CDP lock poisoned"}"#); return None; };
-            if !tokens.lock().unwrap().contains_key(token) { write_http(&mut stream, 404, "text/plain", "", b"Expired or handed back."); return None; }
+            if !tokens.lock().unwrap().contains_key(token) { txt(&mut stream, 404, b"Expired or handed back."); return None; }
+            let Ok(ev) = serde_json::from_slice::<Value>(&body) else { json_resp(&mut stream, 400, br#"{"ok":false,"error":"invalid input JSON"}"#); return None; };
+            let Ok(mut t) = cdp.as_ref()?.lock() else { json_resp(&mut stream, 502, br#"{"ok":false,"error":"CDP lock poisoned"}"#); return None; };
+            if !tokens.lock().unwrap().contains_key(token) { txt(&mut stream, 404, b"Expired or handed back."); return None; }
             if ev["target_id"].as_str().is_some_and(|w| !w.is_empty() && w != t.target_id()) {
-                write_http(&mut stream, 409, "application/json", "", json!({"ok": false, "error": "active tab changed; refresh tabs", "active_target_id": t.target_id()}).to_string().as_bytes());
+                json_resp(&mut stream, 409, json!({"ok": false, "error": "active tab changed; refresh tabs", "active_target_id": t.target_id()}).to_string().as_bytes());
                 return None;
             }
             match t.dispatch_input(&ev) {
-                Ok(Some(s)) => write_http(&mut stream, 200, "application/json", "", json!({"ok": true, "select": s}).to_string().as_bytes()),
-                Ok(None) => write_http(&mut stream, 200, "application/json", "", br#"{"ok":true}"#),
-                Err(err) => write_http(&mut stream, 502, "application/json", "", json!({"ok": false, "error": format!("{err:#}"), "delivery_uncertain": true}).to_string().as_bytes()),
+                Ok(Some(s)) => json_resp(&mut stream, 200, json!({"ok": true, "select": s}).to_string().as_bytes()),
+                Ok(None) => json_resp(&mut stream, 200, br#"{"ok":true}"#),
+                Err(err) => json_resp(&mut stream, 502, json!({"ok": false, "error": format!("{err:#}"), "delivery_uncertain": true}).to_string().as_bytes()),
             }
             None
         }
         ("browser", "POST", "/done") => {
-            let Some(claimed) = tokens.lock().unwrap().remove(token) else { write_http(&mut stream, 404, "text/plain", "", b"Expired or already handed back."); return None; };
+            let claimed = claim(&mut stream, token, b"Expired or already handed back.")?;
             if let Ok(mut t) = cdp.as_ref()?.lock() {
                 let _ = t.call("Emulation.clearDeviceMetricsOverride", &json!({}));
                 let _ = t.call("Emulation.setFocusEmulationEnabled", &json!({"enabled": false}));
             }
-            write_http(&mut stream, 200, "application/json", "", br#"{"ok":true}"#);
+            json_resp(&mut stream, 200, br#"{"ok":true}"#);
             Some(("done".into(), claimed.on_done))
         }
-        _ => { write_http(&mut stream, 404, "text/plain", "", b"Not found"); None }
+        _ => { txt(&mut stream, 404, b"Not found"); None }
     };
     if let Some((outcome, cb)) = claimed_done {
         if let Some(cb) = cb { let o = outcome.clone(); thread::spawn(move || cb(&o)); }
