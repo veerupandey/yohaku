@@ -990,3 +990,72 @@ fn responses_cache_write_tokens_and_anthropic_20_block_breakpoint_guard() {
     let total_cc2 = serde_json::to_string(&req2).unwrap().matches("\"cache_control\"").count();
     assert_eq!(total_cc2, 4, "system + anchor + pre-transient + last = 4 breakpoints (max Anthropic limit)");
 }
+
+#[test]
+fn ajec_sse_parallel_collision_and_prompt_cache_key_fallback() {
+    use super::wire::{assemble_compat_sse, parse_tool_args_checked};
+    use super::ModelClient;
+    use crate::test_util::spawn_mock_http;
+    use std::{io::Cursor, sync::{Arc, Mutex}};
+
+    // 1. AJEC Theorem 4: identity on valid JSON, repairs illegal regex escapes & raw newlines & double-encoding & stray }, fails closed on truncation!
+    let (v1, e1) = parse_tool_args_checked(&json!(r#"{"command": "grep '\d+\s+' foo.py\necho 'ok'"}"#), false);
+    assert!(e1.is_none() && v1["command"].as_str().unwrap().contains("\\d+\\s+"));
+    let (v2, e2) = parse_tool_args_checked(&json!("```json\n{\"command\":\"echo hi\"}}\n```"), false);
+    assert!(e2.is_none() && v2["command"] == "echo hi");
+    let (v3, e3) = parse_tool_args_checked(&json!("\"{\\\"command\\\":\\\"ls\\\"}\""), false);
+    assert!(e3.is_none() && v3["command"] == "ls");
+    let (_, e4) = parse_tool_args_checked(&json!(r#"{"command": "echo cut"#), true);
+    assert!(e4.as_deref().is_some_and(|s| s.contains("truncated at max_tokens")));
+    let (_, e5) = parse_tool_args_checked(&json!("not json at all Demo\\Secret42"), false);
+    assert!(e5.as_deref().is_some_and(|s| s.contains("malformed JSON tool arguments") && !s.contains("Secret42")), "parse_error must never echo raw argument/secret snippets");
+    let (_, e_arr) = parse_tool_args_checked(&json!(["DemoSecretArray99"]), false);
+    assert!(e_arr.as_deref().is_some_and(|s| s.contains("got array") && !s.contains("DemoSecretArray99")), "non-object JSON error must never echo array elements");
+    // P1-1: AJEC must reject concatenated second JSON object (never execute prefix of malformed multi-object payload!):
+    let (_, e6) = parse_tool_args_checked(&json!(r#"{"command":"echo first"}{"command":"echo second"}"#), false);
+    assert!(e6.is_some(), "concatenated JSON objects must be rejected");
+    // P1-2: anonymous indexed call followed by conflicting same-ID reconciliation must be rejected (never duplicate execution):
+    let sse_conflict = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"a\\\"}\"}}]}}]}\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"b\\\"}\"}}]}}]}\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]}}]}\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n",
+        "data: [DONE]\n"
+    );
+    assert!(assemble_compat_sse(Cursor::new(sse_conflict.as_bytes())).is_err(), "conflicting anonymous index/id reconciliation must fail");
+
+    // 2. SSE parallel tool_calls: omitted index + distinct IDs, repeated full function name, AND unindexed->indexed retransmission of same ID never duplicates:
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"a\\\"}\"}}]}}]}\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]}}]}\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c2\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"b\\\"}\"}}]}}]}\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n",
+        "data: [DONE]\n"
+    );
+    let assembled = assemble_compat_sse(Cursor::new(sse.as_bytes())).unwrap();
+    let calls = assembled["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!((calls[0]["id"].as_str(), calls[0]["function"]["name"].as_str()), (Some("c1"), Some("bash")));
+    assert_eq!((calls[1]["id"].as_str(), calls[1]["function"]["name"].as_str()), (Some("c2"), Some("bash")));
+
+    // 3. Closed-loop prompt_cache_key fallback on HTTP 400 extra_forbidden + DeepSeek prompt_cache_hit_tokens parsing:
+    let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    let url = spawn_mock_http(move |_, req| {
+        s2.lock().unwrap().push(req.clone());
+        if req.get("prompt_cache_key").is_some() {
+            (400, json!({"error": {"message": "extra_forbidden: prompt_cache_key"}}))
+        } else {
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}], "usage": {"prompt_tokens": 500, "prompt_cache_hit_tokens": 450, "completion_tokens": 5}}))
+        }
+    });
+    let cfg = ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: "sk-x".into(), model: "ds-test".into(), effort: None, context_window: None, pricing: Default::default() };
+    let client = ModelClient::new(cfg).unwrap();
+    let r1 = client.complete_with_workspace("s-ck", "sys", &[json!({"role": "user", "content": "hi"})], None).unwrap();
+    assert_eq!((r1.text.as_str(), r1.usage.cached_tokens), ("OK", 450));
+    let r2 = client.complete_with_workspace("s-ck", "sys", &[json!({"role": "user", "content": "hi 2"})], None).unwrap();
+    assert_eq!(r2.text, "OK");
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 3, "call 1 retried without key (2 reqs), call 2 skipped key directly (1 req)");
+    assert!(reqs[0].get("prompt_cache_key").is_some() && reqs[1].get("prompt_cache_key").is_none() && reqs[2].get("prompt_cache_key").is_none());
+}

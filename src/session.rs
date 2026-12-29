@@ -186,8 +186,16 @@ impl Meter {
 
     /// Compact model-facing footer appended once per tool batch (full accounting lives in `meter.json` & `/meter`).
     pub fn compact_model_line(&self, window: u64, msg_count: usize) -> String {
-        let ctx = if window > 0 { format!("ctx={}k/{}k({}%)", self.last_context_tokens / 1000, window / 1000, ((self.last_context_tokens as f64 / window as f64) * 100.0).round() as u64) } else { format!("ctx_tok={}", self.last_context_tokens) };
+        self.compact_model_line_with_cache((window > 0).then_some(window), msg_count, None)
+    }
+
+    pub fn compact_model_line_with_cache(&self, explicit_window: Option<u64>, msg_count: usize, last_cache_pct: Option<u8>) -> String {
+        let ctx = match explicit_window.filter(|&w| w > 0) {
+            Some(w) => format!("ctx={}k/{}k({}%)", self.last_context_tokens / 1000, w / 1000, ((self.last_context_tokens as f64 / w as f64) * 100.0).round() as u64),
+            None => format!("ctx={}k", self.last_context_tokens / 1000),
+        };
         let mut s = if msg_count > 0 { format!("{ctx} msgs={msg_count}") } else { ctx };
+        if let Some(pct) = last_cache_pct { s.push_str(&format!(" cache={pct}%")); }
         if self.estimated_cost_usd > 0.0 { s.push_str(&format!(" est_cost=${:.4}", self.estimated_cost_usd)); }
         if self.context_edits > 0 { s.push_str(&format!(" edits={}", self.context_edits)); }
         if self.compactions > 0 { s.push_str(&format!(" compacts={}", self.compactions)); }

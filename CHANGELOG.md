@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.3
+
+6-Pillar Mathematical & Wire Upgrade — 100% append-only, zero-KV-invalidation improvements to tool-call reliability, terminal receipt compression, prefix-aware telemetry, prompt-cache routing, duplicate output deduplication, and loop observation (`+272` pure Rust prod LOC vs `0.6.2` — `6,041` total / `5,519` non-blank excluding tests; `125` Rust tests + E2E, `0` new dependencies, `100%` uncaged).
+
+- **Sound Algebraic Error-Correcting Tool Channel (`AJEC`) & SSE Wire Hardening (`src/model/wire.rs`, `src/model/mod.rs`, `src/agent/mod.rs`)**:
+  - Added fallback-only RFC-8259 lexical FST (`parse_tool_args_checked`, `ajec_recover_object`): exact identity on valid JSON; recovers unescaped control characters (`\n`/`\r`/`\t`), illegal regex escapes (`\d`/`\s`/`\w`/`\'`/`\.`), double-encoded JSON strings, outer markdown fences, and stray extra `}` braces while strictly rejecting concatenated objects and disabling recovery on `truncated == true`.
+  - Emits structural-only `parse_error` diagnostics (never echoing raw argument or secret snippets), unifies SSE `delta.tool_calls` ID lookup across indexed/unindexed chunks (rejecting conflicting populated anonymous slots and duplicate full `function.name` concatenation), accepts object `arguments`, rejects `finish_reason == "tool_calls"` with empty calls, accepts reasoning-only completed SSE streams without burning retries, adds HTTP `529` to `retryable`, and parses DeepSeek top-level `prompt_cache_hit_tokens`.
+  - Refuses execution of any tool call in a `truncated` batch and steps down reasoning `effort` (`max|xhigh -> high -> medium -> low`) on truncation retry; nudges empty-after-reasoning stops up to 2× via independent `empty_reason_retries` (failing explicitly if exhausted); coerces float/string `timeout_s` and reports received keys when `command` is missing.
+- **Canonical Terminal Quotient (`\pi_tty`), Unescaped Failure/Truncation Receipts, Water-Filling, & Orthogonal `EC-SDM+` (`src/bash.rs`, `src/diag.rs`)**:
+  - Added a 6-state O(n) DFA (`clean_terminal_preview` with bounded 256-char + `\n`-first abort on CSI/OSC) applied strictly inside `BashResult::format_for_model()`, keeping raw `BashResult.output`, disk logs, and ATIF trajectories 100% verbatim while fixing Windows PowerShell 7 ANSI escapes in receipts.
+  - Generalized lossless unescaped compact receipts to failures, timeouts, and truncations (`exit=<code> [sig=<SIG>] [timed_out] [cancelled] <ms>ms stdout=<n> stderr=<m> [log=<p>]`) using Unix `ExitStatusExt::signal()` provenance (`killed_by_signal`).
+  - Added exact water-filling `stdout`/`stderr` budget splitting, zero-overlap middle-only `EC-SDM+` (`merge_diagnostics_for_ranges` checking raw `[offset, end_offset]` against head/tail spans), and blank-line continuity inside diagnostic blocks.
+- **Prefix-Aware Telemetry, Honest Context Display, & `prompt_cache_key` Routing (`src/session.rs`, `src/agent/history.rs`, `src/agent/mod.rs`, `src/model/mod.rs`, `src/prompt.rs`)**:
+  - Prints honest `ctx=Xk` when `YOHAKU_CONTEXT_WINDOW` is unset plus live `cache=XX%` hit rate when reported, reports `unchanged_prefix=Xk tok` on mid-turn history edits, includes `reasoning_content`, `thinking`, and Responses `encrypted_content`/`summary` in `high_ctx_400` token estimation, and keeps the lean cache-stable system prompt under 200 words.
+  - Sends `prompt_cache_key` on `OpenAiCompat` providers (excluding Google's OpenAI-compat endpoint) with one-shot HTTP 400/422 fallback (never conflating reasoning errors) and post-validation `compat_no_cache_key` latching.
+- **Append-Only Duplicate Output Stub, Shared `Arc` Reasoning, & 3-Repeat Failure Observation (`src/agent/mod.rs`, `src/agent/history.rs`)**:
+  - Emits compact back-references for byte-identical successful outputs `>= 1024 B` still verbatim in history (honoring `YOHAKU_COMPACT_RECEIPTS=0|off|false` and clearing on history edits/compaction), and shares `Arc<(Protocol, String, Vec<Value>)>` across parallel tool calls in `ReasoningMap`.
+  - Adds a zero-false-positive, per-round deduplicated 1-line factual observation after 3 distinct rounds produce the identical normalized command + exit code + trailing 3 non-empty output lines, without ever aborting or blocking agent autonomy.
+
 ## 0.6.2
 
 Ruthless LOC Diet & Hot-Path Speedups — cut `1,857` true production LOC (`9,465` → `7,608` total / `6,958` non-blank non-comment, `−19.6%`) while preserving 100% of all 8 core breakthroughs, landing 6 hot-path speedups, and hardening cross-process locking, legacy recovery, and failover correctness (`123` Rust tests + E2E, `0` new dependencies, `0` prompt words added).

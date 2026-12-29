@@ -55,14 +55,14 @@ pub(crate) fn strip_volatile(input: &str, max_len: usize, out: &mut String) {
 }
 
 #[derive(Clone, Default)]
-pub struct DiagBlock { pub offset: u64, pub sig: u64, pub norm: String, pub text: String }
+pub struct DiagBlock { pub offset: u64, pub end_offset: u64, pub sig: u64, pub norm: String, pub text: String }
 
-struct OpenBlock { offset: u64, text: String, weights: [u16; K], quiet_gap: u8, has_failure: bool }
+struct OpenBlock { offset: u64, end_offset: u64, text: String, weights: [u16; K], quiet_gap: u8, has_failure: bool }
 
 pub struct DiagBasis {
     dp: [u32; N_MASKS], rows: [DiagBlock; K + 1], first_failure: Option<DiagBlock>,
     sketch: [[u16; NOVELTY_W]; 2], total_lines: u32, byte_pos: u64, line_start: u64,
-    cur_line: Vec<u8>, prev_line: String, open_block: Option<OpenBlock>,
+    cur_line: Vec<u8>, prev_line: String, prev_line_start: u64, open_block: Option<OpenBlock>,
 }
 
 impl Default for DiagBasis {
@@ -70,7 +70,7 @@ impl Default for DiagBasis {
         Self {
             dp: [0; N_MASKS], rows: std::array::from_fn(|_| DiagBlock::default()), first_failure: None,
             sketch: [[0; NOVELTY_W]; 2], total_lines: 0, byte_pos: 0, line_start: 0,
-            cur_line: Vec::with_capacity(MAX_LINE_BYTES), prev_line: String::new(), open_block: None,
+            cur_line: Vec::with_capacity(MAX_LINE_BYTES), prev_line: String::new(), prev_line_start: 0, open_block: None,
         }
     }
 }
@@ -80,10 +80,11 @@ impl DiagBasis {
         for &b in bytes {
             if b == b'\n' {
                 let mut line = std::mem::take(&mut self.cur_line);
-                self.process_line(&line, self.line_start);
+                let end = self.byte_pos + 1;
+                self.process_line(&line, self.line_start, end);
                 line.clear();
                 self.cur_line = line;
-                self.byte_pos += 1; self.line_start = self.byte_pos;
+                self.byte_pos = end; self.line_start = self.byte_pos;
             } else {
                 if self.cur_line.len() < MAX_LINE_BYTES { self.cur_line.push(b); }
                 self.byte_pos += 1;
@@ -94,7 +95,7 @@ impl DiagBasis {
     pub fn finish(&mut self) {
         if !self.cur_line.is_empty() {
             let mut line = std::mem::take(&mut self.cur_line);
-            self.process_line(&line, self.line_start);
+            self.process_line(&line, self.line_start, self.byte_pos);
             line.clear();
             self.cur_line = line;
         }
@@ -140,8 +141,15 @@ impl DiagBasis {
         (w, w[0] > 0 || w[2] > 0 || w[3] > 0 || w[4] > 0)
     }
 
-    fn process_line(&mut self, raw: &[u8], offset: u64) {
-        if raw.is_empty() { return; }
+    fn process_line(&mut self, raw: &[u8], offset: u64, line_end: u64) {
+        if raw.is_empty() {
+            if let Some(blk) = self.open_block.as_mut() {
+                if blk.quiet_gap < 2 && blk.text.len() < MAX_BLOCK_BYTES {
+                    blk.text.push('\n'); blk.quiet_gap += 1; blk.end_offset = line_end;
+                } else { self.flush_open_block(); }
+            }
+            return;
+        }
         let sample = &raw[..raw.len().min(64)];
         if raw.contains(&0) || sample.iter().filter(|&&b| b < 0x09 || (b > 0x0D && b < 0x20)).count() * 4 > sample.len() { return; }
         let text = String::from_utf8_lossy(raw);
@@ -152,31 +160,38 @@ impl DiagBasis {
         if hits {
             if let Some(blk) = self.open_block.as_mut() {
                 if blk.text.len() + 1 + line.len() <= MAX_BLOCK_BYTES {
-                    blk.text.push('\n'); blk.text.push_str(line);
+                    blk.text.push('\n'); blk.text.push_str(line); blk.end_offset = line_end;
                     for (dst, &src) in blk.weights.iter_mut().zip(&w) { *dst = (*dst).max(src); }
                     blk.has_failure |= is_fail; blk.quiet_gap = 0;
-                } else { self.flush_open_block(); self.start_block(offset, line, w, is_fail); }
-            } else { self.start_block(offset, line, w, is_fail); }
+                } else { self.flush_open_block(); self.start_block(offset, line_end, line, w, is_fail); }
+            } else { self.start_block(offset, line_end, line, w, is_fail); }
         } else if let Some(blk) = self.open_block.as_mut() {
-            if blk.quiet_gap < 2 && blk.text.len() + 1 + line.len() <= MAX_BLOCK_BYTES && !line.trim().is_empty() {
-                blk.text.push('\n'); blk.text.push_str(line); blk.quiet_gap += 1;
+            if blk.quiet_gap < 2 && blk.text.len() + 1 + line.len() <= MAX_BLOCK_BYTES {
+                blk.text.push('\n'); blk.text.push_str(line); blk.quiet_gap += 1; blk.end_offset = line_end;
             } else { self.flush_open_block(); }
         }
-        if !line.trim().is_empty() { self.prev_line.clear(); self.prev_line.push_str(&line[..floor_char_boundary(line, 200)]); }
+        if !line.trim().is_empty() {
+            self.prev_line.clear();
+            self.prev_line.push_str(&line[..floor_char_boundary(line, 200)]);
+            self.prev_line_start = offset;
+        }
     }
 
-    fn start_block(&mut self, offset: u64, line: &str, weights: [u16; K], has_failure: bool) {
+    fn start_block(&mut self, offset: u64, line_end: u64, line: &str, weights: [u16; K], has_failure: bool) {
         let mut text = String::with_capacity((line.len() + self.prev_line.len() + 1).min(MAX_BLOCK_BYTES));
-        if !self.prev_line.is_empty() && self.prev_line.len() + 1 + line.len() <= MAX_BLOCK_BYTES { text.push_str(&self.prev_line); text.push('\n'); }
+        let start_off = if !self.prev_line.is_empty() && self.prev_line.len() + 1 + line.len() <= MAX_BLOCK_BYTES {
+            text.push_str(&self.prev_line); text.push('\n');
+            self.prev_line_start
+        } else { offset };
         text.push_str(&line[..floor_char_boundary(line, MAX_BLOCK_BYTES.saturating_sub(text.len()))]);
-        self.open_block = Some(OpenBlock { offset, text, weights, quiet_gap: 0, has_failure });
+        self.open_block = Some(OpenBlock { offset: start_off, end_offset: line_end, text, weights, quiet_gap: 0, has_failure });
     }
 
     fn flush_open_block(&mut self) {
         let Some(blk) = self.open_block.take() else { return };
         let mut norm = String::new();
         strip_volatile(&blk.text, MAX_BLOCK_BYTES, &mut norm);
-        let item = DiagBlock { offset: blk.offset, sig: fnv1a_64(norm.as_bytes()), norm, text: blk.text };
+        let item = DiagBlock { offset: blk.offset, end_offset: blk.end_offset, sig: fnv1a_64(norm.as_bytes()), norm, text: blk.text };
         if blk.has_failure && self.first_failure.is_none() { self.first_failure = Some(item.clone()); }
         let live = self.dp[N_MASKS - 1] & ROW_BITS;
         if (0..=K).any(|r| (live & (1u32 << r)) != 0 && self.rows[r].sig == item.sig && self.rows[r].norm == item.norm) { return; }
@@ -256,6 +271,16 @@ fn has_source_loc(s: &str) -> bool {
 
 /// Exact unpacked Max-Plus stdout/stderr subset convolution conditioned on exit status.
 pub fn merge_diagnostics(out: &DiagBasis, err: &DiagBasis, exit_code: i32, timed_out: bool, cancelled: bool, budget_bytes: usize) -> String {
+    merge_diagnostics_for_ranges(out, err, exit_code, timed_out, cancelled, budget_bytes, (0, u64::MAX), (0, u64::MAX))
+}
+
+/// Same as `merge_diagnostics`, filtering blocks strictly to omitted middle byte intervals `[lo, hi)`
+/// so `[diagnostics]` carries zero redundant overlap with rendered head/tail previews.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_diagnostics_for_ranges(
+    out: &DiagBasis, err: &DiagBasis, exit_code: i32, timed_out: bool, cancelled: bool, budget_bytes: usize,
+    out_mid: (u64, u64), err_mid: (u64, u64),
+) -> String {
     let failed = exit_code != 0 || timed_out || cancelled;
     let target_mask: usize = if failed { 0b0111_1111 } else { 0b1110_0010 };
     let (mut best_t, mut best_score, mut sub) = (0usize, 0u32, target_mask);
@@ -266,9 +291,10 @@ pub fn merge_diagnostics(out: &DiagBasis, err: &DiagBasis, exit_code: i32, timed
         sub = (sub - 1) & target_mask;
     }
     let (mut rendered, mut seen) = (String::new(), Vec::<(u64, &str)>::new());
-    for (stream, blk) in err.selected_blocks(target_mask ^ best_t, failed).into_iter().map(|b| ("stderr", b))
-        .chain(out.selected_blocks(best_t, failed).into_iter().map(|b| ("stdout", b)))
+    for (stream, mid, blk) in err.selected_blocks(target_mask ^ best_t, failed).into_iter().map(|b| ("stderr", err_mid, b))
+        .chain(out.selected_blocks(best_t, failed).into_iter().map(|b| ("stdout", out_mid, b)))
     {
+        if blk.offset < mid.0 || blk.end_offset > mid.1 { continue; }
         if seen.iter().any(|&(s, n)| s == blk.sig && n == blk.norm.as_str()) { continue; }
         let piece = format!("[diag {stream} @+{}B]\n{}\n", blk.offset, blk.text);
         if rendered.len() + piece.len() > budget_bytes { break; }
@@ -293,7 +319,7 @@ mod tests {
         ];
         let mut exact = [0u32; N_MASKS];
         for (idx, w) in items.iter().enumerate() {
-            basis.submit_item(DiagBlock { offset: idx as u64, sig: idx as u64 + 1, norm: format!("n{idx}"), text: format!("t{idx}") }, *w);
+            basis.submit_item(DiagBlock { offset: idx as u64, end_offset: idx as u64 + 1, sig: idx as u64 + 1, norm: format!("n{idx}"), text: format!("t{idx}") }, *w);
             for s in (1..N_MASKS).rev() {
                 let mut best = exact[s];
                 for (j, &wj) in w.iter().enumerate() {
@@ -308,8 +334,8 @@ mod tests {
             }
         }
         let mut zero_chk = DiagBasis::default();
-        zero_chk.submit_item(DiagBlock { offset: 1, sig: 1, norm: "a".into(), text: "a".into() }, [3, 0, 0, 0, 0, 0, 0, 0]);
-        zero_chk.submit_item(DiagBlock { offset: 2, sig: 2, norm: "b".into(), text: "b".into() }, [5, 0, 0, 0, 0, 0, 0, 0]);
+        zero_chk.submit_item(DiagBlock { offset: 1, end_offset: 2, sig: 1, norm: "a".into(), text: "a".into() }, [3, 0, 0, 0, 0, 0, 0, 0]);
+        zero_chk.submit_item(DiagBlock { offset: 2, end_offset: 3, sig: 2, norm: "b".into(), text: "b".into() }, [5, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!((zero_chk.dp[N_MASKS - 1] & ROW_BITS).count_ones(), 1);
 
         // Late diagnostic in a 12 MiB stream is retained past head+tail & 10 MiB cap!
@@ -336,5 +362,13 @@ mod tests {
         }
         let (w_ok, is_fail_ok) = d3.score_line("test result: ok. 12 passed; 0 failed");
         assert!(!is_fail_ok && w_ok[0] == 0 && w_ok[7] > 0);
+        // Blank-line continuity preserves multi-paragraph tracebacks & range filter skips head/tail overlaps:
+        let mut d4 = DiagBasis::default();
+        d4.push_bytes(b"Traceback (most recent call last):\n\n  File \"app.py\", line 9, in run\nAssertionError: mismatch\n");
+        d4.finish();
+        let m_all = merge_diagnostics(&d4, &DiagBasis::default(), 1, false, false, 4096);
+        assert!(m_all.contains("Traceback (most recent call last):\n\n  File \"app.py\"") && m_all.contains("AssertionError: mismatch"));
+        let m_none = merge_diagnostics_for_ranges(&d4, &DiagBasis::default(), 1, false, false, 4096, (500, 1000), (0, 0));
+        assert!(m_none.is_empty(), "range filter must exclude blocks outside omitted middle");
     }
 }

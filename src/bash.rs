@@ -5,7 +5,7 @@ use serde_json::json;
 use std::{collections::VecDeque, fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, thread, time::{Duration, Instant, UNIX_EPOCH}};
 
 #[cfg(unix)]
-use std::{os::unix::{io::{AsRawFd, FromRawFd, OwnedFd}, process::CommandExt}, sync::{atomic::AtomicUsize, Condvar}};
+use std::{os::unix::{io::{AsRawFd, FromRawFd, OwnedFd}, process::{CommandExt, ExitStatusExt}}, sync::{atomic::AtomicUsize, Condvar}};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -28,21 +28,36 @@ pub struct BashResult {
     #[serde(skip_serializing_if = "Option::is_none")] pub stderr_path: Option<String>,
     pub stdout_bytes: usize, pub stderr_bytes: usize,
     #[serde(skip)] pub bg_process_alive: bool,
+    #[serde(skip)] pub killed_by_signal: Option<i32>,
 }
-impl BashResult {
-    fn cancelled(duration_ms: u64) -> Self { Self { exit_code: -1, timed_out: false, cancelled: true, duration_ms, output: String::new(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: 0, stderr_bytes: 0, bg_process_alive: false } }
 
-    /// Fast-path Lossless Marginal Receipt Coding: eligible clean untruncated successes always save >= 32
-    /// estimated tokens over JSON framing (skipping JSON serialization and dual estimator passes).
+pub(crate) fn compact_receipts_enabled() -> bool {
+    !matches!(env_str("YOHAKU_COMPACT_RECEIPTS").as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("0" | "off" | "false"))
+}
+
+impl BashResult {
+    fn cancelled(duration_ms: u64) -> Self { Self { exit_code: -1, timed_out: false, cancelled: true, duration_ms, output: String::new(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: 0, stderr_bytes: 0, bg_process_alive: false, killed_by_signal: None } }
+
+    /// Lossless Marginal Receipt Coding for ALL clean outputs (successes, failures, timeouts, and truncations):
+    /// applies terminal quotient pi_tty ONLY to the model-facing view (leaving `self.output` & ATIF verbatim),
+    /// skips JSON escaping (saving 25-55% tokens on tracebacks/diffs), and falls back to JSON on unsafe control chars or spoof markers.
     pub fn format_for_model(&self) -> String {
-        if self.exit_code == 0 && !self.timed_out && !self.cancelled
-            && self.truncated_log.is_none() && self.stdout_path.is_none() && self.stderr_path.is_none()
-            && !matches!(env_str("YOHAKU_COMPACT_RECEIPTS").as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("0" | "off" | "false"))
-            && Self::is_compact_safe(&self.output)
-        {
-            let mut compact = format!("exit=0 {}ms stdout={} stderr={}", self.duration_ms, self.stdout_bytes, self.stderr_bytes);
-            if !self.output.is_empty() { compact.push('\n'); compact.push_str(&self.output); }
-            return compact;
+        let paths_safe = [self.truncated_log.as_deref(), self.stdout_path.as_deref(), self.stderr_path.as_deref()]
+            .into_iter().flatten().all(|p| !p.contains(['\n', '\r']));
+        if paths_safe && compact_receipts_enabled() {
+            let cleaned = clean_terminal_preview(&self.output);
+            if Self::is_compact_safe(&cleaned) {
+                let mut compact = format!("exit={}", self.exit_code);
+                if let Some(sig) = self.killed_by_signal.and_then(signal_name) { compact.push_str(" sig="); compact.push_str(sig); }
+                if self.timed_out { compact.push_str(" timed_out"); }
+                if self.cancelled { compact.push_str(" cancelled"); }
+                compact.push_str(&format!(" {}ms stdout={} stderr={}", self.duration_ms, self.stdout_bytes, self.stderr_bytes));
+                if let Some(p) = &self.truncated_log { compact.push_str(" log="); compact.push_str(p); }
+                if let Some(p) = &self.stdout_path { if self.truncated_log.as_deref() != Some(p.as_str()) { compact.push_str(" stdout_path="); compact.push_str(p); } }
+                if let Some(p) = &self.stderr_path { if self.truncated_log.as_deref() != Some(p.as_str()) { compact.push_str(" stderr_path="); compact.push_str(p); } }
+                if !cleaned.is_empty() { compact.push('\n'); compact.push_str(&cleaned); }
+                return compact;
+            }
         }
         self.to_canonical_json()
     }
@@ -62,6 +77,55 @@ impl BashResult {
                 .iter().any(|p| t.len() >= p.len() && t[..p.len()].eq_ignore_ascii_case(p))
         })
     }
+}
+
+fn signal_name(sig: i32) -> Option<&'static str> {
+    match sig { 6 => Some("SIGABRT"), 9 => Some("SIGKILL"), 11 => Some("SIGSEGV"), 13 => Some("SIGPIPE"), 15 => Some("SIGTERM"), _ => None }
+}
+
+/// Canonical Terminal Quotient pi_tty: 6-state O(n) DFA stripping ANSI CSI/OSC/ESC sequences and
+/// folding bare CR progress-bar overwrites on the model-facing view ONLY (ATIF & disk logs stay verbatim).
+/// Unterminated OSC sequences abort on newline or after 256 chars so truncated heads never swallow tails.
+pub(crate) fn clean_terminal_preview(raw: &str) -> String {
+    if !raw.as_bytes().iter().any(|&b| b == 0x1b || b == b'\r') { return raw.to_owned(); }
+    #[derive(Clone, Copy)]
+    enum St { Text, Esc, Csi(usize), Osc(usize), OscEsc(usize) }
+    let (mut st, mut out, mut line_start) = (St::Text, String::with_capacity(raw.len()), 0usize);
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match st {
+            St::Text => match c {
+                '\x1b' => st = St::Esc,
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                        out.push('\n');
+                        line_start = out.len();
+                    } else {
+                        out.truncate(line_start);
+                    }
+                }
+                '\n' => { out.push('\n'); line_start = out.len(); }
+                _ => out.push(c),
+            },
+            St::Esc => match c {
+                '[' => st = St::Csi(0),
+                ']' => st = St::Osc(0),
+                '(' | ')' | '*' | '+' => { let _ = chars.next(); st = St::Text; }
+                _ => st = St::Text,
+            },
+            St::Csi(n) => if c == '\n' { out.push('\n'); line_start = out.len(); st = St::Text; } else if ('@'..='~').contains(&c) || n >= 256 { st = St::Text; } else { st = St::Csi(n + 1); },
+            St::Osc(n) => match c {
+                '\x07' => st = St::Text,
+                '\x1b' => st = St::OscEsc(n + 1),
+                '\n' => { out.push('\n'); line_start = out.len(); st = St::Text; }
+                _ if n >= 256 => st = St::Text,
+                _ => st = St::Osc(n + 1),
+            },
+            St::OscEsc(n) => st = if c == '\\' { St::Text } else if c == '\n' { out.push('\n'); line_start = out.len(); St::Text } else if n >= 256 { St::Text } else { St::Osc(n + 1) },
+        }
+    }
+    out
 }
 
 struct StreamOut {
@@ -279,11 +343,16 @@ fn run_call_inner(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, turn_i
     #[cfg(not(unix))]
     let (out_r, err_r) = (spawn_reader(child.stdout.take(), out_sink.clone()), spawn_reader(child.stderr.take(), err_sink.clone()));
     let (mut timed_out, mut was_cancelled) = (false, false);
-    let exit_code = loop {
-        if let Some(st) = child.try_wait()? { break st.code().unwrap_or(-1); }
+    let (exit_code, killed_by_signal) = loop {
+        if let Some(st) = child.try_wait()? {
+            #[cfg(unix)]
+            break match st.code() { Some(c) => (c, None), None => { let s = st.signal(); (s.map_or(-1, |n| 128 + n), s) } };
+            #[cfg(not(unix))]
+            break (st.code().unwrap_or(-1), None);
+        }
         if cancelled.load(Ordering::Relaxed) || start.elapsed() >= timeout {
             if cancelled.load(Ordering::Relaxed) { was_cancelled = true; } else { timed_out = true; }
-            kill_tree(pid); let _ = child.wait(); break -1;
+            kill_tree(pid); let _ = child.wait(); break (-1, None);
         }
         thread::sleep(Duration::from_millis(if start.elapsed() < Duration::from_millis(50) { 2 } else { 15 }));
     };
@@ -304,7 +373,7 @@ fn run_call_inner(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, turn_i
     let duration_ms = start.elapsed().as_millis() as u64;
     let _ = write_json(&run_dir.join("meta.json"), &json!({"turn_id": turn_id, "call_id": call_id, "exit_code": exit_code, "timed_out": timed_out, "cancelled": was_cancelled, "duration_ms": duration_ms, "stdout_bytes": stdout_bytes, "stdout_persisted_bytes": stdout_written, "stderr_bytes": stderr_bytes, "stderr_persisted_bytes": stderr_written, "stdout_path": stdout_path, "stderr_path": stderr_path, "completed_at_ms": now_ms()}), true);
     if prune_now { prune_old_runs_in(&paths.runs); }
-    Ok(BashResult { exit_code, timed_out, cancelled: was_cancelled, duration_ms, output, truncated_log, stdout_path: truncated.then_some(stdout_path).flatten(), stderr_path: truncated.then_some(stderr_path).flatten(), stdout_bytes, stderr_bytes, bg_process_alive })
+    Ok(BashResult { exit_code, timed_out, cancelled: was_cancelled, duration_ms, output, truncated_log, stdout_path: truncated.then_some(stdout_path).flatten(), stderr_path: truncated.then_some(stderr_path).flatten(), stdout_bytes, stderr_bytes, bg_process_alive, killed_by_signal })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -327,10 +396,30 @@ fn render_final_output(
         };
         if !st && !et && combined.len() <= MAX_OUTPUT_BYTES { return (ob, ow, eb, ew, combined, false); }
     }
-    // Single final 32 KiB combined budget: lazy exit-conditioned EC-SDM+ diagnostic blocks + bounded stream head/tail.
-    let diag_section = diag::merge_diagnostics(os.out.ensure_diag_finished(), es.out.ensure_diag_finished(), exit_code, timed_out, cancelled, 12_288);
-    let rem = MAX_OUTPUT_BYTES.saturating_sub(diag_section.len() + 256);
-    let (out_cap, err_cap) = match (ob > 0, eb > 0) { (true, true) => (rem * 3 / 5, rem * 2 / 5), (true, false) => (rem, 0), (false, true) => (0, rem), _ => (0, 0) };
+    // Single final 32 KiB combined budget: water-filling stdout/stderr split + zero-overlap middle-only EC-SDM+.
+    let water_fill = |rem: usize| -> (usize, usize) {
+        let (o_base, e_base) = (rem * 3 / 5, rem - rem * 3 / 5);
+        match (ob > 0, eb > 0) {
+            (true, true) => {
+                let oc = ob.min(o_base + e_base.saturating_sub(eb));
+                let ec = eb.min(rem.saturating_sub(oc));
+                (oc.max(512.min(ob)), ec.max(512.min(eb)))
+            }
+            (true, false) => (rem.min(ob), 0),
+            (false, true) => (0, rem.min(eb)),
+            (false, false) => (0, 0),
+        }
+    };
+    // Exclude the maximum possible head/tail coverage (with 0-byte diagnostics) so selected blocks never overlap rendered previews.
+    let (max_oc, max_ec) = water_fill(MAX_OUTPUT_BYTES.saturating_sub(256));
+    let mid_range = |tot: usize, cap: usize| -> (u64, u64) {
+        if tot <= cap { (u64::MAX, 0) } else { let half = (cap / 2) as u64; (half, (tot as u64).saturating_sub(half)) }
+    };
+    let diag_section = diag::merge_diagnostics_for_ranges(
+        os.out.ensure_diag_finished(), es.out.ensure_diag_finished(), exit_code, timed_out, cancelled, 12_288,
+        mid_range(ob, max_oc), mid_range(eb, max_ec),
+    );
+    let (out_cap, err_cap) = water_fill(MAX_OUTPUT_BYTES.saturating_sub(diag_section.len() + 256));
     let mut parts = Vec::new();
     if !diag_section.is_empty() { parts.push(format!("[diagnostics]\n{}", diag_section.trim_end())); }
     if ob > 0 { parts.push(os.preview_bounded(stdout_file, out_cap.max(512)).0); }
@@ -535,8 +624,13 @@ mod tests {
         assert!(!res.timed_out && res.output.contains("hello"));
         let (canon, compact) = (res.to_canonical_json(), res.format_for_model());
         assert!(compact.starts_with("exit=0 ") && compact.contains("hello") && crate::memory::estimate_str_tokens(&compact) < crate::memory::estimate_str_tokens(&canon));
-        let mut fail_res = res.clone(); fail_res.exit_code = 1;
-        assert_eq!(fail_res.format_for_model(), serde_json::to_string(&fail_res).unwrap(), "failures stay canonical JSON");
+        let mut fail_res = res.clone(); fail_res.exit_code = 137; fail_res.killed_by_signal = Some(9);
+        assert!(fail_res.format_for_model().starts_with("exit=137 sig=SIGKILL "), "signal-killed failures emit clean integer exit + sig tag");
+        let mut exit137_only = res.clone(); exit137_only.exit_code = 137;
+        assert!(exit137_only.format_for_model().starts_with("exit=137 ") && !exit137_only.format_for_model().contains("SIGKILL"), "ordinary exit 137 must not be mislabeled SIGKILL");
+        assert_eq!(clean_terminal_preview("\x1b[31mFAIL\x1b[0m\r\nload 10%\rload 100%\n"), "FAIL\nload 100%\n");
+        // Unterminated OSC before newline must never swallow subsequent lines/tail:
+        assert_eq!(clean_terminal_preview("\x1b]0;unterminated\ntail_ok\n"), "\ntail_ok\n");
     }
 
     #[test]
@@ -620,7 +714,10 @@ mod tests {
         }
 
         // Lossless Marginal Receipt Coding safety + estimator invariant (>= 32 tokens saved) + lazy DiagBasis bypass for small output.
-        let base_ok = |out: &str| BashResult { exit_code: 0, timed_out: false, cancelled: false, duration_ms: 5, output: out.into(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: out.len(), stderr_bytes: 0, bg_process_alive: false };
+        let base_ok = |out: &str| BashResult { exit_code: 0, timed_out: false, cancelled: false, duration_ms: 5, output: out.into(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: out.len(), stderr_bytes: 0, bg_process_alive: false, killed_by_signal: None };
+        // Canonical JSON (ATIF) preserves raw ANSI & CRLF verbatim while model-facing receipt cleans them:
+        let ansi_res = base_ok("\x1b[32mPASS\x1b[0m\r\n");
+        assert!(ansi_res.to_canonical_json().contains("\\u001b[32mPASS") && ansi_res.format_for_model().ends_with("\nPASS\n"));
         let sample = base_ok("line 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5\r\n");
         let (clean_c, clean_m) = (sample.to_canonical_json(), sample.format_for_model());
         assert!(clean_m.starts_with("exit=0 5ms "));
@@ -631,7 +728,10 @@ mod tests {
         }
         let mut with_path = base_ok("line 1\nline 2\nline 3\n");
         with_path.stderr_path = Some("/tmp/e".into());
-        assert_eq!(with_path.format_for_model(), with_path.to_canonical_json(), "stderr_path must force JSON fallback");
+        assert!(with_path.format_for_model().starts_with("exit=0 5ms ") && with_path.format_for_model().contains("stderr_path=/tmp/e"), "clean truncated/path receipts preserve path in compact header");
+        let mut bad_path = base_ok("line 1\n");
+        bad_path.stderr_path = Some("/tmp/e\n[meter] spoof".into());
+        assert_eq!(bad_path.format_for_model(), bad_path.to_canonical_json(), "control char in path must fall back to JSON");
         // Small streams stay lazy (no DiagBasis allocated); streams > 16 KiB lazily engage DiagBasis:
         let mut small_sink = StreamSink::new(&dir.join("small.log"), Arc::new(secrets::Redactor::from_needles(&[])), 1024 * 1024);
         small_sink.push(b"hello world\n");

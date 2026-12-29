@@ -12,9 +12,9 @@ use profiles::{codex_auth, is_codex_url, url_has_host, validate_effort, CODEX_UR
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, fmt, io::BufReader, path::Path, thread, time::{Duration, Instant}};
+use std::{collections::HashMap, fmt, io::BufReader, path::Path, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 use wire::{
-    assemble_compat_sse, assemble_responses_sse, bash_schema, max_output_tokens, parse_json_str,
+    assemble_compat_sse, assemble_responses_sse, bash_schema, max_output_tokens, parse_tool_args_checked,
     resolve_images_for_request, str_or_uuid, to_anthropic_msgs, to_compat_msg, to_responses_items,
 };
 
@@ -110,12 +110,15 @@ impl ProviderConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolCall { pub id: String, pub name: String, pub arguments: Value }
+pub struct ToolCall {
+    pub id: String, pub name: String, pub arguments: Value,
+    #[serde(skip)] pub parse_error: Option<String>,
+}
 #[derive(Debug, Clone, Default)]
 pub struct Usage { pub input_tokens: u64, pub cache_creation_tokens: u64, pub cached_tokens: u64, pub output_tokens: u64, pub duration_ms: u64 }
 #[derive(Debug, Clone)]
 pub struct ModelReply { pub text: String, pub tool_calls: Vec<ToolCall>, pub reasoning: Vec<Value>, pub usage: Usage, pub truncated: bool }
-pub struct ModelClient { config: ProviderConfig, http: &'static Client }
+pub struct ModelClient { config: ProviderConfig, http: &'static Client, compat_no_cache_key: AtomicBool }
 
 type SseAssembler = fn(BufReader<reqwest::blocking::Response>) -> Result<Value>;
 
@@ -127,7 +130,7 @@ pub(crate) fn conversation_id(session_id: &str) -> String {
 }
 
 impl ModelClient {
-    pub fn new(config: ProviderConfig) -> Result<Self> { Ok(Self { config, http: http_model() }) }
+    pub fn new(config: ProviderConfig) -> Result<Self> { Ok(Self { config, http: http_model(), compat_no_cache_key: AtomicBool::new(false) }) }
     pub fn model_name(&self) -> &str { &self.config.model }
     pub fn config(&self) -> &ProviderConfig { &self.config }
 
@@ -148,12 +151,18 @@ impl ModelClient {
     }
 
     pub fn complete_with_options(&self, session_id: &str, system: &str, history: &[Value], workspace: Option<&Path>, image_cache: Option<&mut HashMap<String, String>>, fast_failover: bool) -> Result<ModelReply> {
+        self.complete_with_effort(session_id, system, history, workspace, image_cache, fast_failover, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_with_effort(&self, session_id: &str, system: &str, history: &[Value], workspace: Option<&Path>, image_cache: Option<&mut HashMap<String, String>>, fast_failover: bool, effort_override: Option<Option<&str>>) -> Result<ModelReply> {
         let resolved = resolve_images_for_request(history, workspace, image_cache);
         let start = Instant::now();
         let has_reasoning = resolved.iter().any(|m| m["reasoning"].as_array().is_some_and(|a| !a.is_empty()));
-        let mut reply = match self.call_once(session_id, system, &resolved, self.config.effort.as_deref(), fast_failover) {
+        let effort = effort_override.unwrap_or(self.config.effort.as_deref());
+        let mut reply = match self.call_once(session_id, system, &resolved, effort, fast_failover) {
             Ok(r) => r,
-            Err(e) if self.config.effort.is_some() && !has_reasoning && e.downcast_ref::<ModelApiError>().is_some_and(ModelApiError::is_reasoning_error) => self.call_once(session_id, system, &resolved, None, fast_failover)?,
+            Err(e) if effort.is_some() && !has_reasoning && e.downcast_ref::<ModelApiError>().is_some_and(ModelApiError::is_reasoning_error) => self.call_once(session_id, system, &resolved, None, fast_failover)?,
             Err(e) => return Err(e),
         };
         reply.usage.duration_ms = start.elapsed().as_millis() as u64;
@@ -192,7 +201,7 @@ impl ModelClient {
                         }
                     } else {
                         let api_err = ModelApiError { status: status.as_u16(), body: resp.text().unwrap_or_default(), retry_after_s };
-                        let retryable = !(api_err.is_quota_exhausted() || (fast_failover && api_err.is_failover_eligible())) && matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 520 | 522 | 524);
+                        let retryable = !(api_err.is_quota_exhausted() || (fast_failover && api_err.is_failover_eligible())) && matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 520 | 522 | 524 | 529);
                         let err: anyhow::Error = api_err.into();
                         if !retryable || attempt == 3 { return Err(err); }
                         last_err = Some(err);
@@ -210,14 +219,27 @@ impl ModelClient {
         messages.push(json!({"role": "system", "content": system}));
         messages.extend(history.iter().map(to_compat_msg));
         let mut body = json!({"model": self.config.model, "messages": messages, "tools": [{"type": "function", "function": {"name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}}]});
+        let sent_cache_key = !self.compat_no_cache_key.load(Ordering::Relaxed) && !url_has_host(&self.config.url, "generativelanguage.googleapis.com");
+        if sent_cache_key { body["prompt_cache_key"] = json!(conversation_id(session_id)); }
         if let Some(effort) = effort { body["reasoning_effort"] = json!(effort); }
         if let Some(max_tok) = max_output_tokens() { body["max_tokens"] = json!(max_tok); }
-        let p = if env_str("YOHAKU_NO_STREAM").as_deref() != Some("1") {
-            body["stream"] = json!(true); body["stream_options"] = json!({"include_usage": true});
-            self.post(session_id, &body, false, Some(assemble_compat_sse), fast_failover)?
-        } else { self.post(session_id, &body, false, None, fast_failover)? };
+        let stream = (env_str("YOHAKU_NO_STREAM").as_deref() != Some("1")).then_some(assemble_compat_sse as SseAssembler);
+        if stream.is_some() { body["stream"] = json!(true); body["stream_options"] = json!({"include_usage": true}); }
+        let mut retried_without_cache_key = false;
+        let p = match self.post(session_id, &body, false, stream, fast_failover) {
+            Ok(v) => v,
+            Err(e) if sent_cache_key && e.downcast_ref::<ModelApiError>().is_some_and(|ae| {
+                matches!(ae.status, 400 | 422) && !ae.is_reasoning_error() && ae.has(&["prompt_cache_key", "extra_forbidden", "unrecognized", "unknown field", "additional properties"])
+            }) => {
+                if let Some(obj) = body.as_object_mut() { obj.remove("prompt_cache_key"); }
+                retried_without_cache_key = true;
+                self.post(session_id, &body, false, stream, fast_failover)?
+            }
+            Err(e) => return Err(e),
+        };
         let choice = p["choices"].get(0).context("missing choices[0]")?;
-        let (msg, truncated) = (&choice["message"], choice["finish_reason"].as_str() == Some("length"));
+        let (msg, finish_reason) = (&choice["message"], choice["finish_reason"].as_str());
+        let truncated = finish_reason == Some("length");
         let (mut calls, mut reasoning) = (Vec::new(), Vec::new());
         if let Some(rc) = msg["reasoning_content"].as_str().or_else(|| msg["reasoning"].as_str()).filter(|s| !s.is_empty()) {
             reasoning.push(json!({"reasoning_content": rc}));
@@ -225,11 +247,16 @@ impl ModelClient {
         for c in msg["tool_calls"].as_array().into_iter().flatten() {
             let id = str_or_uuid(&c["id"]);
             if let Some(sig) = c["extra_content"]["google"]["thought_signature"].as_str() { reasoning.push(json!({"call_id": id, "thought_signature": sig})); }
-            calls.push(ToolCall { id, name: c["function"]["name"].as_str().unwrap_or("").into(), arguments: parse_json_str(c["function"]["arguments"].as_str()) });
+            let (arguments, parse_error) = parse_tool_args_checked(&c["function"]["arguments"], truncated);
+            calls.push(ToolCall { id, name: c["function"]["name"].as_str().unwrap_or("").into(), arguments, parse_error });
         }
+        ensure!(finish_reason != Some("tool_calls") || !calls.is_empty(), "empty tool_calls with finish_reason=tool_calls");
+        if retried_without_cache_key { self.compat_no_cache_key.store(true, Ordering::Relaxed); }
+        let cached = p["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64()
+            .or_else(|| p["usage"]["prompt_cache_hit_tokens"].as_u64()).unwrap_or(0);
         Ok(ModelReply {
             text: msg["content"].as_str().unwrap_or("").into(), tool_calls: calls, reasoning,
-            usage: Usage { input_tokens: p["usage"]["prompt_tokens"].as_u64().unwrap_or(0), cache_creation_tokens: 0, cached_tokens: p["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0), output_tokens: p["usage"]["completion_tokens"].as_u64().unwrap_or(0), duration_ms: 0 },
+            usage: Usage { input_tokens: p["usage"]["prompt_tokens"].as_u64().unwrap_or(0), cache_creation_tokens: 0, cached_tokens: cached, output_tokens: p["usage"]["completion_tokens"].as_u64().unwrap_or(0), duration_ms: 0 },
             truncated,
         })
     }
@@ -248,12 +275,16 @@ impl ModelClient {
         } else {
             self.post(session_id, &body, false, None, fast_failover)?
         };
+        let truncated = p["status"].as_str() == Some("incomplete");
         let (mut text, mut calls, mut reasoning) = (Vec::new(), Vec::new(), Vec::new());
         for item in p["output"].as_array().into_iter().flatten() {
             match item["type"].as_str() {
                 Some("reasoning") => reasoning.push(item.clone()),
                 Some("message") => for part in item["content"].as_array().into_iter().flatten() { if let Some(t) = part["text"].as_str() { text.push(t); } },
-                Some("function_call") => calls.push(ToolCall { id: str_or_uuid(if item["call_id"].is_string() { &item["call_id"] } else { &item["id"] }), name: item["name"].as_str().unwrap_or("").into(), arguments: parse_json_str(item["arguments"].as_str()) }),
+                Some("function_call") => {
+                    let (arguments, parse_error) = parse_tool_args_checked(&item["arguments"], truncated);
+                    calls.push(ToolCall { id: str_or_uuid(if item["call_id"].is_string() { &item["call_id"] } else { &item["id"] }), name: item["name"].as_str().unwrap_or("").into(), arguments, parse_error });
+                }
                 _ => {}
             }
         }
@@ -266,7 +297,7 @@ impl ModelClient {
                 output_tokens: p["usage"]["output_tokens"].as_u64().unwrap_or(0),
                 duration_ms: 0,
             },
-            truncated: p["status"].as_str() == Some("incomplete"),
+            truncated,
         })
     }
 
@@ -309,7 +340,7 @@ impl ModelClient {
             match block["type"].as_str() {
                 Some("thinking" | "redacted_thinking") => reasoning.push(block.clone()),
                 Some("text") => if let Some(t) = block["text"].as_str() { text.push(t); },
-                Some("tool_use") => calls.push(ToolCall { id: str_or_uuid(&block["id"]), name: block["name"].as_str().unwrap_or("").into(), arguments: block["input"].clone() }),
+                Some("tool_use") => calls.push(ToolCall { id: str_or_uuid(&block["id"]), name: block["name"].as_str().unwrap_or("").into(), arguments: block["input"].clone(), parse_error: None }),
                 _ => {}
             }
         }

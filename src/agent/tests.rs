@@ -803,7 +803,7 @@ fn routing_zero_sidecar_zero_tag_isolation_alpha_clamp_and_reasoning_isolation()
     assert!(p_rec.load_history().unwrap().iter().any(|m| m["content"].as_str().is_some_and(|s| s.contains("Keep my recovered rule"))));
 
     let mut rmap = HashMap::new();
-    rmap.insert("c1".into(), (crate::model::Protocol::OpenAiCompat, "m".into(), vec![json!({"type": "text", "text": "OLD_COT"})]));
+    rmap.insert("c1".into(), Arc::new((crate::model::Protocol::OpenAiCompat, "m".into(), vec![json!({"type": "text", "text": "OLD_COT"})])));
     let hist = vec![
         json!({"role": "user", "content": "go"}),
         json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {}}, {"id": "c2", "name": "bash", "arguments": {}}]}),
@@ -981,4 +981,59 @@ fn mid_turn_credit_failover_http_sse_and_off_shadow_isolation() {
         assert!(run_turn(&ModelClient::new(mock_provider(q_url.clone(), "m")).unwrap(), &p_iso, &opts_iso, "hi", &[], &Arc::new(AtomicBool::new(false)), |_| {}).is_err());
         assert!(crate::control::load_provider_health(&p_iso.root).is_empty());
     }
+}
+
+#[test]
+fn beat_clippi_pillars_truncation_guard_empty_reasoning_dedup_cache_meter_and_repeat_stall() {
+    let dir = TempDir::new("yh-bc-pillars");
+    let paths = SessionPaths::from_root(&dir, "bc");
+    paths.ensure_dirs().unwrap();
+    let big_cmd = if cfg!(windows) { "Write-Output ('X' * 1500)" } else { "python3 -c 'print(\"X\"*1500)'" }.to_owned();
+    let fail_cmd = if cfg!(windows) { "Write-Output 'AssertionError: boom 42'; exit 1" } else { "echo 'AssertionError: boom 42'; exit 1" }.to_owned();
+    let reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let r2 = reqs.clone();
+    let (bc, fc) = (big_cmd, fail_cmd);
+    let url = spawn_mock_http(move |step, req| {
+        r2.lock().unwrap().push(req);
+        match step {
+            // Step 0: truncated tool call at effort=max -> must NOT execute bash({}) and must step down effort on step 1!
+            0 => (200, json!({"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "t0", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo unclosed"}}]}}], "usage": {"prompt_tokens": 1000, "prompt_cache_hit_tokens": 800, "completion_tokens": 50}})),
+            // Step 1: reasoning-only stop -> must nudge instead of ending with "Done."!
+            1 => (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "", "reasoning_content": "let me think first"}}], "usage": {"prompt_tokens": 1100, "prompt_cache_hit_tokens": 880, "completion_tokens": 20}})),
+            // Step 2 & 3: exact duplicate >= 1024B output -> step 3 must emit [identical to round ...] stub!
+            2 => (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "d1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": bc, "timeout_s": "30"}).to_string()}}]}}], "usage": {"prompt_tokens": 2000, "prompt_cache_hit_tokens": 1600, "completion_tokens": 20}})),
+            3 => (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "d2", "type": "function", "function": {"name": "bash", "arguments": json!({"command": bc}).to_string()}}]}}], "usage": {"prompt_tokens": 2500, "prompt_cache_hit_tokens": 2000, "completion_tokens": 20}})),
+            // Step 4, 5, 6: 3 identical failures -> step 6 must append factual 3-repeat failure observation!
+            4..=6 => (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": format!("f{step}"), "type": "function", "function": {"name": "bash", "arguments": json!({"command": fc}).to_string()}}]}}], "usage": {"prompt_tokens": 3000, "prompt_cache_hit_tokens": 2400, "completion_tokens": 20}})),
+            _ => (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ALL_PILLARS_OK"}}], "usage": {"prompt_tokens": 3500, "prompt_cache_hit_tokens": 2800, "completion_tokens": 10}})),
+        }
+    });
+    let mut cfg = mock_provider(url, "mock-max");
+    cfg.effort = Some("max".into());
+    let out = run_turn(&ModelClient::new(cfg).unwrap(), &paths, &AgentOptions::default(), "verify pillars", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(out.reply, "ALL_PILLARS_OK");
+    let captured = reqs.lock().unwrap();
+    // Step 1 request stepped down effort max -> high after truncated tool call (and did not execute t0):
+    assert_eq!(captured[1]["reasoning_effort"].as_str(), Some("high"));
+    assert!(!serde_json::to_string(&captured[1]).unwrap().contains("missing required string argument"));
+    // Step 2 request nudged empty-after-reasoning stop:
+    assert!(serde_json::to_string(&captured[2]).unwrap().contains("only internal reasoning"));
+    // Step 3 request had cache=80% and ctx=2k (no fake /200k!):
+    let s3_tool = captured[3]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    assert!(s3_tool.contains("cache=80%") && s3_tool.contains("ctx=2k ") && !s3_tool.contains("/200k"), "unexpected meter: {s3_tool}");
+    // Step 4 request deduplicated identical >=1024B output from step 3:
+    let s4_tool = captured[4]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    assert!(s4_tool.contains("[identical to round "), "expected exact duplicate stub: {s4_tool}");
+    // Step 7 request saw unescaped failure receipt + 3-repeat factual observation:
+    let s7_tool = captured[7]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    assert!(s7_tool.starts_with("exit=1 ") && s7_tool.contains("Same failure signature (exit=1) observed 3 times"), "unexpected s7: {s7_tool}");
+
+    // P1-3 & P1-5: truncated batch with valid object arg is NOT executed, and 3 consecutive reasoning-only stops fail explicitly (never fake "Done.")!
+    let p_ro = SessionPaths::from_root(&dir, "reason-only");
+    p_ro.ensure_dirs().unwrap();
+    let ro_url = spawn_mock_http(|_, _| {
+        (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "", "reasoning_content": "still thinking"}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}}))
+    });
+    let ro_err = run_turn(&ModelClient::new(mock_provider(ro_url, "m")).unwrap(), &p_ro, &AgentOptions::default(), "go", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap_err();
+    assert!(format!("{ro_err:#}").contains("internal reasoning"), "unexpected err: {ro_err:#}");
 }

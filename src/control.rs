@@ -821,7 +821,7 @@ mod tests {
         // All-cancelled tool batch must NOT decay difficulty or clear fail_repeats.
         let mut eng = RouterEngine::load_or_new(&paths, &pol_auto, Some(Tier::Fast), Some("k".into()));
         eng.state.router.difficulty = 0.8; eng.state.router.fail_repeats = 3; eng.state.router.last_fail_sig = 42;
-        let canc = BashResult { exit_code: -1, timed_out: false, cancelled: true, duration_ms: 1, output: String::new(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: 0, stderr_bytes: 0, bg_process_alive: false };
+        let canc = BashResult { exit_code: -1, timed_out: false, cancelled: true, duration_ms: 1, output: String::new(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: 0, stderr_bytes: 0, bg_process_alive: false, killed_by_signal: None };
         eng.observe_tool_round(&[("sleep 10", Ok(&canc))], false);
         assert_eq!((eng.state.router.difficulty, eng.state.router.fail_repeats, eng.state.router.last_fail_sig), (0.8, 3, 42));
     }

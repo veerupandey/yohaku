@@ -52,8 +52,8 @@ fn system_prompt_for(
 
     let mut prompt = format!(
         "You are Yohaku, an autonomous host agent.\n\
-         - Tool: {shell_line} `{workspace}` (`YOHAKU_WORKSPACE`, 1–3600s); background jobs (e.g. `{bg_example}`) survive replies.\n\
-         - Context: `{history}` (`YOHAKU_HISTORY`, JSON array), reloaded each round. Managing context is yours—prune stale outputs freely (rejected edits auto-revert). Inspect images with `yohaku see <files...>`.\n\
+         - Tool: {shell_line} `{workspace}` (`YOHAKU_WORKSPACE`, 1–3600s); calls run concurrently from fresh shells (chain dependent steps); background jobs (e.g. `{bg_example}`) survive replies.\n\
+         - Context: `{history}` (`YOHAKU_HISTORY`, JSON array), reloaded each round. Managing context is yours—early edits invalidate cached prefix; prune near limits (rejected edits auto-revert). Inspect images with `yohaku see <files...>`.\n\
          - Memory/Skills: `{global_mem}` (`YOHAKU_GLOBAL_MEMORY`), `{memory}` (`YOHAKU_MEMORY`), `{memory_dir}` (`YOHAKU_MEMORY_DIR`), `{sessions}` (`YOHAKU_SESSIONS`), `{skills}` (`YOHAKU_SKILLS`).\n\
          - Secrets (blind env vars, auto-redacted): never ask in chat; use `yohaku handoff secret <name>`, `browser`, or `ask \"<q>\" --opt ...`.\n\
          - Files: `{inbox}` (`YOHAKU_INBOX`) in, `{outbox}` (`YOHAKU_OUTBOX`, auto-sent) out.\n\

@@ -55,7 +55,8 @@ fn recover_call_receipt(paths: &SessionPaths, exec_scope: Option<&str>, call_id:
     Some(json!({"recovered_from_run": true, "exit_code": meta["exit_code"], "timed_out": meta["timed_out"], "cancelled": meta["cancelled"], "duration_ms": meta["duration_ms"], "output": output, "stdout_path": meta["stdout_path"], "stderr_path": meta["stderr_path"]}).to_string())
 }
 
-pub(super) type ReasoningMap = HashMap<String, (Protocol, String, Vec<Value>)>;
+pub(super) type ReasoningEntry = Arc<(Protocol, String, Vec<Value>)>;
+pub(super) type ReasoningMap = HashMap<String, ReasoningEntry>;
 
 pub(super) fn attach_in_turn_reasoning(history: &[Value], reasoning: &ReasoningMap, active_proto: Protocol, active_model: &str) -> Option<Vec<Value>> {
     if reasoning.is_empty() { return None; }
@@ -67,7 +68,8 @@ pub(super) fn attach_in_turn_reasoning(history: &[Value], reasoning: &ReasoningM
         let ids: Vec<String> = arr.iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect();
         if ids.is_empty() { continue; }
         let hit = ids.iter().find_map(|id| (!claimed.contains(id)).then(|| reasoning.get(id)).flatten());
-        if let Some((p, m, blocks)) = hit {
+        if let Some(entry) = hit {
+            let (p, m, blocks) = entry.as_ref();
             if *p == active_proto && m == active_model {
                 if let Some(obj) = msg.as_object_mut() { obj.insert("reasoning".into(), Value::Array(blocks.clone())); }
             }
@@ -75,6 +77,28 @@ pub(super) fn attach_in_turn_reasoning(history: &[Value], reasoning: &ReasoningM
         for id in ids { claimed.insert(id); }
     }
     Some(out)
+}
+
+pub(super) fn estimate_reasoning_map_tokens(reasoning: &ReasoningMap) -> u64 {
+    let (mut seen, mut tok) = (HashSet::<usize>::new(), 0u64);
+    for entry in reasoning.values() {
+        if seen.insert(Arc::as_ptr(entry) as usize) {
+            for blk in &entry.2 {
+                if let Some(s) = blk["reasoning_content"].as_str().or_else(|| blk["thinking"].as_str()) {
+                    tok += memory::estimate_str_tokens(s);
+                }
+                if let Some(enc) = blk["encrypted_content"].as_str() {
+                    tok += (enc.len() as u64).div_ceil(4);
+                }
+                if let Some(arr) = blk["summary"].as_array() {
+                    for part in arr {
+                        if let Some(t) = part["text"].as_str() { tok += memory::estimate_str_tokens(t); }
+                    }
+                }
+            }
+        }
+    }
+    tok
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -118,13 +142,16 @@ pub(super) fn adopt_history_edit(
                 .collect();
             reasoning.retain(|k, _| surviving_call_ids.contains(k));
 
+            let common = history.iter().zip(&reloaded).take_while(|(a, b)| a == b).count();
+            let unchanged_tok: u64 = history[..common].iter().map(memory::estimate_msg_tokens).sum();
+
             *history = reloaded;
             *edited_pending = true;
             meter.context_edits = meter.context_edits.saturating_add(1);
             if meter.last_context_tokens > 0 && before_bytes > 0 {
                 meter.last_context_tokens = ((meter.last_context_tokens as f64) * (after_bytes as f64 / before_bytes as f64)).round() as u64;
             }
-            (Some(format!("[harness] loaded your edited history.json ({before_len} -> {edited_len} items).")), extra)
+            (Some(format!("[harness] loaded your edited history.json ({before_len} -> {edited_len} items, unchanged_prefix={}k tok).", unchanged_tok / 1000)), extra)
         }
         Err(err) => {
             let _ = paths.save_history(history);

@@ -24,7 +24,8 @@ fn sse_api_error(val: &Value) -> anyhow::Error {
 pub(super) fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
     let (mut line, mut content, mut reasoning_content, mut saw_done) = (String::new(), String::new(), String::new(), false);
     let (mut role, mut finish_reason, mut usage) = (String::from("assistant"), None::<String>, None::<Value>);
-    let mut tool_calls: BTreeMap<usize, (String, String, String, Option<Value>)> = BTreeMap::new();
+    let mut slot_by_idx: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut tool_calls: Vec<(String, String, String, Option<Value>)> = Vec::new();
 
     loop {
         line.clear();
@@ -41,23 +42,62 @@ pub(super) fn assemble_compat_sse<R: BufRead>(mut reader: R) -> Result<Value> {
         if let Some(t) = delta["content"].as_str() { content.push_str(t); }
         if let Some(rc) = delta["reasoning_content"].as_str().or_else(|| delta["reasoning"].as_str()) { reasoning_content.push_str(rc); }
         for tc in delta["tool_calls"].as_array().into_iter().flatten() {
-            let entry = tool_calls.entry(tc["index"].as_u64().unwrap_or(0) as usize).or_insert_with(|| (String::new(), String::new(), String::new(), None));
-            if let Some(id) = tc["id"].as_str().filter(|s| !s.is_empty()) { entry.0 = id.to_owned(); }
-            if let Some(name) = tc["function"]["name"].as_str() { entry.1.push_str(name); }
+            let id_opt = tc["id"].as_str().filter(|s| !s.is_empty());
+            let idx_opt = tc["index"].as_u64().map(|n| n as usize);
+            let pos = if let Some(existing) = id_opt.and_then(|nid| tool_calls.iter().rposition(|e| e.0 == nid)) {
+                if let Some(idx) = idx_opt {
+                    if let Some(&old_pos) = slot_by_idx.get(&idx) {
+                        if old_pos != existing && tool_calls[old_pos].0.is_empty() && (!tool_calls[old_pos].1.is_empty() || !tool_calls[old_pos].2.is_empty()) {
+                            bail!("conflicting SSE tool_call index/id reconciliation");
+                        }
+                    }
+                    slot_by_idx.insert(idx, existing);
+                }
+                existing
+            } else if let Some(idx) = idx_opt {
+                match slot_by_idx.get(&idx).copied() {
+                    Some(p) if id_opt.is_some_and(|nid| !tool_calls[p].0.is_empty() && tool_calls[p].0 != nid) => {
+                        let np = tool_calls.len();
+                        tool_calls.push((String::new(), String::new(), String::new(), None));
+                        slot_by_idx.insert(idx, np);
+                        np
+                    }
+                    Some(p) => p,
+                    None => {
+                        let np = tool_calls.len();
+                        tool_calls.push((String::new(), String::new(), String::new(), None));
+                        slot_by_idx.insert(idx, np);
+                        np
+                    }
+                }
+            } else if id_opt.is_some() || tool_calls.is_empty() {
+                let np = tool_calls.len();
+                tool_calls.push((String::new(), String::new(), String::new(), None));
+                np
+            } else {
+                tool_calls.len() - 1
+            };
+            let entry = &mut tool_calls[pos];
+            if let Some(id) = id_opt { entry.0 = id.to_owned(); }
+            if let Some(name) = tc["function"]["name"].as_str().filter(|s| !s.is_empty()) {
+                if entry.1.is_empty() || name != entry.1 { entry.1.push_str(name); }
+            }
             if let Some(args) = tc["function"]["arguments"].as_str() { entry.2.push_str(args); }
+            else if tc["function"]["arguments"].is_object() { entry.2 = tc["function"]["arguments"].to_string(); }
             if !tc["extra_content"].is_null() { entry.3 = Some(tc["extra_content"].clone()); }
         }
     }
 
     ensure!(finish_reason.is_some() || saw_done, "incomplete compat SSE stream");
+    ensure!(finish_reason.as_deref() != Some("tool_calls") || !tool_calls.is_empty(), "empty tool_calls with finish_reason=tool_calls");
     if finish_reason.is_none() {
-        ensure!(tool_calls.values().all(|(_, n, a, _)| !n.is_empty() && serde_json::from_str::<Value>(a).is_ok_and(|v| v.is_object())), "incomplete compat SSE tool call");
+        ensure!(tool_calls.iter().all(|(_, n, a, _)| !n.is_empty() && serde_json::from_str::<Value>(a).is_ok_and(|v| v.is_object())), "incomplete compat SSE tool call");
     }
-    ensure!(!content.trim().is_empty() || !tool_calls.is_empty() || finish_reason.as_deref() == Some("length"), "empty or truncated SSE stream");
+    ensure!(!content.trim().is_empty() || !tool_calls.is_empty() || !reasoning_content.is_empty() || finish_reason.as_deref() == Some("length"), "empty or truncated SSE stream");
     let mut msg = json!({"role": role, "content": content});
     if !reasoning_content.is_empty() { msg["reasoning_content"] = json!(reasoning_content); }
     if !tool_calls.is_empty() {
-        msg["tool_calls"] = json!(tool_calls.into_values().map(|(id, name, args, extra)| {
+        msg["tool_calls"] = json!(tool_calls.into_iter().map(|(id, name, args, extra)| {
             let mut obj = json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}});
             if let Some(ec) = extra { obj["extra_content"] = ec; }
             obj
@@ -87,9 +127,91 @@ pub(super) fn assemble_responses_sse<R: BufRead>(mut reader: R) -> Result<Value>
 
 pub(super) fn parse_max_output_tokens(raw: Option<&str>) -> Option<u64> { raw.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0) }
 pub(super) fn max_output_tokens() -> Option<u64> { parse_max_output_tokens(env_str("YOHAKU_MAX_OUTPUT_TOKENS").as_deref()) }
-pub(super) fn bash_schema() -> Value { json!({"type": "object", "properties": {"command": {"type": "string"}, "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600}}, "required": ["command"], "additionalProperties": false}) }
+pub(super) fn bash_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "description": "Shell command to run (each call starts fresh in YOHAKU_WORKSPACE)"},
+            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Optional timeout in seconds (default 120)"}
+        },
+        "required": ["command"]
+    })
+}
 pub(super) fn str_or_uuid(v: &Value) -> String { v.as_str().filter(|s| !s.is_empty()).map_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple()), str::to_owned) }
-pub(super) fn parse_json_str(s: Option<&str>) -> Value { s.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_else(|| json!({})) }
+
+/// Sound 4-stage RFC-8259 JSON error-correcting decoder (AJEC): exact identity on valid JSON,
+/// fallback-only single-pass lexical FST for raw newlines/tabs and invalid regex escapes (\d,\s,\', etc.),
+/// double-encoded string unwrap, and structured syndrome diagnostic instead of silent `{}` erasure.
+/// Never repairs when `truncated` is true (prevents executing partial commands cut off at max_tokens).
+pub(super) fn parse_tool_args_checked(val: &Value, truncated: bool) -> (Value, Option<String>) {
+    if val.is_object() { return (val.clone(), None); }
+    if val.is_null() { return (json!({}), None); }
+    let Some(raw) = val.as_str() else {
+        let kind = match val { Value::Array(_) => "array", Value::Bool(_) => "boolean", Value::Number(_) => "number", _ => "non-object" };
+        return (json!({}), Some(format!("expected JSON object or string arguments, got {kind}")));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return if truncated { (json!({}), Some("tool arguments were truncated at max_tokens".into())) } else { (json!({}), None) };
+    }
+    let first_err = match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(m)) => return (Value::Object(m), None),
+        Ok(Value::String(inner)) if !truncated => {
+            if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(inner.trim()) { return (Value::Object(m), None); }
+            if let Some(obj) = ajec_recover_object(&inner) { return (obj, None); }
+            "double-encoded string did not contain a JSON object".to_owned()
+        }
+        Ok(_) => "tool arguments must decode to a JSON object".to_owned(),
+        Err(e) => e.to_string(),
+    };
+    if truncated {
+        return (json!({}), Some(format!("tool arguments were truncated at max_tokens ({first_err})")));
+    }
+    if let Some(obj) = ajec_recover_object(trimmed) { return (obj, None); }
+    (json!({}), Some(format!("malformed JSON tool arguments ({first_err}); re-emit valid JSON with properly escaped quotes, newlines, and backslashes")))
+}
+
+fn ajec_recover_object(raw: &str) -> Option<Value> {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("```") {
+        let rest = rest.split_once('\n').map_or(rest, |(_, body)| body);
+        if let Some(body) = rest.trim_end().strip_suffix("```") { s = body.trim(); }
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    let (mut in_str, mut esc) = (false, false);
+    for ch in s.chars() {
+        if in_str {
+            if esc {
+                if !matches!(ch, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') { out.push('\\'); }
+                out.push(ch);
+                esc = false;
+            } else {
+                match ch {
+                    '\\' => { out.push('\\'); esc = true; }
+                    '"' => { out.push('"'); in_str = false; }
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c => out.push(c),
+                }
+            }
+        } else {
+            if ch == '"' { in_str = true; }
+            out.push(ch);
+        }
+    }
+    if in_str { return None; }
+    let mut stream = serde_json::Deserializer::from_str(&out).into_iter::<Value>();
+    let first = stream.next()?.ok()?;
+    let trailing = out[stream.byte_offset()..].trim();
+    // Allow ONLY empty remainder or stray extra closing braces `}`; reject concatenated objects/payloads!
+    if !trailing.is_empty() && !trailing.bytes().all(|b| b == b'}') { return None; }
+    match first {
+        Value::Object(m) => Some(Value::Object(m)),
+        Value::String(inner) => serde_json::from_str::<Value>(inner.trim()).ok().filter(Value::is_object),
+        _ => None,
+    }
+}
 
 fn strip_images(history: &mut [Value], only_latest: bool) -> usize {
     let mut removed = 0;
