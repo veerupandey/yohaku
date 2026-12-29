@@ -67,7 +67,8 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(state_dir: PathBuf, provider: ProviderConfig, options: AgentOptions, token: String) -> Self {
+    pub fn new(state_dir: PathBuf, provider: ProviderConfig, mut options: AgentOptions, token: String) -> Self {
+        options.daemon_active = true;
         Self {
             handoff_hub: Arc::new(handoff::HandoffHub::new(state_dir.clone())),
             state_dir, providers_dir: crate::model::providers_dir(), provider, options, token, consolidate_lock: Mutex::default(), schedule_lock: Mutex::default(),

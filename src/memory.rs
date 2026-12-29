@@ -208,11 +208,18 @@ pub fn archive_and_trim_history_mtr_with_redactor(
     paths: &SessionPaths, history: &mut Vec<Value>, meter: &mut Meter, redactor: &Arc<secrets::Redactor>,
     force_baseline: bool, rejected_tok: Option<u64>,
 ) -> Result<bool> {
+    archive_and_trim_history_mtr_with_map(paths, history, meter, redactor, force_baseline, rejected_tok).map(|m| m.is_some())
+}
+
+pub fn archive_and_trim_history_mtr_with_map(
+    paths: &SessionPaths, history: &mut Vec<Value>, meter: &mut Meter, redactor: &Arc<secrets::Redactor>,
+    force_baseline: bool, rejected_tok: Option<u64>,
+) -> Result<Option<Vec<Option<usize>>>> {
     redact_history_with_redactor(history, redactor);
     let msg_toks: Vec<u64> = history.iter().map(estimate_msg_tokens).collect();
     let cur_tok: u64 = msg_toks.iter().sum();
     let cap_tok = rejected_tok.map_or(cur_tok, |r| r.min(cur_tok));
-    if history.is_empty() || cur_tok <= 64 { return Ok(false); }
+    if history.is_empty() || cur_tok <= 64 { return Ok(None); }
 
     let archive = paths.session_dir.join(format!("history.archive.{}.json", now_ms()));
     let groups = atomic_groups(history);
@@ -221,22 +228,25 @@ pub fn archive_and_trim_history_mtr_with_redactor(
     let mut pref_sums = vec![0u64; history.len() + 1];
     for (i, &t) in msg_toks.iter().enumerate() { pref_sums[i + 1] = pref_sums[i] + t; }
 
-    let prefix_with_archive = |cut_idx: usize, obj_cap: Option<usize>| -> (Vec<Value>, u64, Option<(usize, usize)>) {
-        let (mut c, mut pref_tok, mut pinned) = (Vec::new(), 0u64, false);
+    type PrefixOut = (Vec<Value>, Vec<Option<usize>>, u64, Option<(usize, usize)>);
+    let prefix_with_archive = |cut_idx: usize, obj_cap: Option<usize>| -> PrefixOut {
+        let (mut c, mut src, mut pref_tok, mut pinned) = (Vec::new(), Vec::new(), 0u64, false);
         if let Some(oi) = active_owner.filter(|&i| i < cut_idx) {
             let mut obj = history[oi].clone();
             let untouched = obj_cap.is_none_or(|cap| !bound_message_content(&mut obj, cap, &archive));
             if oi == 0 && untouched { pref_tok = msg_toks[0]; }
             c.push(obj);
+            src.push(Some(oi));
             pinned = true;
         }
         let dropped = cut_idx.saturating_sub(usize::from(pinned));
         let notice = (dropped > 0).then(|| {
             let ni = c.len();
             c.push(json!({"role": "user", "content": format!("[harness] context limit reached: archived {dropped} earlier messages to {} (inspect via bash if needed).", archive.display())}));
+            src.push(None);
             (ni, dropped)
         });
-        (c, pref_tok, notice)
+        (c, src, pref_tok, notice)
     };
     let score_prefix = |cut_idx: usize| -> (u64, u64) {
         let (mut tok, mut pref_tok, mut pinned) = (0u64, 0u64, false);
@@ -297,14 +307,16 @@ pub fn archive_and_trim_history_mtr_with_redactor(
         }
         (tok, pref_tok)
     };
-    let materialize_baseline = || -> Vec<Value> {
-        let (mut h0, _, notice_meta) = prefix_with_archive(last_grp.0, Some(base_obj_cap));
+    let materialize_baseline = || -> (Vec<Value>, Vec<Option<usize>>) {
+        let (mut h0, mut src, _, notice_meta) = prefix_with_archive(last_grp.0, Some(base_obj_cap));
         for (offset, msg) in history[last_grp.0..last_grp.1].iter().enumerate() {
-            let (mut m, is_obj) = (msg.clone(), active_owner == Some(last_grp.0 + offset));
+            let old_i = last_grp.0 + offset;
+            let (mut m, is_obj) = (msg.clone(), active_owner == Some(old_i));
             if m["role"].as_str() == Some("tool") { bound_message_content(&mut m, 256, &archive); }
             else if force_baseline || (is_obj && m["content"].as_str().is_some_and(|s| s.len() > 16_000)) { bound_message_content(&mut m, base_obj_cap, &archive); }
             else if !is_obj { bound_message_content(&mut m, 16_000, &archive); }
             h0.push(m);
+            src.push(Some(old_i));
         }
         if estimate_history_tokens(&h0) >= cap_tok {
             if let Some((ni, dropped)) = notice_meta {
@@ -318,7 +330,7 @@ pub fn archive_and_trim_history_mtr_with_redactor(
                 bound_message_content(m, 1024, &archive);
             }
         }
-        h0
+        (h0, src)
     };
     let mut plans: Vec<TrimPlan> = Vec::new();
     let (h0_tok, h0_prefix) = score_baseline();
@@ -367,45 +379,48 @@ pub fn archive_and_trim_history_mtr_with_redactor(
         }
     }
 
-    if plans.is_empty() { return Ok(false); }
+    if plans.is_empty() { return Ok(None); }
     plans.sort_by(|a, b| a.tokens.cmp(&b.tokens).then_with(|| b.prefix_tok.cmp(&a.prefix_tok)));
     plans.dedup_by(|b, a| b.tokens == a.tokens);
 
     let chosen = if force_baseline || plans.len() == 1 { 0 } else {
         select_mtr_rung(&plans.iter().map(|p| (p.tokens, p.prefix_tok)).collect::<Vec<_>>())
     };
-    let next_history = match plans[chosen].kind {
+    let (next_history, src_map) = match plans[chosen].kind {
         TrimKind::Baseline => materialize_baseline(),
         TrimKind::InPlaceTool(tool_cap) => {
             let mut c = history.clone();
             for m in &mut c { if m["role"].as_str() == Some("tool") { bound_message_content(m, tool_cap, &archive); } }
-            c
+            let src = (0..c.len()).map(Some).collect();
+            (c, src)
         }
         TrimKind::SuffixGroups(cut_grp) => {
-            let (mut c, _, _) = prefix_with_archive(groups[cut_grp].0, None);
+            let (mut c, mut src, _, _) = prefix_with_archive(groups[cut_grp].0, None);
             for (gi, &(gs, ge)) in groups.iter().enumerate().skip(cut_grp) {
-                for m in &history[gs..ge] {
+                for (off, m) in history[gs..ge].iter().enumerate() {
                     let mut mc = m.clone();
                     if gi + 1 < groups.len() && mc["role"].as_str() == Some("tool") { bound_message_content(&mut mc, 4096, &archive); }
                     c.push(mc);
+                    src.push(Some(gs + off));
                 }
             }
-            c
+            (c, src)
         }
         TrimKind::LastGroupRich => {
-            let (mut c, _, _) = prefix_with_archive(last_grp.0, None);
-            for m in &history[last_grp.0..last_grp.1] {
+            let (mut c, mut src, _, _) = prefix_with_archive(last_grp.0, None);
+            for (off, m) in history[last_grp.0..last_grp.1].iter().enumerate() {
                 let mut mc = m.clone();
                 if mc["role"].as_str() == Some("tool") { bound_message_content(&mut mc, 4096, &archive); }
                 c.push(mc);
+                src.push(Some(last_grp.0 + off));
             }
-            c
+            (c, src)
         }
     };
     write_json(&archive, history, false)?;
     *history = next_history;
     meter.compactions = meter.compactions.saturating_add(1);
-    Ok(true)
+    Ok(Some(src_map))
 }
 
 /// Repaired deterministic minimax selector (Theorem 2.1): includes rung 0 (R_0 = V),

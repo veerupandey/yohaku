@@ -132,7 +132,7 @@ const HEX_LUT: [u8; 256] = {
 };
 
 #[derive(Clone, Default)]
-struct AcNode { fail: u32, match_len: u32, edge_start: u32, edge_len: u16 }
+struct AcNode { fail: u32, match_len: u32, depth: u32, edge_start: u32, edge_len: u16 }
 
 #[derive(Clone)]
 struct AcMatcher { root: [u32; 256], nodes: Vec<AcNode>, edge_bytes: Vec<u8>, edge_next: Vec<u32>, max_len: usize }
@@ -141,6 +141,7 @@ impl AcMatcher {
     fn build<'a>(patterns: impl IntoIterator<Item = &'a [u8]>) -> Self {
         let mut tmp_edges: Vec<Vec<(u8, u32)>> = vec![Vec::new()];
         let mut match_lens: Vec<u32> = vec![0];
+        let mut depths: Vec<u32> = vec![0];
         let mut max_len = 0usize;
         for pat in patterns {
             if pat.is_empty() || pat.len() > u32::MAX as usize { continue; }
@@ -150,9 +151,11 @@ impl AcMatcher {
                 if let Some(&(_, nxt)) = tmp_edges[cur].iter().find(|&&(c, _)| c == b) { cur = nxt as usize; }
                 else {
                     let nxt = tmp_edges.len() as u32;
+                    let d = depths[cur] + 1;
                     tmp_edges[cur].push((b, nxt));
                     tmp_edges.push(Vec::new());
                     match_lens.push(0);
+                    depths.push(d);
                     cur = nxt as usize;
                 }
             }
@@ -178,7 +181,7 @@ impl AcMatcher {
             let start = edge_bytes.len() as u32;
             let len = edges.len() as u16;
             for (b, nxt) in edges { edge_bytes.push(b); edge_next.push(nxt); }
-            nodes.push(AcNode { fail: fail[i], match_len: match_lens[i], edge_start: start, edge_len: len });
+            nodes.push(AcNode { fail: fail[i], match_len: match_lens[i], depth: depths[i], edge_start: start, edge_len: len });
         }
         Self { root, nodes, edge_bytes, edge_next, max_len }
     }
@@ -196,6 +199,10 @@ impl AcMatcher {
 
     #[inline]
     fn match_len(&self, state: u32) -> u32 { self.nodes[state as usize].match_len }
+    #[inline]
+    fn depth(&self, state: u32) -> u32 { self.nodes[state as usize].depth }
+    #[inline]
+    fn can_start(&self, b: u8) -> bool { self.root[b as usize] != 0 }
 }
 
 #[derive(Clone)]
@@ -276,9 +283,45 @@ impl RedactorStream {
     fn reset_encoded(&mut self) { self.reset_b64(); self.reset_hex(); self.b64_pad_rem = 0; }
 
     fn safe_limit(&self) -> u64 {
-        let mut safe = self.pos.saturating_sub(self.red.raw_ac.max_len as u64);
-        if let Some(&p) = self.b64_pos.front() { safe = safe.min(p); }
-        if let Some(&p) = self.hex_pos.front() { safe = safe.min(p); }
+        // Exact zero-latency holdback: no future raw_ac match can start before `pos - depth(q_raw)`.
+        let mut safe = self.pos.saturating_sub(u64::from(self.red.raw_ac.depth(self.q_raw)));
+        if !self.b64_pos.is_empty() {
+            let max_d = self.q_b64.iter().map(|&q| self.red.dec_ac.depth(q) as usize).max().unwrap_or(0);
+            let keep = if max_d > 0 {
+                ((max_d * 8 + 12) / 6) + 3
+            } else {
+                // Only hold trailing partial base64 symbols if their unresolved bits can complete into a dec_ac start byte.
+                let bits = self.b64_n * 6;
+                let can_complete = (0..4usize).any(|p| {
+                    let off = 2 * p as u64;
+                    if bits <= off { return false; }
+                    let rem = ((bits - off) & 7) as u32;
+                    if rem == 0 { return false; }
+                    let prefix = self.acc24 & ((1u32 << rem) - 1);
+                    let shift = 8 - rem;
+                    (0..(1u32 << shift)).any(|lo| self.red.dec_ac.can_start(((prefix << shift) | lo) as u8))
+                });
+                if can_complete { 3 } else { 0 }
+            };
+            if keep > 0 {
+                let idx = self.b64_pos.len().saturating_sub(keep);
+                if let Some(&p) = self.b64_pos.get(idx) { safe = safe.min(p); }
+            }
+        }
+        if !self.hex_pos.is_empty() {
+            let max_d = self.q_hex.iter().map(|&q| self.red.dec_ac.depth(q) as usize).max().unwrap_or(0);
+            let keep = if max_d > 0 {
+                max_d * 2 + 2
+            } else {
+                // Trailing hex digit is always the unresolved high nibble for the alternate hex phase regardless of hex_n parity.
+                let hi = (self.acc8 & 0x0F) << 4;
+                if (0..16u8).any(|lo| self.red.dec_ac.can_start(hi | lo)) { 1 } else { 0 }
+            };
+            if keep > 0 {
+                let idx = self.hex_pos.len().saturating_sub(keep);
+                if let Some(&p) = self.hex_pos.get(idx) { safe = safe.min(p); }
+            }
+        }
         safe
     }
 
@@ -564,6 +607,18 @@ mod tests {
             let sh = format!("a{}{hex_6}", "\n".repeat(n));
             assert!(!pad_red.redact_str(&sh).contains(&hex_6), "hex leak at gap {n}");
         }
+
+        // Regression Astra Pass-3 P1-1: even hex_n parity must still hold unresolved trailing high nibble for alternate phase.
+        let mut hm_even = BTreeMap::new();
+        hm_even.insert("K".into(), "ABCD".into());
+        let hex_red = Arc::new(Redactor::from_map(&hm_even));
+        let mut st_even = RedactorStream::new(hex_red.clone());
+        let mut out_even = Vec::new();
+        st_even.push(b"04", &mut |b| out_even.extend_from_slice(b));
+        st_even.push(b"1424344", &mut |b| out_even.extend_from_slice(b));
+        st_even.finish(&mut |b| out_even.extend_from_slice(b));
+        assert_eq!(String::from_utf8(out_even).unwrap(), hex_red.redact_str("041424344"));
+        assert_eq!(hex_red.redact_str("041424344"), "0[REDACTED]");
     }
 
     #[test]

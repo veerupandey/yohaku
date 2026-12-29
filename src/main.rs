@@ -86,6 +86,53 @@ fn abs_path(p: PathBuf) -> Result<PathBuf> { Ok(if p.is_absolute() { p } else { 
 fn read_stdin() -> Result<String> { let mut b = String::new(); io::stdin().read_to_string(&mut b)?; Ok(b) }
 fn daemon_ping(state_dir: &Path) -> Option<serde_json::Value> { daemon::call(state_dir, &json!({"action": "ping"})).ok() }
 
+#[cfg(unix)]
+static LOCAL_CHAT_SIGNAL: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static LOCAL_CHAT_PREV_INT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(unix)]
+static LOCAL_CHAT_PREV_TERM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(unix)]
+extern "C" fn on_local_chat_signal(sig: libc::c_int) {
+    // 1st signal cancels the active turn cleanly; a 2nd signal restores default handler and exits immediately.
+    if LOCAL_CHAT_SIGNAL.swap(true, Ordering::SeqCst) {
+        unsafe { libc::signal(sig, libc::SIG_DFL); libc::raise(sig); }
+    }
+}
+#[cfg(unix)]
+struct TurnSignalGuard { stop: Arc<AtomicBool>, prev_int: libc::sighandler_t, prev_term: libc::sighandler_t }
+#[cfg(unix)]
+impl Drop for TurnSignalGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        unsafe {
+            libc::signal(libc::SIGINT, self.prev_int);
+            libc::signal(libc::SIGTERM, self.prev_term);
+        }
+    }
+}
+#[cfg(unix)]
+fn attach_turn_signals(cancel: &Arc<AtomicBool>) -> TurnSignalGuard {
+    cancel.store(false, Ordering::SeqCst);
+    LOCAL_CHAT_SIGNAL.store(false, Ordering::SeqCst);
+    let (prev_int, prev_term) = unsafe {
+        let pi = libc::signal(libc::SIGINT, on_local_chat_signal as *const () as libc::sighandler_t);
+        let pt = libc::signal(libc::SIGTERM, on_local_chat_signal as *const () as libc::sighandler_t);
+        LOCAL_CHAT_PREV_INT.store(pi, Ordering::Relaxed);
+        LOCAL_CHAT_PREV_TERM.store(pt, Ordering::Relaxed);
+        (pi, pt)
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (s2, c2) = (stop.clone(), cancel.clone());
+    thread::spawn(move || {
+        while !s2.load(Ordering::Relaxed) {
+            if LOCAL_CHAT_SIGNAL.load(Ordering::Relaxed) { c2.store(true, Ordering::Relaxed); break; }
+            thread::sleep(Duration::from_millis(25));
+        }
+    });
+    TurnSignalGuard { stop, prev_int, prev_term }
+}
+
 fn resolve_readable_files(files: Vec<PathBuf>) -> Result<Vec<String>> {
     files.into_iter().map(|p| {
         let f = abs_path(p)?;
@@ -345,6 +392,8 @@ fn run_chat(
                 routed_client = ModelClient::new(sel.provider)?;
                 &routed_client
             } else { client.context("missing local provider")? };
+            #[cfg(unix)]
+            let _turn_sig = attach_turn_signals(&cancel);
             let res = agent::run_turn(active_client, &paths, &turn_opts, text, &imgs, &cancel, |s| {
                 if is_tty { eprint!("\r\x1b[2K[{s}]"); let _ = io::stderr().flush(); }
             });
@@ -360,6 +409,7 @@ fn run_chat(
         let out = send_turn(&text, image_urls, active_model.as_deref(), active_profile.as_deref(), local_client.as_ref())?;
         if as_json || detach { println!("{}", serde_json::to_string_pretty(&out)?); }
         else { println!("{}", out["reply"].as_str().unwrap_or("")); for f in session::str_array(&out["files"]) { eprintln!("[outbox] {f}"); } }
+        if out["cancelled"].as_bool() == Some(true) { anyhow::bail!("turn cancelled by signal"); }
         return Ok(());
     }
 

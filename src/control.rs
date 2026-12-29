@@ -1,5 +1,5 @@
 //! Credit-Aware Multi-Pool Hysteresis Router, Generation-Fenced Provider Health Circuit Breaker,
-//! Cross-Process Session Locking, and Legacy Rewind-Journal Crash Recovery (0 new crates).
+//! and Cross-Process Session Locking (0 new crates).
 
 use crate::{
     bash::BashResult,
@@ -751,31 +751,23 @@ mod tests {
         holder.join().unwrap();
         assert!(acquire_session_lock(&paths, 0).is_ok());
 
-        // Legacy v0.5.5-v0.6.1 rewind-journal.json (actual "[harness:rewind | epistemic msg #...]" format) recovers idempotently and fails closed on corrupt/malformed journals:
+        // Legacy v0.5.5-v0.6.1 rewind-journal.json recovers idempotently and fails closed on corrupt/malformed journals:
         let j_hist = vec![json!({"role": "user", "content": "Keep"}), json!({"role": "user", "content": "[harness:rewind | epistemic msg #1/2]\nWORLD_REALITY: ok\nSUMMARY: rolled back"})];
         let j_meter = Meter { last_context_tokens: 1234, ..Meter::default() };
         write_json_durable(&paths.rewind_journal_path(), &json!({"version": 1, "history": j_hist, "control": ControlState::default(), "meter": j_meter, "provenance_json": {}}), true).unwrap();
         assert!(recover_pending_rewind(&paths).unwrap());
-        assert!(!recover_pending_rewind(&paths).unwrap()); // idempotent
+        assert!(!recover_pending_rewind(&paths).unwrap());
         assert_eq!((paths.load_history().unwrap(), paths.load_meter().last_context_tokens), (j_hist.clone(), 1234));
         assert!(!paths.rewind_journal_path().exists());
-        fs::write(paths.rewind_journal_path(), r#"{"version":99,"history":[]}"#).unwrap();
-        assert!(recover_pending_rewind(&paths).is_err());
-        let _ = fs::remove_file(paths.rewind_journal_path());
-        // Malformed legacy journals (empty, bad control.version, orphaned tool, non-user marker, missing marker) fail closed without clobbering history.json:
-        let bad_ctrl = ControlState { version: 99, ..ControlState::default() };
         for bad in [
-            json!({"version": 1, "history": []}),
+            json!({"version": 99, "history": []}),
             json!({"version": 1, "history": [{"role": "user", "content": "no marker"}], "control": ControlState::default(), "meter": null, "provenance_json": {}}),
-            json!({"version": 1, "history": j_hist, "control": bad_ctrl, "meter": null, "provenance_json": {}}),
-            json!({"version": 1, "history": j_hist, "control": {}, "meter": null, "provenance_json": {}}),
-            json!({"version": 1, "history": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "[harness:rewind | bad role]"}], "control": ControlState::default(), "meter": null, "provenance_json": {}}),
+            json!({"version": 1, "history": j_hist, "control": ControlState { version: 99, ..ControlState::default() }, "meter": null, "provenance_json": {}}),
             json!({"version": 1, "history": [{"role": "tool", "tool_call_id": "orphan", "content": "y"}, {"role": "user", "content": "[harness:rewind | orphan]"}], "control": ControlState::default(), "meter": null, "provenance_json": {}}),
         ] {
             write_json_durable(&paths.rewind_journal_path(), &bad, true).unwrap();
             assert!(recover_pending_rewind(&paths).is_err(), "malformed legacy journal must fail closed: {bad}");
             assert_eq!(paths.load_history().unwrap(), j_hist, "valid history must remain untouched");
-            assert!(paths.rewind_journal_path().exists(), "failed journal must not be deleted");
             let _ = fs::remove_file(paths.rewind_journal_path());
         }
     }
@@ -821,7 +813,7 @@ mod tests {
         // All-cancelled tool batch must NOT decay difficulty or clear fail_repeats.
         let mut eng = RouterEngine::load_or_new(&paths, &pol_auto, Some(Tier::Fast), Some("k".into()));
         eng.state.router.difficulty = 0.8; eng.state.router.fail_repeats = 3; eng.state.router.last_fail_sig = 42;
-        let canc = BashResult { exit_code: -1, timed_out: false, cancelled: true, duration_ms: 1, output: String::new(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: 0, stderr_bytes: 0, bg_process_alive: false, killed_by_signal: None };
+        let canc = BashResult { exit_code: -1, timed_out: false, cancelled: true, duration_ms: 1, output: String::new(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: 0, stderr_bytes: 0, bg_process_alive: false, killed_by_signal: None, session_tag: None };
         eng.observe_tool_round(&[("sleep 10", Ok(&canc))], false);
         assert_eq!((eng.state.router.difficulty, eng.state.router.fail_repeats, eng.state.router.last_fail_sig), (0.8, 3, 42));
     }

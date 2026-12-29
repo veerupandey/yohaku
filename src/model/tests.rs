@@ -1,4 +1,4 @@
-use super::{profiles::CODEX_URL, wire::*, Protocol, ProviderConfig};
+use super::{dedup_batch_call_ids, profiles::CODEX_URL, wire::*, Protocol, ProviderConfig, ToolCall};
 use crate::test_util::TempDir;
 use serde_json::json;
 use std::fs;
@@ -1058,4 +1058,112 @@ fn ajec_sse_parallel_collision_and_prompt_cache_key_fallback() {
     let reqs = seen.lock().unwrap();
     assert_eq!(reqs.len(), 3, "call 1 retried without key (2 reqs), call 2 skipped key directly (1 req)");
     assert!(reqs[0].get("prompt_cache_key").is_some() && reqs[1].get("prompt_cache_key").is_none() && reqs[2].get("prompt_cache_key").is_none());
+
+    // 4. Strict SSE rejects malformed JSON chunks and ambiguous unindexed fragments, handles empty reasoning_content shadowing & reasoning_details,
+    //    and latches effort fallback (max -> high) across rounds without wiping prior reasoning.
+    assert!(assemble_compat_sse(std::io::Cursor::new("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\"}}]}}]}\n\ndata: {CORRUPT_MID_CHUNK\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n")).is_err(), "malformed SSE chunk must fail loudly instead of silently dropping command fragments");
+    assert!(assemble_compat_sse(std::io::Cursor::new("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"a\\\"}\"}},{\"id\":\"c2\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"b\\\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"x\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n")).is_err(), "ambiguous unindexed fragment across 2 active calls must fail");
+    let rd_sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"\",\"reasoning\":\"real_thought\",\"reasoning_details\":[{\"index\":0,\"type\":\"reasoning.text\",\"text\":\"part1 \"}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"index\":0,\"type\":\"reasoning.text\",\"text\":\"part2\"}],\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n"
+    );
+    let rd_val = assemble_compat_sse(std::io::Cursor::new(rd_sse)).unwrap();
+    assert_eq!(rd_val["choices"][0]["message"]["reasoning_content"], "real_thought");
+    assert_eq!(rd_val["choices"][0]["message"]["reasoning_details"][0]["text"], "part1 part2");
+    let wire_rd = to_compat_msg(&json!({"role": "assistant", "content": "", "reasoning": [{"reasoning_content": "real_thought"}, {"reasoning_details": [{"type": "reasoning.text", "text": "part1 part2"}]}]}));
+    assert_eq!(wire_rd["content"], "");
+    assert_eq!(wire_rd["reasoning_details"][0]["text"], "part1 part2");
+
+    // Latched effort_fallback: max -> high on round 1, stays high on round 2 even with prior reasoning!
+    let eff_seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let es2 = eff_seen.clone();
+    let eff_url = spawn_mock_http(move |_, req| {
+        let e = req.get("reasoning_effort").and_then(serde_json::Value::as_str).map(str::to_owned);
+        es2.lock().unwrap().push(e.clone());
+        if e.as_deref() == Some("max") {
+            (400, json!({"error": {"message": "Invalid reasoning_effort: max not supported"}}))
+        } else {
+            (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "EFF_OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}))
+        }
+    });
+    let eff_client = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url: eff_url, api_key: "sk".into(), model: "m".into(), effort: Some("max".into()), context_window: None, pricing: Default::default() }).unwrap();
+    let h_with_r = vec![json!({"role": "user", "content": "hi"}), json!({"role": "assistant", "content": "", "reasoning": [{"reasoning_content": "prior"}]}), json!({"role": "user", "content": "next"})];
+    assert_eq!(eff_client.complete_with_workspace("s-eff", "sys", &h_with_r, None).unwrap().text, "EFF_OK");
+    assert_eq!(eff_client.complete_with_workspace("s-eff", "sys", &h_with_r, None).unwrap().text, "EFF_OK");
+    assert_eq!(*eff_seen.lock().unwrap(), vec![Some("max".into()), Some("high".into()), Some("high".into())]);
+
+    // 5. P1-7 duplicate SSE provider ID across distinct indices stays isolated & batch call IDs are deduplicated:
+    let dup_sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo \"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_0\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"function\":{\"arguments\":\"one\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n"
+    );
+    let dup_val = assemble_compat_sse(std::io::Cursor::new(dup_sse)).unwrap();
+    let dcalls = dup_val["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(dcalls.len(), 2);
+    assert_eq!(dcalls[0]["function"]["arguments"], "{\"command\":\"echo one\"}");
+    assert_eq!(dcalls[1]["function"]["arguments"], "{\"command\":\"pwd\"}");
+
+    // 6. P1-8 canonical `_order` replay uses redacted/canonical text & tool args (never stale unredacted copies):
+    let ordered_msg = json!({
+        "role": "assistant", "content": "REDACTED_TEXT",
+        "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "echo [REDACTED]"}}],
+        "reasoning": [{"_order": [{"k": "r", "v": {"type": "thinking", "thinking": "t1", "signature": "s1"}}, {"k": "c", "id": "c1"}, {"k": "t"}]}]
+    });
+    let ant_ordered = to_anthropic_msgs(&[json!({"role": "user", "content": "go"}), ordered_msg]);
+    let blocks = ant_ordered[1]["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[0]["type"], "thinking");
+    assert_eq!(blocks[1]["input"]["command"], "echo [REDACTED]");
+    assert_eq!(blocks[2]["text"], "REDACTED_TEXT");
+
+    // 7. P1-10 multiline SSE (LF & CRLF), P1-8 ambiguous ID-only SSE rejection, P1-7 positional dedup on [a, b, b], P1-6 response.incomplete provenance:
+    let ml_lf = "data: {\"choices\":[{\"index\":0,\ndata: \"delta\":{\"content\":\"multi-lf\"},\ndata: \"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n";
+    let ml_crlf = "\u{FEFF}data: {\"choices\":[{\"index\":0,\r\ndata: \"delta\":{\"content\":\"multi-crlf\"},\r\ndata: \"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n";
+    assert_eq!(assemble_compat_sse(std::io::Cursor::new(ml_lf)).unwrap()["choices"][0]["message"]["content"], "multi-lf");
+    assert_eq!(assemble_compat_sse(std::io::Cursor::new(ml_crlf)).unwrap()["choices"][0]["message"]["content"], "multi-crlf");
+    let ambig_id_sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"dup\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"a\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"dup\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"b\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"dup\",\"function\":{\"arguments\":\"x\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n"
+    );
+    assert!(assemble_compat_sse(std::io::Cursor::new(ambig_id_sse)).is_err(), "ID-only fragment matching 2 slots must fail");
+    let inc_resp = assemble_responses_sse(std::io::Cursor::new("data: {\"type\":\"response.incomplete\",\"response\":{\"output\":[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}]}}\n\n")).unwrap();
+    assert_eq!(inc_resp["_sse_incomplete"], true);
+    let mut b_calls = vec![
+        ToolCall { id: "a".into(), name: "bash".into(), arguments: json!({}), parse_error: None },
+        ToolCall { id: "b".into(), name: "bash".into(), arguments: json!({}), parse_error: None },
+        ToolCall { id: "b".into(), name: "bash".into(), arguments: json!({}), parse_error: None },
+    ];
+    let mut b_reas = vec![json!({"_order": [{"k": "c", "_pos": 0, "id": "a"}, {"k": "c", "_pos": 1, "id": "b"}, {"k": "c", "_pos": 2, "id": "b"}]})];
+    dedup_batch_call_ids(&mut b_calls, &mut b_reas);
+    assert_eq!(b_calls.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["a", "b", "b-2"]);
+    assert_eq!(b_reas[0]["_order"][2]["id"], "b-2");
+
+    // 8. Astra Pass-3 P1-5: CR-only live SSE stream must dispatch immediately on \r\r without blocking for LF or EOF:
+    struct LiveCrReader<'a> { chunks: &'a [&'a [u8]], idx: usize, pos: usize }
+    impl<'a> std::io::Read for LiveCrReader<'a> {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { unreachable!() }
+    }
+    impl<'a> std::io::BufRead for LiveCrReader<'a> {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            while self.idx < self.chunks.len() && self.pos >= self.chunks[self.idx].len() {
+                self.idx += 1; self.pos = 0;
+            }
+            if self.idx >= self.chunks.len() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "must not read past CR terminal event"));
+            }
+            Ok(&self.chunks[self.idx][self.pos..])
+        }
+        fn consume(&mut self, amt: usize) { self.pos += amt; }
+    }
+    let cr_chunks: &[&[u8]] = &[
+        b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"live-cr\"}]}]}}\r",
+        b"\r",
+    ];
+    let live_resp = assemble_responses_sse(LiveCrReader { chunks: cr_chunks, idx: 0, pos: 0 }).unwrap();
+    assert_eq!(live_resp["output"][0]["content"][0]["text"], "live-cr");
 }

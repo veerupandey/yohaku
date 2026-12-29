@@ -56,49 +56,121 @@ fn recover_call_receipt(paths: &SessionPaths, exec_scope: Option<&str>, call_id:
 }
 
 pub(super) type ReasoningEntry = Arc<(Protocol, String, Vec<Value>)>;
-pub(super) type ReasoningMap = HashMap<String, ReasoningEntry>;
+/// Keyed by `(history_index, canonical_assistant_fingerprint)` so reused provider `call_0` IDs
+/// across rounds never clobber earlier reasoning or mutate the serialized KV prefix, and edits
+/// to assistant text or tool arguments invalidate stale attachments.
+pub(super) type ReasoningMap = HashMap<(usize, u64), ReasoningEntry>;
+
+pub(super) fn assistant_calls_fingerprint(msg: &Value) -> Option<u64> {
+    if msg["role"].as_str() != Some("assistant") { return None; }
+    let calls = msg["tool_calls"].as_array().filter(|a| !a.is_empty())?;
+    let mut sig = String::new();
+    sig.push_str(msg["content"].as_str().unwrap_or(""));
+    sig.push('\x1f');
+    for c in calls {
+        sig.push_str(c["id"].as_str().unwrap_or(""));
+        sig.push('\0');
+        sig.push_str(c["name"].as_str().unwrap_or(""));
+        sig.push('\0');
+        sig.push_str(&c["arguments"].to_string());
+        sig.push('\n');
+    }
+    Some(memory::fnv1a_64(sig.as_bytes()))
+}
 
 pub(super) fn attach_in_turn_reasoning(history: &[Value], reasoning: &ReasoningMap, active_proto: Protocol, active_model: &str) -> Option<Vec<Value>> {
     if reasoning.is_empty() { return None; }
     let mut out = history.to_vec();
-    let mut claimed: HashSet<String> = HashSet::new();
-    // Walk newest-to-oldest and claim ALL call IDs of each assistant message so reused IDs never bind to older turns.
-    for msg in out.iter_mut().rev().filter(|m| m["role"].as_str() == Some("assistant")) {
-        let Some(arr) = msg["tool_calls"].as_array() else { continue; };
-        let ids: Vec<String> = arr.iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect();
-        if ids.is_empty() { continue; }
-        let hit = ids.iter().find_map(|id| (!claimed.contains(id)).then(|| reasoning.get(id)).flatten());
-        if let Some(entry) = hit {
+    let mut attached = false;
+    for (idx, msg) in out.iter_mut().enumerate() {
+        let Some(fp) = assistant_calls_fingerprint(msg) else { continue };
+        if let Some(entry) = reasoning.get(&(idx, fp)) {
             let (p, m, blocks) = entry.as_ref();
             if *p == active_proto && m == active_model {
-                if let Some(obj) = msg.as_object_mut() { obj.insert("reasoning".into(), Value::Array(blocks.clone())); }
+                if let Some(obj) = msg.as_object_mut() {
+                    obj.insert("reasoning".into(), Value::Array(blocks.clone()));
+                    attached = true;
+                }
             }
         }
-        for id in ids { claimed.insert(id); }
     }
-    Some(out)
+    attached.then_some(out)
 }
 
 pub(super) fn estimate_reasoning_map_tokens(reasoning: &ReasoningMap) -> u64 {
+    fn est_block(blk: &Value) -> u64 {
+        let mut tok = 0u64;
+        if let Some(s) = blk["reasoning_content"].as_str().filter(|s| !s.is_empty()).or_else(|| blk["thinking"].as_str().filter(|s| !s.is_empty())) {
+            tok += memory::estimate_str_tokens(s);
+        }
+        if let Some(enc) = blk["encrypted_content"].as_str() { tok += (enc.len() as u64).div_ceil(4); }
+        if let Some(arr) = blk["summary"].as_array() {
+            for part in arr { if let Some(t) = part["text"].as_str() { tok += memory::estimate_str_tokens(t); } }
+        }
+        if let Some(arr) = blk["reasoning_details"].as_array() {
+            for d in arr {
+                if let Some(t) = d["text"].as_str().or_else(|| d["summary"].as_str()) { tok += memory::estimate_str_tokens(t); }
+                if let Some(enc) = d["data"].as_str() { tok += (enc.len() as u64).div_ceil(4); }
+            }
+        }
+        if let Some(arr) = blk["_order"].as_array() {
+            for entry in arr { if entry["k"].as_str() == Some("r") { tok += est_block(&entry["v"]); } }
+        }
+        tok
+    }
     let (mut seen, mut tok) = (HashSet::<usize>::new(), 0u64);
     for entry in reasoning.values() {
         if seen.insert(Arc::as_ptr(entry) as usize) {
-            for blk in &entry.2 {
-                if let Some(s) = blk["reasoning_content"].as_str().or_else(|| blk["thinking"].as_str()) {
-                    tok += memory::estimate_str_tokens(s);
+            for blk in &entry.2 { tok += est_block(blk); }
+        }
+    }
+    tok
+}
+
+/// Re-maps surviving unmodified assistant messages' reasoning to their exact new indices via
+/// explicit source-index provenance from MTR compaction (100% unambiguous even for repeated identical calls).
+pub(super) fn remap_reasoning_by_source(reasoning: &mut ReasoningMap, new_history: &[Value], src_indices: &[Option<usize>]) {
+    if reasoning.is_empty() { return; }
+    let mut new_reasoning = ReasoningMap::new();
+    for (new_idx, (msg, &src)) in new_history.iter().zip(src_indices).enumerate() {
+        let (Some(old_idx), Some(fp)) = (src, assistant_calls_fingerprint(msg)) else { continue };
+        if let Some(entry) = reasoning.get(&(old_idx, fp)) {
+            new_reasoning.insert((new_idx, fp), entry.clone());
+        }
+    }
+    *reasoning = new_reasoning;
+}
+
+/// Re-maps surviving unmodified assistant messages' reasoning to their new indices unambiguously:
+/// preserves reasoning when fingerprint counts match 1-to-1 or index is unchanged (discards ambiguous shifts).
+pub(super) fn remap_reasoning(reasoning: &mut ReasoningMap, new_history: &[Value]) {
+    if reasoning.is_empty() { return; }
+    let mut old_by_fp: HashMap<u64, Vec<(usize, ReasoningEntry)>> = HashMap::new();
+    for (&(old_idx, fp), entry) in reasoning.iter() {
+        old_by_fp.entry(fp).or_default().push((old_idx, entry.clone()));
+    }
+    for list in old_by_fp.values_mut() { list.sort_by_key(|&(i, _)| i); }
+    let mut new_by_fp: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (new_idx, msg) in new_history.iter().enumerate() {
+        if let Some(fp) = assistant_calls_fingerprint(msg) { new_by_fp.entry(fp).or_default().push(new_idx); }
+    }
+    let mut new_reasoning = ReasoningMap::new();
+    for (fp, new_idxs) in new_by_fp {
+        if let Some(old_list) = old_by_fp.get(&fp) {
+            if old_list.len() == new_idxs.len() {
+                for (&nidx, (_, entry)) in new_idxs.iter().zip(old_list) {
+                    new_reasoning.insert((nidx, fp), entry.clone());
                 }
-                if let Some(enc) = blk["encrypted_content"].as_str() {
-                    tok += (enc.len() as u64).div_ceil(4);
-                }
-                if let Some(arr) = blk["summary"].as_array() {
-                    for part in arr {
-                        if let Some(t) = part["text"].as_str() { tok += memory::estimate_str_tokens(t); }
+            } else {
+                for &nidx in &new_idxs {
+                    if let Some((_, entry)) = old_list.iter().find(|&&(oidx, _)| oidx == nidx) {
+                        new_reasoning.insert((nidx, fp), entry.clone());
                     }
                 }
             }
         }
     }
-    tok
+    *reasoning = new_reasoning;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -126,21 +198,7 @@ pub(super) fn adopt_history_edit(
                     .collect()
             } else { reloaded.push(in_flight); Vec::new() };
 
-            let orig_calls: HashMap<&str, (&str, &Value)> = history.iter()
-                .filter(|m| m["role"].as_str() == Some("assistant"))
-                .flat_map(|m| m["tool_calls"].as_array().into_iter().flatten())
-                .filter_map(|c| Some((c["id"].as_str()?, (c["name"].as_str().unwrap_or(""), &c["arguments"]))))
-                .collect();
-            let surviving_call_ids: HashSet<String> = reloaded.iter()
-                .filter(|m| m["role"].as_str() == Some("assistant"))
-                .flat_map(|m| m["tool_calls"].as_array().into_iter().flatten())
-                .filter_map(|c| {
-                    let id = c["id"].as_str()?;
-                    let (orig_name, orig_args) = orig_calls.get(id)?;
-                    (*orig_name == c["name"].as_str().unwrap_or("") && *orig_args == &c["arguments"]).then(|| id.to_owned())
-                })
-                .collect();
-            reasoning.retain(|k, _| surviving_call_ids.contains(k));
+            remap_reasoning(reasoning, &reloaded);
 
             let common = history.iter().zip(&reloaded).take_while(|(a, b)| a == b).count();
             let unchanged_tok: u64 = history[..common].iter().map(memory::estimate_msg_tokens).sum();
@@ -190,14 +248,17 @@ fn sorted_observe_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-pub(super) fn drain_observations(paths: &SessionPaths, turn_round: Option<(&str, usize)>, call_ids: &[String]) -> (Vec<Value>, Vec<PathBuf>) {
+pub(super) fn drain_observations(paths: &SessionPaths, turn_round: Option<(&str, usize)>, call_ids: &[String], extra_dirs: &[PathBuf]) -> (Vec<Value>, Vec<PathBuf>) {
     let mut manifests = Vec::new();
     for (idx, id) in call_ids.iter().enumerate() {
         let scope = turn_round.map(|(t, r)| format!("{t}-r{r}-i{idx}"));
         manifests.extend(sorted_observe_files(&bash::run_dir_for_turn(paths, scope.as_deref(), id)));
         if turn_round.is_some() { manifests.extend(sorted_observe_files(&bash::run_dir_for(paths, id))); }
     }
+    for d in extra_dirs { manifests.extend(sorted_observe_files(d)); }
     manifests.extend(sorted_observe_files(&paths.runs));
+    let mut seen_paths = HashSet::new();
+    manifests.retain(|p| seen_paths.insert(p.clone()));
     let (mut out, mut consumed) = (Vec::new(), Vec::new());
     for path in manifests {
         let Some(val) = read_json::<Value>(&path) else { let _ = fs::remove_file(&path); continue; };

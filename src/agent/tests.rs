@@ -239,12 +239,13 @@ fn continues_on_truncated_reply_and_replays_compat_reasoning_content() {
 
     let reqs = captured.lock().unwrap();
     assert_eq!(reqs.len(), 3);
+    assert!(serde_json::to_string(&reqs[1]).unwrap().contains("[truncated: max_tokens]"), "transient retry note must be sent on wire");
     let req3 = serde_json::to_string(&reqs[2]).unwrap();
     assert!(req3.contains("deep_cot_step"), "expected in-turn reasoning_content replay in step 2: {req3}");
 
     let on_disk = fs::read_to_string(&paths.history).unwrap();
     assert!(!on_disk.contains("deep_cot_step"), "reasoning_content must not pollute history.json");
-    assert!(on_disk.contains("[truncated: max_tokens]"));
+    assert!(!on_disk.contains("[truncated: max_tokens]"), "empty truncation nudge must stay transient to preserve KV prefix");
 }
 
 #[test]
@@ -419,7 +420,7 @@ fn cancellation_during_inference_skips_tool_execution_and_long_call_ids_never_co
     let (id1, id2) = (format!("{prefix}_one"), format!("{prefix}_two"));
     assert_ne!(bash::run_dir_for(&paths, &id1), bash::run_dir_for(&paths, &id2));
     assert_ne!(bash::run_dir_for_turn(&paths, Some("t-1-r1-i0"), "call_1"), bash::run_dir_for_turn(&paths, Some("t-1-r2-i0"), "call_1"));
-    let _ = bash::run_call_in_turn(&paths, None, Some("t-1-r1-i0"), "call_1", if cfg!(windows) { "Write-Output round1" } else { "echo round1" }, 10, &Arc::new(AtomicBool::new(false))).unwrap();
+    let _ = bash::run_call_in_turn(&paths, None, Some("t-1-r1-i0"), "call_1", if cfg!(windows) { "Write-Output round1" } else { "echo round1" }, 10, None, false, &Arc::new(AtomicBool::new(false))).unwrap();
     let orphan = vec![json!({"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "name": "bash", "arguments": {"command": "x"}}]})];
     let repaired_r2 = history::repair_orphaned_tool_calls_for_turn(&paths, Some(("t-1", 2)), orphan);
     assert!(repaired_r2[1]["content"].as_str().unwrap().contains("uncertain side effects"), "round 2 must not attach round 1 receipt");
@@ -560,7 +561,7 @@ fn wraps_up_cleanly_at_hard_cap_and_rejects_rogue_wrap_up_calls() {
     } else {
         assert!(raw_tool.starts_with("exit=0 ") && raw_tool.contains("step-one-ok"), "unexpected compact tool receipt: {raw_tool}");
     }
-    assert_eq!(wrap_msgs.last().unwrap()["role"], "user");
+    assert!(captured[1].get("tools").is_none(), "wrap-up must issue explicit text-only request without tools");
     assert!(wrap_msgs.last().unwrap()["content"].as_str().unwrap().contains("Tool execution has ended for this turn"));
 
     // 2. Rogue tool call during wrap-up is never executed and never persisted anywhere in history.
@@ -802,8 +803,6 @@ fn routing_zero_sidecar_zero_tag_isolation_alpha_clamp_and_reasoning_isolation()
     assert_eq!(run_turn(&ModelClient::new(mock_provider(url_rec, "mock")).unwrap(), &p_rec, &opts_off, "Keep my recovered rule", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap().reply, "OK");
     assert!(p_rec.load_history().unwrap().iter().any(|m| m["content"].as_str().is_some_and(|s| s.contains("Keep my recovered rule"))));
 
-    let mut rmap = HashMap::new();
-    rmap.insert("c1".into(), Arc::new((crate::model::Protocol::OpenAiCompat, "m".into(), vec![json!({"type": "text", "text": "OLD_COT"})])));
     let hist = vec![
         json!({"role": "user", "content": "go"}),
         json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {}}, {"id": "c2", "name": "bash", "arguments": {}}]}),
@@ -811,8 +810,12 @@ fn routing_zero_sidecar_zero_tag_isolation_alpha_clamp_and_reasoning_isolation()
         json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {}}]}),
         json!({"role": "tool", "tool_call_id": "c1", "content": "3"}),
     ];
+    let mut rmap = HashMap::new();
+    rmap.insert((1, assistant_calls_fingerprint(&hist[1]).unwrap()), Arc::new((crate::model::Protocol::OpenAiCompat, "m".into(), vec![json!({"reasoning_content": "ROUND1_COT"})])));
+    rmap.insert((4, assistant_calls_fingerprint(&hist[4]).unwrap()), Arc::new((crate::model::Protocol::OpenAiCompat, "m".into(), vec![json!({"reasoning_content": "ROUND2_COT"})])));
     let attached = attach_in_turn_reasoning(&hist, &rmap, crate::model::Protocol::OpenAiCompat, "m").unwrap();
-    assert!(attached[4].get("reasoning").is_some() && attached[1].get("reasoning").is_none());
+    assert_eq!(attached[1]["reasoning"][0]["reasoning_content"], "ROUND1_COT", "reused call_id c1 must NOT clobber round-1 reasoning");
+    assert_eq!(attached[4]["reasoning"][0]["reasoning_content"], "ROUND2_COT");
 }
 
 #[test]
@@ -1013,11 +1016,12 @@ fn beat_clippi_pillars_truncation_guard_empty_reasoning_dedup_cache_meter_and_re
     let out = run_turn(&ModelClient::new(cfg).unwrap(), &paths, &AgentOptions::default(), "verify pillars", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert_eq!(out.reply, "ALL_PILLARS_OK");
     let captured = reqs.lock().unwrap();
-    // Step 1 request stepped down effort max -> high after truncated tool call (and did not execute t0):
-    assert_eq!(captured[1]["reasoning_effort"].as_str(), Some("high"));
+    // Step 1 request preserves configured effort=max (no silent effort drift), appends retry note transiently (no permanent extra user msg), and did not execute t0:
+    assert_eq!(captured[1]["reasoning_effort"].as_str(), Some("max"));
+    assert_eq!(captured[1]["messages"].as_array().unwrap().len(), 2, "transient retry must coalesce onto user msg instead of creating [user, user]");
     assert!(!serde_json::to_string(&captured[1]).unwrap().contains("missing required string argument"));
-    // Step 2 request nudged empty-after-reasoning stop:
-    assert!(serde_json::to_string(&captured[2]).unwrap().contains("only internal reasoning"));
+    // Step 2 request nudged empty-after-reasoning stop transiently:
+    assert!(serde_json::to_string(&captured[2]).unwrap().contains("contained no command or final reply"));
     // Step 3 request had cache=80% and ctx=2k (no fake /200k!):
     let s3_tool = captured[3]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
     assert!(s3_tool.contains("cache=80%") && s3_tool.contains("ctx=2k ") && !s3_tool.contains("/200k"), "unexpected meter: {s3_tool}");
@@ -1028,12 +1032,61 @@ fn beat_clippi_pillars_truncation_guard_empty_reasoning_dedup_cache_meter_and_re
     let s7_tool = captured[7]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
     assert!(s7_tool.starts_with("exit=1 ") && s7_tool.contains("Same failure signature (exit=1) observed 3 times"), "unexpected s7: {s7_tool}");
 
-    // P1-3 & P1-5: truncated batch with valid object arg is NOT executed, and 3 consecutive reasoning-only stops fail explicitly (never fake "Done.")!
+    // Truncated batch is NOT executed, and 3 consecutive empty completions (with or without reasoning) fail explicitly (never fake "Done.")!
     let p_ro = SessionPaths::from_root(&dir, "reason-only");
     p_ro.ensure_dirs().unwrap();
     let ro_url = spawn_mock_http(|_, _| {
         (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "", "reasoning_content": "still thinking"}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}}))
     });
     let ro_err = run_turn(&ModelClient::new(mock_provider(ro_url, "m")).unwrap(), &p_ro, &AgentOptions::default(), "go", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap_err();
-    assert!(format!("{ro_err:#}").contains("internal reasoning"), "unexpected err: {ro_err:#}");
+    assert!(format!("{ro_err:#}").contains("empty completion"), "unexpected err: {ro_err:#}");
+
+    // Astra Pass-3 P1-2: Responses status=incomplete + max_output_tokens + unfinished message triggers truncation retry;
+    // non-truncation incomplete text (e.g. content_filter) fails closed instead of completing.
+    let p_inc = SessionPaths::from_root(&dir, "resp-inc");
+    p_inc.ensure_dirs().unwrap();
+    let inc_url = spawn_mock_http(|step, _| match step {
+        0 => (200, json!({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": [{"type": "message", "status": "incomplete", "content": [{"type": "output_text", "text": "part1"}]}], "usage": {"input_tokens": 20, "output_tokens": 10}})),
+        _ => (200, json!({"status": "completed", "output": [{"type": "message", "status": "completed", "content": [{"type": "output_text", "text": "part2"}]}], "usage": {"input_tokens": 30, "output_tokens": 10}})),
+    });
+    let mut r_cfg = mock_provider(inc_url, "gpt-resp");
+    r_cfg.protocol = Protocol::OpenAiResponses;
+    let inc_out = run_turn(&ModelClient::new(r_cfg).unwrap(), &p_inc, &AgentOptions::default(), "go", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(inc_out.reply, "part2");
+    let p_cf = SessionPaths::from_root(&dir, "resp-cf");
+    p_cf.ensure_dirs().unwrap();
+    let cf_url = spawn_mock_http(|_, _| {
+        (200, json!({"status": "incomplete", "incomplete_details": {"reason": "content_filter"}, "output": [{"type": "message", "status": "incomplete", "content": [{"type": "output_text", "text": "partial"}]}], "usage": {"input_tokens": 20, "output_tokens": 5}}))
+    });
+    let mut cf_cfg = mock_provider(cf_url, "gpt-resp");
+    cf_cfg.protocol = Protocol::OpenAiResponses;
+    assert!(run_turn(&ModelClient::new(cf_cfg).unwrap(), &p_cf, &AgentOptions::default(), "go", &[], &Arc::new(AtomicBool::new(false)), |_| {}).is_err());
+
+    // Astra Pass-3 P1-3: Anthropic reasoning error when only active thinking exists must NOT clear active thinking and retry stripped!
+    let p_ant = SessionPaths::from_root(&dir, "ant-active-think");
+    p_ant.ensure_dirs().unwrap();
+    let ant_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ah = ant_hits.clone();
+    let ant_url = spawn_mock_http(move |step, _| {
+        ah.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match step {
+            0 => (200, json!({"content": [{"type": "thinking", "thinking": "t", "signature": "sig_active"}, {"type": "tool_use", "id": "tu1", "name": "bash", "input": {"command": "echo hi"}}], "stop_reason": "tool_use", "usage": {"input_tokens": 20, "output_tokens": 10}})),
+            _ => (400, json!({"error": {"type": "invalid_request_error", "message": "thinking signature mismatch"}})),
+        }
+    });
+    let mut ant_cfg = mock_provider(ant_url, "claude-test");
+    ant_cfg.protocol = Protocol::Anthropic;
+    assert!(run_turn(&ModelClient::new(ant_cfg).unwrap(), &p_ant, &AgentOptions::default(), "go", &[], &Arc::new(AtomicBool::new(false)), |_| {}).is_err());
+    assert_eq!(ant_hits.load(std::sync::atomic::Ordering::SeqCst), 2, "must not strip active Anthropic thinking and issue a 3rd broken request");
+
+    // Astra Pass-3 P1-4: remap_reasoning_by_source preserves distinct signed thinking blocks across MTR shift on repeated identical calls:
+    let dup_asst = json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "ls"}}]});
+    let fp = assistant_calls_fingerprint(&dup_asst).unwrap();
+    let mut rmap: ReasoningMap = HashMap::new();
+    rmap.insert((1, fp), Arc::new((Protocol::Anthropic, "claude".into(), vec![json!({"type": "thinking", "signature": "sig1"})])));
+    rmap.insert((3, fp), Arc::new((Protocol::Anthropic, "claude".into(), vec![json!({"type": "thinking", "signature": "sig3"})])));
+    let shifted_hist = vec![json!({"role": "user", "content": "goal"}), json!({"role": "user", "content": "[harness] archived"}), dup_asst];
+    remap_reasoning_by_source(&mut rmap, &shifted_hist, &[Some(0), None, Some(3)]);
+    assert_eq!(rmap.len(), 1);
+    assert_eq!(rmap.get(&(2, fp)).unwrap().2[0]["signature"], "sig3");
 }

@@ -86,7 +86,6 @@ impl SessionPaths {
         write_atomic(&self.memory, b"", false)?;
         let _ = fs::remove_file(self.turn_state_path());
         let _ = fs::remove_file(self.last_turn_path());
-        let _ = fs::remove_file(self.session_dir.join("provenance.json"));
         let _ = fs::remove_file(self.control_path());
         let _ = fs::remove_file(self.rewind_journal_path());
         self.rotate_conversation_id();
@@ -145,15 +144,14 @@ pub struct Meter {
     pub turns: u64, pub model_calls: u64, pub tool_calls: u64, pub input_tokens: u64, pub cached_tokens: u64,
     #[serde(default)] pub cache_write_tokens: u64,
     pub output_tokens: u64, pub last_context_tokens: u64, pub elapsed_ms: u64, pub estimated_cost_usd: f64,
+    #[serde(default)] pub pricing_configured: bool,
+    #[serde(default)] pub last_output_tokens: u64,
+    #[serde(default)] pub last_duration_ms: u64,
     #[serde(default)] pub context_edits: u64, #[serde(default)] pub compactions: u64,
 }
 
 impl Meter {
     pub fn record_model_call(&mut self, input: u64, cached: u64, output: u64, duration_ms: u64) { self.record_model_call_for_protocol(input, 0, cached, output, duration_ms, None, false); }
-
-    pub fn record_model_call_priced(&mut self, input: u64, cached: u64, output: u64, duration_ms: u64, pricing: Option<&Pricing>) {
-        self.record_model_call_for_protocol(input, 0, cached, output, duration_ms, pricing, false);
-    }
 
     pub fn record_model_call_full(&mut self, input: u64, cache_write: u64, cached: u64, output: u64, duration_ms: u64, pricing: Option<&Pricing>) {
         self.record_model_call_for_protocol(input, cache_write, cached, output, duration_ms, pricing, cache_write > 0);
@@ -167,8 +165,11 @@ impl Meter {
         self.cached_tokens = self.cached_tokens.saturating_add(cached);
         self.output_tokens = self.output_tokens.saturating_add(output);
         if input > 0 { self.last_context_tokens = input; }
+        self.last_output_tokens = output;
+        self.last_duration_ms = duration_ms;
         self.elapsed_ms = self.elapsed_ms.saturating_add(duration_ms);
         if let Some(p) = pricing.filter(|p| p.is_configured()) {
+            self.pricing_configured = true;
             let mult = match (p.long_ctx_threshold, p.long_ctx_mult) { (Some(th), Some(m)) if input > th && m.is_finite() && m > 0.0 => m, _ => 1.0 };
             let (in_rate, cw_rate, cached_rate, out_rate) = p.effective_rates(is_anthropic);
             let uncached_plain = input.saturating_sub(cached).saturating_sub(cache_write);
@@ -185,18 +186,16 @@ impl Meter {
     }
 
     /// Compact model-facing footer appended once per tool batch (full accounting lives in `meter.json` & `/meter`).
-    pub fn compact_model_line(&self, window: u64, msg_count: usize) -> String {
-        self.compact_model_line_with_cache((window > 0).then_some(window), msg_count, None)
-    }
-
-    pub fn compact_model_line_with_cache(&self, explicit_window: Option<u64>, msg_count: usize, last_cache_pct: Option<u8>) -> String {
+    pub fn compact_model_line_with_cache(&self, explicit_window: Option<u64>, msg_count: usize, last_cache_pct: Option<u8>, next_ctx_est: Option<u64>) -> String {
+        let shown_ctx = next_ctx_est.unwrap_or(self.last_context_tokens).max(self.last_context_tokens);
         let ctx = match explicit_window.filter(|&w| w > 0) {
-            Some(w) => format!("ctx={}k/{}k({}%)", self.last_context_tokens / 1000, w / 1000, ((self.last_context_tokens as f64 / w as f64) * 100.0).round() as u64),
-            None => format!("ctx={}k", self.last_context_tokens / 1000),
+            Some(w) => format!("ctx={}k/{}k({}%)", shown_ctx / 1000, w / 1000, ((shown_ctx as f64 / w as f64) * 100.0).round() as u64),
+            None => format!("ctx={}k", shown_ctx / 1000),
         };
         let mut s = if msg_count > 0 { format!("{ctx} msgs={msg_count}") } else { ctx };
         if let Some(pct) = last_cache_pct { s.push_str(&format!(" cache={pct}%")); }
-        if self.estimated_cost_usd > 0.0 { s.push_str(&format!(" est_cost=${:.4}", self.estimated_cost_usd)); }
+        if self.last_output_tokens >= 1000 { s.push_str(&format!(" last_out={}k", self.last_output_tokens / 1000)); }
+        if self.pricing_configured && self.estimated_cost_usd > 0.0 { s.push_str(&format!(" est_cost=${:.4}", self.estimated_cost_usd)); }
         if self.context_edits > 0 { s.push_str(&format!(" edits={}", self.context_edits)); }
         if self.compactions > 0 { s.push_str(&format!(" compacts={}", self.compactions)); }
         s
@@ -208,7 +207,7 @@ impl Meter {
         let ctx = if window > 0 { format!("ctx={}k/{}k({}%)", self.last_context_tokens / 1000, window / 1000, ((self.last_context_tokens as f64 / window as f64) * 100.0).round() as u64) } else { format!("ctx_tok={}", self.last_context_tokens) };
         let msgs = if msg_count > 0 { format!(" msgs={msg_count}") } else { String::new() };
         let cw = if self.cache_write_tokens > 0 { format!(" cw={}", self.cache_write_tokens) } else { String::new() };
-        let cost = if self.estimated_cost_usd > 0.0 { format!(" est_cost=${:.4}", self.estimated_cost_usd) } else { String::new() };
+        let cost = if self.pricing_configured && self.estimated_cost_usd > 0.0 { format!(" est_cost=${:.4}", self.estimated_cost_usd) } else { String::new() };
         let mut s = format!("turns={} calls={} tools={} {ctx}{msgs} total_in={} cached={}{cw} out={} wall={:.1}s{cost}", self.turns, self.model_calls, self.tool_calls, self.input_tokens, self.cached_tokens, self.output_tokens, self.elapsed_ms as f64 / 1000.0);
         if self.context_edits > 0 { s.push_str(&format!(" edits={}", self.context_edits)); }
         if self.compactions > 0 { s.push_str(&format!(" compacts={}", self.compactions)); }
@@ -317,7 +316,7 @@ fn build_http(timeout_s: u64, with_ua: bool, stream: bool) -> Client {
 pub fn http_client() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| build_http(45, true, false)) }
 pub fn http_fast() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| build_http(4, false, false)) }
 pub fn http_model() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| build_http(300, true, false)) }
-pub fn http_model_stream() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| build_http(900, true, true)) }
+pub fn http_model_stream() -> &'static Client { static C: OnceLock<Client> = OnceLock::new(); C.get_or_init(|| build_http(300, true, true)) }
 
 #[cfg(test)]
 mod tests {
@@ -342,17 +341,19 @@ mod tests {
     fn meter_applies_optional_profile_pricing_and_omits_when_unset() {
         let mut plain = Meter::default();
         plain.record_model_call(100_000, 0, 0, 100);
-        plain.record_model_call(0, 0, 50, 100); // Usage-less SSE reply must preserve last known context estimate.
+        plain.record_model_call(0, 0, 50, 100);
         assert_eq!(plain.last_context_tokens, 100_000);
-        assert_eq!(plain.estimated_cost_usd, 0.0);
+        assert!(!plain.pricing_configured && plain.estimated_cost_usd == 0.0);
         let s0 = plain.summary_line_with_window(200_000, 12);
         assert!(s0.contains("ctx=100k/200k(50%)") && s0.contains("msgs=12") && !s0.contains("est_cost="));
+        assert!(plain.compact_model_line_with_cache(None, 5, Some(0), None).contains("cache=0%"));
+        assert!(!plain.compact_model_line_with_cache(None, 5, None, None).contains("cache="));
 
         let pricing = Pricing { input_per_m: Some(2.5), cache_write_per_m: None, cached_per_m: Some(0.25), output_per_m: Some(10.0), long_ctx_threshold: Some(272_000), long_ctx_mult: Some(2.0) };
         let mut m = Meter::default();
-        m.record_model_call_priced(100_000, 0, 0, 100, Some(&pricing));
-        assert!((m.estimated_cost_usd - 0.25).abs() < 1e-6);
-        m.record_model_call_priced(300_000, 0, 0, 100, Some(&pricing));
+        m.record_model_call_for_protocol(100_000, 0, 0, 0, 100, Some(&pricing), false);
+        assert!(m.pricing_configured && (m.estimated_cost_usd - 0.25).abs() < 1e-6);
+        m.record_model_call_for_protocol(300_000, 0, 0, 0, 100, Some(&pricing), false);
         assert!((m.estimated_cost_usd - 1.75).abs() < 1e-6);
         assert!(m.summary_line_with_window(272_000, 452).contains("est_cost=$1.7500"));
     }

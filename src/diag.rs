@@ -1,17 +1,18 @@
-//! EC-SDM+: Exit-Conditioned Streaming Diagnostic Matching with 1 KiB Diagnostic Blocks.
+//! EC-SDM+: Exit-Conditioned Streaming Diagnostic Matching with 2 KiB Diagnostic Blocks.
 //! Exact Gross-Substitutes simultaneous representation via super-increasing 9-bit lexicographic
 //! perturbation w~(r,j) = 512*w(r,j) + 2^r inside a 1 KiB L1-resident [u32; 256] DP,
-//! unpacked Max-Plus stdout/stderr subset convolution, explicit first-failure anchor,
+//! middle-range-conditioned Max-Plus stdout/stderr subset convolution, explicit first-failure anchor,
 //! and causal frozen structural novelty (4 KiB L1 sketch).
 
-use crate::{memory::fnv1a_64, session::floor_char_boundary};
+use crate::{bash::clean_terminal_preview, memory::fnv1a_64, session::floor_char_boundary};
 
 const K: usize = 8;
 const N_MASKS: usize = 1 << K;
 const ROW_BITS: u32 = (1 << (K + 1)) - 1;
-const MAX_BLOCK_BYTES: usize = 1024;
+const MAX_BLOCK_BYTES: usize = 2048;
 const MAX_LINE_BYTES: usize = 512;
 const NOVELTY_W: usize = 1024;
+const MAX_RESERVE: usize = 24;
 
 /// Normalizes timestamps, UUIDs, hex pointers, and long numbers out of diagnostic text.
 pub(crate) fn strip_volatile(input: &str, max_len: usize, out: &mut String) {
@@ -61,6 +62,7 @@ struct OpenBlock { offset: u64, end_offset: u64, text: String, weights: [u16; K]
 
 pub struct DiagBasis {
     dp: [u32; N_MASKS], rows: [DiagBlock; K + 1], first_failure: Option<DiagBlock>,
+    reserve: Vec<(DiagBlock, [u16; K], bool)>,
     sketch: [[u16; NOVELTY_W]; 2], total_lines: u32, byte_pos: u64, line_start: u64,
     cur_line: Vec<u8>, prev_line: String, prev_line_start: u64, open_block: Option<OpenBlock>,
 }
@@ -69,6 +71,7 @@ impl Default for DiagBasis {
     fn default() -> Self {
         Self {
             dp: [0; N_MASKS], rows: std::array::from_fn(|_| DiagBlock::default()), first_failure: None,
+            reserve: Vec::new(),
             sketch: [[0; NOVELTY_W]; 2], total_lines: 0, byte_pos: 0, line_start: 0,
             cur_line: Vec::with_capacity(MAX_LINE_BYTES), prev_line: String::new(), prev_line_start: 0, open_block: None,
         }
@@ -86,7 +89,7 @@ impl DiagBasis {
                 self.cur_line = line;
                 self.byte_pos = end; self.line_start = self.byte_pos;
             } else {
-                if self.cur_line.len() < MAX_LINE_BYTES { self.cur_line.push(b); }
+                if self.cur_line.len() < MAX_LINE_BYTES * 2 { self.cur_line.push(b); }
                 self.byte_pos += 1;
             }
         }
@@ -124,13 +127,17 @@ impl DiagBasis {
         let has = |keys: &[&str]| keys.iter().any(|k| lo.contains(k));
         let (has_zero_fail, has_real_fail) = count_word_status(&lo, "failed");
         let (_, has_real_err_word) = count_word_status(&lo, "errors");
-        let has_explicit_err = has(&["error[", "error:", "fatal:", "panic", "exception", "segfault", "segmentation fault", "sigabrt", "sigsegv"]) || has_real_err_word;
+        let has_explicit_err = has(&["error[", "error:", "fatal:", "panic", "exception", "segfault", "segmentation fault", "sigabrt", "sigsegv"]) || has_real_err_word || lo.starts_with("failed ");
         if has_explicit_err {
             w[0] = if has(&["error[", "panic", "fatal:", "segfault", "sigsegv"]) { 50_000 } else { 36_000 };
         } else if has_real_fail || has(&["err:", "errno"]) { w[0] = 22_000; }
         if has_source_loc(trim) { w[1] = if trim.contains("--> ") || trim.contains("File \"") { 44_000 } else { 28_000 }; }
         if has(&["panicked at", "traceback (most recent", "stack backtrace", "caused by:", "uncaught ", "at line "]) { w[2] = 48_000; }
-        if has(&["assertion", "assertionerror", "assert_eq!", "test result: failed", "... failed", "fail\t", "fail:"]) || (lo.contains("expected") && lo.contains("got")) { w[3] = 46_000; }
+        let is_pytest_e = trim.starts_with("E   ") || trim.starts_with("E\t");
+        if is_pytest_e
+            || has(&["assertion", "assertionerror", "assert_eq!", "test result: failed", "... failed", "fail\t", "fail:"])
+            || (lo.contains("expected") && (lo.contains("got") || lo.contains("found")))
+        { w[3] = 46_000; }
         if has(&["out of memory", "oom", "killed", "permission denied", "eacces", "econnrefused", "timed out", "no space left", "broken pipe", "http 5", "status=5", "status 5", "exit code"]) { w[4] = 42_000; }
         if has(&["warning:", "warning[", "warn:", "[warn]", "deprecated"]) { w[5] = 24_000; }
         let mut norm = String::new();
@@ -144,16 +151,19 @@ impl DiagBasis {
     fn process_line(&mut self, raw: &[u8], offset: u64, line_end: u64) {
         if raw.is_empty() {
             if let Some(blk) = self.open_block.as_mut() {
-                if blk.quiet_gap < 2 && blk.text.len() < MAX_BLOCK_BYTES {
+                if blk.quiet_gap < 5 && blk.text.len() < MAX_BLOCK_BYTES {
                     blk.text.push('\n'); blk.quiet_gap += 1; blk.end_offset = line_end;
                 } else { self.flush_open_block(); }
             }
             return;
         }
-        let sample = &raw[..raw.len().min(64)];
-        if raw.contains(&0) || sample.iter().filter(|&&b| b < 0x09 || (b > 0x0D && b < 0x20)).count() * 4 > sample.len() { return; }
+        if raw.contains(&0) { return; }
+        // Clean ANSI CSI/OSC & bare-CR before binary detection and diagnostic scoring so colored output matches cleanly.
         let text = String::from_utf8_lossy(raw);
-        let trimmed = text.trim_end_matches('\r');
+        let cleaned = clean_terminal_preview(&text);
+        let sample = &cleaned.as_bytes()[..cleaned.len().min(64)];
+        if !sample.is_empty() && sample.iter().filter(|&&b| b < 0x09 || (b > 0x0D && b < 0x20)).count() * 4 > sample.len() { return; }
+        let trimmed = cleaned.trim_end_matches('\r');
         let line = &trimmed[..floor_char_boundary(trimmed, MAX_LINE_BYTES)];
         let (w, is_fail) = self.score_line(line);
         let hits = w[0] > 0 || w[1] > 0 || w[2] > 0 || w[3] > 0 || w[4] > 0 || w[5] > 0 || w[7] > 0 || w[6] >= 12_000;
@@ -166,7 +176,7 @@ impl DiagBasis {
                 } else { self.flush_open_block(); self.start_block(offset, line_end, line, w, is_fail); }
             } else { self.start_block(offset, line_end, line, w, is_fail); }
         } else if let Some(blk) = self.open_block.as_mut() {
-            if blk.quiet_gap < 2 && blk.text.len() + 1 + line.len() <= MAX_BLOCK_BYTES {
+            if blk.quiet_gap < 5 && blk.text.len() + 1 + line.len() <= MAX_BLOCK_BYTES {
                 blk.text.push('\n'); blk.text.push_str(line); blk.quiet_gap += 1; blk.end_offset = line_end;
             } else { self.flush_open_block(); }
         }
@@ -193,6 +203,15 @@ impl DiagBasis {
         strip_volatile(&blk.text, MAX_BLOCK_BYTES, &mut norm);
         let item = DiagBlock { offset: blk.offset, end_offset: blk.end_offset, sig: fnv1a_64(norm.as_bytes()), norm, text: blk.text };
         if blk.has_failure && self.first_failure.is_none() { self.first_failure = Some(item.clone()); }
+        // Retain bounded high-signal reserve so middle-range filtering never loses to an already-visible head/tail block.
+        let peak = blk.weights.iter().copied().max().unwrap_or(0);
+        if peak > 0 && !self.reserve.iter().any(|(b, _, _)| b.sig == item.sig && b.norm == item.norm) {
+            if self.reserve.len() < MAX_RESERVE {
+                self.reserve.push((item.clone(), blk.weights, blk.has_failure));
+            } else if let Some((min_i, min_p)) = self.reserve.iter().enumerate().map(|(i, (_, w, _))| (i, w.iter().copied().max().unwrap_or(0))).min_by_key(|&(_, p)| p) {
+                if peak > min_p { self.reserve[min_i] = (item.clone(), blk.weights, blk.has_failure); }
+            }
+        }
         let live = self.dp[N_MASKS - 1] & ROW_BITS;
         if (0..=K).any(|r| (live & (1u32 << r)) != 0 && self.rows[r].sig == item.sig && self.rows[r].norm == item.norm) { return; }
         self.submit_item(item, blk.weights);
@@ -223,6 +242,18 @@ impl DiagBasis {
             }
             self.dp[s] = best;
         }
+    }
+
+    /// Re-runs exact Gross-Substitutes matching strictly over blocks overlapping the omitted middle `[lo, hi)`.
+    fn filtered_basis(&self, mid: (u64, u64)) -> DiagBasis {
+        let mut sub = DiagBasis::default();
+        if mid.0 >= mid.1 { return sub; }
+        for (blk, w, is_fail) in &self.reserve {
+            if blk.end_offset <= mid.0 || blk.offset >= mid.1 { continue; }
+            if *is_fail && sub.first_failure.is_none() { sub.first_failure = Some(blk.clone()); }
+            sub.submit_item(blk.clone(), *w);
+        }
+        sub
     }
 
     fn selected_blocks(&self, subset_mask: usize, include_first_fail: bool) -> Vec<&DiagBlock> {
@@ -271,16 +302,22 @@ fn has_source_loc(s: &str) -> bool {
 
 /// Exact unpacked Max-Plus stdout/stderr subset convolution conditioned on exit status.
 pub fn merge_diagnostics(out: &DiagBasis, err: &DiagBasis, exit_code: i32, timed_out: bool, cancelled: bool, budget_bytes: usize) -> String {
-    merge_diagnostics_for_ranges(out, err, exit_code, timed_out, cancelled, budget_bytes, (0, u64::MAX), (0, u64::MAX))
+    merge_inner(out, err, exit_code, timed_out, cancelled, budget_bytes)
 }
 
-/// Same as `merge_diagnostics`, filtering blocks strictly to omitted middle byte intervals `[lo, hi)`
-/// so `[diagnostics]` carries zero redundant overlap with rendered head/tail previews.
+/// Middle-range-conditioned exact Max-Plus convolution: selects directly from blocks overlapping
+/// omitted byte intervals `[lo, hi)` so visible head/tail blocks never evict hidden middle errors.
 #[allow(clippy::too_many_arguments)]
 pub fn merge_diagnostics_for_ranges(
     out: &DiagBasis, err: &DiagBasis, exit_code: i32, timed_out: bool, cancelled: bool, budget_bytes: usize,
     out_mid: (u64, u64), err_mid: (u64, u64),
 ) -> String {
+    let out_f = out.filtered_basis(out_mid);
+    let err_f = err.filtered_basis(err_mid);
+    merge_inner(&out_f, &err_f, exit_code, timed_out, cancelled, budget_bytes)
+}
+
+fn merge_inner(out: &DiagBasis, err: &DiagBasis, exit_code: i32, timed_out: bool, cancelled: bool, budget_bytes: usize) -> String {
     let failed = exit_code != 0 || timed_out || cancelled;
     let target_mask: usize = if failed { 0b0111_1111 } else { 0b1110_0010 };
     let (mut best_t, mut best_score, mut sub) = (0usize, 0u32, target_mask);
@@ -291,10 +328,9 @@ pub fn merge_diagnostics_for_ranges(
         sub = (sub - 1) & target_mask;
     }
     let (mut rendered, mut seen) = (String::new(), Vec::<(u64, &str)>::new());
-    for (stream, mid, blk) in err.selected_blocks(target_mask ^ best_t, failed).into_iter().map(|b| ("stderr", err_mid, b))
-        .chain(out.selected_blocks(best_t, failed).into_iter().map(|b| ("stdout", out_mid, b)))
+    for (stream, blk) in err.selected_blocks(target_mask ^ best_t, failed).into_iter().map(|b| ("stderr", b))
+        .chain(out.selected_blocks(best_t, failed).into_iter().map(|b| ("stdout", b)))
     {
-        if blk.offset < mid.0 || blk.end_offset > mid.1 { continue; }
         if seen.iter().any(|&(s, n)| s == blk.sig && n == blk.norm.as_str()) { continue; }
         let piece = format!("[diag {stream} @+{}B]\n{}\n", blk.offset, blk.text);
         if rendered.len() + piece.len() > budget_bytes { break; }
@@ -349,6 +385,18 @@ mod tests {
         let merged = merge_diagnostics(&out, &err, 1, false, false, 12_288);
         assert!(merged.contains("error[E0308]") && merged.contains("src/parser.rs:184:12"));
 
+        // ANSI-colored failures, pytest E-assert diffs, and middle-first selection (head error must NOT evict middle error):
+        let mut d_mid = DiagBasis::default();
+        d_mid.push_bytes(b"\x1b[31mfatal: early head error\x1b[0m\n");
+        for _ in 0..100 { d_mid.push_bytes(b"ok progress line padding 0123456789\n"); }
+        let mid_start = d_mid.byte_pos;
+        d_mid.push_bytes(b"\x1b[31mFAILED tests/test_core.py::test_calc\x1b[0m\nE       assert 41 == 42\n");
+        let mid_end = d_mid.byte_pos;
+        for _ in 0..100 { d_mid.push_bytes(b"ok trailing line padding 0123456789\n"); }
+        d_mid.finish();
+        let only_mid = merge_diagnostics_for_ranges(&d_mid, &DiagBasis::default(), 1, false, false, 4096, (mid_start, mid_end), (0, 0));
+        assert!(only_mid.contains("FAILED tests/test_core.py") && only_mid.contains("assert 41 == 42") && !only_mid.contains("early head error"), "middle-first selection must keep hidden error: {only_mid}");
+
         let mut d2 = DiagBasis::default();
         let mut mixed = vec![0x00u8; 40];
         mixed.extend_from_slice(b"\ntest result: ok. 5 passed; 0 failed\nerror[E0425]: real failure\n");
@@ -356,13 +404,12 @@ mod tests {
         d2.finish();
         assert!(d2.first_failure.as_ref().is_some_and(|b| b.text.contains("E0425")));
         let mut d3 = DiagBasis::default();
-        for bad in ["10 failed", "100 failed", "1,000 failed", "1 failed, 0 errors", "✗ failed", "编译 errors"] {
+        for bad in ["10 failed", "100 failed", "1,000 failed", "1 failed, 0 errors", "✗ failed", "编译 errors", "E       assert x == y", "expected u32, found &str"] {
             let (w, is_fail) = d3.score_line(bad);
-            assert!(is_fail && w[0] > 0 && w[7] == 0, "'{bad}' must classify as failure, got w={w:?}");
+            assert!(is_fail && (w[0] > 0 || w[3] > 0) && w[7] == 0, "'{bad}' must classify as failure, got w={w:?}");
         }
         let (w_ok, is_fail_ok) = d3.score_line("test result: ok. 12 passed; 0 failed");
         assert!(!is_fail_ok && w_ok[0] == 0 && w_ok[7] > 0);
-        // Blank-line continuity preserves multi-paragraph tracebacks & range filter skips head/tail overlaps:
         let mut d4 = DiagBasis::default();
         d4.push_bytes(b"Traceback (most recent call last):\n\n  File \"app.py\", line 9, in run\nAssertionError: mismatch\n");
         d4.finish();

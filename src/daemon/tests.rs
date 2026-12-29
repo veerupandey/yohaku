@@ -633,6 +633,22 @@ fn proactive_telegram_wake_refuses_deleted_profile_with_zero_llm_calls() {
 }
 
 #[test]
+fn daemon_sets_daemon_active_prompt_flag() {
+    let dir = TempDir::new("yh-daemon-flag");
+    let seen_sys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ss = seen_sys.clone();
+    let url = spawn_mock_http(move |_, req| {
+        ss.lock().unwrap().push(req["messages"][0]["content"].as_str().unwrap_or("").to_owned());
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": "DAEMON_OK"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}}))
+    });
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "mock"), AgentOptions::default(), "tok".into()));
+    let out = dispatch(Request::Say { session: "dm".into(), text: "hi".into(), images: vec![], parent_session: None, model: None, max_rounds: Some(1), fresh: false, workspace: None, detach: false, route: None, route_mode: None }, &shared).unwrap();
+    assert_eq!(out["reply"], "DAEMON_OK");
+    let sys = &seen_sys.lock().unwrap()[0];
+    assert!(sys.contains("yohaku react") && sys.contains("yohaku chat -s <w>"), "daemon mode must include host capabilities: {sys}");
+}
+
+#[test]
 fn daemon_recovers_legacy_rewind_journal_and_serializes_same_session() {
     let dir = TempDir::new("yh-rw-legacy");
     let p = SessionPaths::from_root(&dir, "rw");
