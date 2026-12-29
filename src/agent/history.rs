@@ -1,4 +1,4 @@
-use crate::{bash, epuc::{ProvenanceLedger, Taint}, memory, model::{self, Protocol}, secrets, session::{floor_char_boundary, now_ms, read_json, write_atomic, write_json, Meter, SessionPaths}};
+use crate::{bash, epuc::{ProvenanceLedger, Taint}, memory, model::{self, Protocol}, secrets, session::{now_ms, read_json, write_atomic, write_json, Meter, SessionPaths}};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}};
@@ -36,10 +36,18 @@ fn recover_call_receipt(paths: &SessionPaths, exec_scope: Option<&str>, call_id:
     let meta: Value = read_json(&dir.join("meta.json"))?;
     if meta["call_id"].as_str() != Some(call_id) || meta["turn_id"].as_str() != exec_scope { return None; }
     meta.get("completed_at_ms")?.as_u64()?;
-    let read_head = |name: &str| fs::read_to_string(dir.join(name)).ok().map(|s| {
-        if s.len() > 4096 { format!("{}... [see {}]", &s[..floor_char_boundary(&s, 4096)], dir.join(name).display()) } else { s }
-    }).unwrap_or_default();
-    let output = match (read_head("stdout"), read_head("stderr")) {
+    let read_head = |name: &str| {
+        use std::io::Read;
+        let path = dir.join(name);
+        let f = fs::File::open(&path).ok()?;
+        let mut buf = Vec::with_capacity(4097);
+        f.take(4097).read_to_end(&mut buf).ok()?;
+        let truncated = buf.len() > 4096;
+        if truncated { buf.truncate(4096); }
+        let s = String::from_utf8_lossy(&buf);
+        Some(if truncated { format!("{s}... [see {}]", path.display()) } else { s.into_owned() })
+    };
+    let output = match (read_head("stdout").unwrap_or_default(), read_head("stderr").unwrap_or_default()) {
         (o, e) if !o.is_empty() && !e.is_empty() => format!("{o}\n[stderr]\n{e}"),
         (_, e) if !e.is_empty() => format!("[stderr]\n{e}"),
         (o, _) => o,
@@ -192,7 +200,7 @@ pub(super) fn drain_observations(paths: &SessionPaths, turn_round: Option<(&str,
                 let srcs: Vec<&str> = entry["sources"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 format!("[Observed image(s): {}]", srcs.join(", "))
             });
-            out.push(json!({"role": "user", "content": note, "images": media}));
+            out.push(json!({"role": "user", "content": note, "images": media, "observation": true}));
         }
     }
     (out, consumed)

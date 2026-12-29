@@ -29,9 +29,9 @@ impl Event {
         Self { id, ts_ms, seq, origin, source: clean_source(&source.into()), text: text.into(), files, workspace: None }
     }
 
-    pub fn new_scheduled(job_id: &str, occurrence_unix_s: u64, text: String, workspace: Option<String>) -> Self {
+    pub fn new_scheduled(job_id: &str, generation: u64, occurrence_unix_s: u64, text: String, workspace: Option<String>) -> Self {
         let (ts_ms, seq) = (now_ms(), EVENT_SEQ.fetch_add(1, Ordering::Relaxed));
-        let id = format!("sched-{}-{:016x}-{occurrence_unix_s}", sanitize_session_id(&job_id[..floor_char_boundary(job_id, 32)]), crate::memory::fnv1a_64(job_id.as_bytes()));
+        let id = format!("sched-{}-{:016x}-g{generation}-{occurrence_unix_s}", sanitize_session_id(&job_id[..floor_char_boundary(job_id, 32)]), crate::memory::fnv1a_64(job_id.as_bytes()));
         Self { id, ts_ms, seq, origin: Origin::Internal, source: clean_source(&format!("schedule:{job_id}")), text, files: Vec::new(), workspace }
     }
 
@@ -124,10 +124,12 @@ mod tests {
         for (p, _) in pending { ack(&p).unwrap(); }
         assert!(drain_pending(&dir, "work").is_empty());
 
-        // Distinct schedule IDs sanitizing to the same prefix must not collide on disk.
-        let s1 = Event::new_scheduled("report.a", 1700000000, "a".into(), None);
-        let s2 = Event::new_scheduled("report_a", 1700000000, "b".into(), None);
+        // Distinct schedule IDs sanitizing to the same prefix & distinct generations must not collide on disk.
+        let s1 = Event::new_scheduled("report.a", 1, 1700000000, "a".into(), None);
+        let s2 = Event::new_scheduled("report_a", 1, 1700000000, "b".into(), None);
+        let s3 = Event::new_scheduled("report.a", 2, 1700000000, "c".into(), None);
         assert_ne!(enqueue(&dir, "work", &s1).unwrap(), enqueue(&dir, "work", &s2).unwrap());
+        assert_ne!(s1.id, s3.id);
         record_adopted(&dir, "work", std::slice::from_ref(&s1.id)).unwrap();
         assert!(adopted_ids(&dir, "work").contains(&s1.id));
     }

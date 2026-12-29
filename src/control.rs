@@ -716,14 +716,44 @@ pub fn is_valid_cut_boundary(history: &[Value], cut: usize) -> bool {
 
 // ---- Persisted Provider Credit/Quota Health Circuit Breaker ----
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ProviderCooldown { pub reason: String, pub until_ms: u64, pub fails: u32 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProviderCooldown {
+    pub reason: String, pub until_ms: u64,
+    #[serde(default)] pub fails: u32,
+    #[serde(default)] pub gen: u64,
+    #[serde(default)] pub probe_lease_until_ms: u64,
+}
 
 fn provider_health_path(state_dir: &Path) -> PathBuf { state_dir.join("provider-health.json") }
+fn provider_health_seq_path(state_dir: &Path) -> PathBuf { state_dir.join(".provider-health.seq") }
 pub fn profile_base_name(spec: &str) -> &str { spec.trim().split([':', '@']).next().unwrap_or("").trim() }
 
+fn load_raw_health_strict(state_dir: &Path) -> Result<BTreeMap<String, ProviderCooldown>> {
+    let p = provider_health_path(state_dir);
+    match fs::read_to_string(&p) {
+        Ok(raw) => serde_json::from_str(&raw).with_context(|| format!("corrupt {}", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
+    }
+}
+
 fn load_raw_health(state_dir: &Path) -> BTreeMap<String, ProviderCooldown> {
-    read_json(&provider_health_path(state_dir)).unwrap_or_default()
+    load_raw_health_strict(state_dir).unwrap_or_default()
+}
+
+fn read_health_seq_strict(state_dir: &Path) -> Result<u64> {
+    let p = provider_health_seq_path(state_dir);
+    match fs::read_to_string(&p) {
+        Ok(s) => s.trim().parse::<u64>().with_context(|| format!("corrupt {}", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
+    }
+}
+
+fn next_health_gen(state_dir: &Path, map: &BTreeMap<String, ProviderCooldown>) -> Result<u64> {
+    let next = map.values().map(|c| c.gen).max().unwrap_or(0).max(read_health_seq_strict(state_dir)?).saturating_add(1);
+    crate::session::write_atomic(&provider_health_seq_path(state_dir), next.to_string().as_bytes(), true)?;
+    Ok(next)
 }
 
 pub fn load_provider_health(state_dir: &Path) -> BTreeMap<String, ProviderCooldown> {
@@ -746,6 +776,10 @@ pub fn spec_cooldown_until(health: &BTreeMap<String, ProviderCooldown>, spec: &s
 pub fn format_health_key(key: &str) -> &str { key.strip_prefix("profile:").or_else(|| key.strip_prefix("spec:")).unwrap_or(key) }
 
 pub fn record_provider_failure(state_dir: &Path, spec: &str, err: &ModelApiError) -> Option<(String, u64)> {
+    record_provider_failure_fenced(state_dir, spec, err, None)
+}
+
+pub fn record_provider_failure_fenced(state_dir: &Path, spec: &str, err: &ModelApiError, admission_gen: Option<u64>) -> Option<(String, u64)> {
     if !err.is_failover_eligible() { return None; }
     let trim = spec.trim();
     let base = profile_base_name(trim);
@@ -763,41 +797,77 @@ pub fn record_provider_failure(state_dir: &Path, spec: &str, err: &ModelApiError
         return Some((reason.into(), base_s)); // Never mutate unlocked; caller still fails over in-RAM!
     };
     let now = now_ms();
-    let mut map = load_raw_health(state_dir);
-    // Keep recently-expired entries for 10m so consecutive failures escalate properly, pruning older ones.
-    map.retain(|_, v| v.until_ms.saturating_add(600_000) > now);
-    let fails = map.get(&key).map_or(0, |c| c.fails).saturating_add(1);
+    let Ok(mut map) = load_raw_health_strict(state_dir) else { return Some((reason.into(), base_s)); };
+    // Keep recently-expired entries for 10m (and any live probe lease!) so escalation and lease fencing stay intact.
+    map.retain(|_, v| v.until_ms.saturating_add(600_000) > now || v.probe_lease_until_ms > now);
+    if let Some(g) = admission_gen {
+        for k in [format!("profile:{base}"), format!("spec:{trim}")] {
+            if let Some(c) = map.get_mut(&k) { if c.gen <= g { c.probe_lease_until_ms = 0; } }
+        }
+    }
+    let prev = map.get(&key);
+    let fails = prev.map_or(0, |c| c.fails).saturating_add(1);
+    let keep_lease = prev.filter(|c| c.probe_lease_until_ms > now).map_or(0, |c| c.probe_lease_until_ms);
+    let Ok(gen) = next_health_gen(state_dir, &map) else { return Some((reason.into(), base_s)); };
     let cool_s = if reason == "quota_exhausted" { (base_s.saturating_mul(1u64 << (fails.saturating_sub(1).min(2)))).min(21_600) }
         else if reason == "auth_error" { base_s }
         else { err.retry_after_s.unwrap_or_else(|| base_s.saturating_mul(1u64 << (fails.saturating_sub(1).min(3)))).clamp(15, 3_600) };
-    map.insert(key, ProviderCooldown { reason: reason.into(), until_ms: now.saturating_add(cool_s * 1000), fails });
+    map.insert(key, ProviderCooldown { reason: reason.into(), until_ms: now.saturating_add(cool_s * 1000), fails, gen, probe_lease_until_ms: keep_lease });
     let _ = write_json_durable(&provider_health_path(state_dir), &map, true);
     Some((reason.into(), cool_s))
 }
 
-pub fn record_provider_success(state_dir: &Path, spec: &str) {
+/// Atomically inspects/reserves a single half-open probe lease under `.provider-health.lock`.
+/// Fails closed (`None`) on active probe lease (even past cooldown expiry), lock contention, or corrupt/unwritable state.
+pub fn try_admit_provider(state_dir: &Path, spec: &str, lease_ms: u64) -> Option<u64> {
+    let trim = spec.trim();
+    let keys = [format!("profile:{}", profile_base_name(trim)), format!("spec:{trim}")];
+    let Ok(_g) = acquire_lock_file(&state_dir.join(".provider-health.lock"), 1_000, "provider-health lock busy") else { return None; };
+    let now = now_ms();
+    let mut map = load_raw_health_strict(state_dir).ok()?;
+    let cur_seq = read_health_seq_strict(state_dir).ok()?;
+    if keys.iter().any(|k| map.get(k).is_some_and(|c| c.probe_lease_until_ms > now)) { return None; }
+    let active_keys: Vec<String> = keys.into_iter().filter(|k| map.get(k).is_some_and(|c| c.until_ms > now)).collect();
+    if active_keys.is_empty() {
+        return Some(map.values().map(|c| c.gen).max().unwrap_or(0).max(cur_seq));
+    }
+    let next_gen = next_health_gen(state_dir, &map).ok()?;
+    for k in &active_keys {
+        if let Some(c) = map.get_mut(k) {
+            c.gen = next_gen;
+            c.probe_lease_until_ms = now.saturating_add(lease_ms.clamp(5_000, 60_000));
+        }
+    }
+    write_json_durable(&provider_health_path(state_dir), &map, true).ok()?;
+    Some(next_gen)
+}
+
+pub fn record_provider_success(state_dir: &Path, spec: &str, admission_gen: Option<u64>) {
+    let Some(g) = admission_gen else { return; };
     let p = provider_health_path(state_dir);
     if !p.exists() { return; }
     let trim = spec.trim();
     let (pkey, skey) = (format!("profile:{}", profile_base_name(trim)), format!("spec:{trim}"));
-    let pre = load_raw_health(state_dir);
-    if !pre.contains_key(&pkey) && !pre.contains_key(&skey) { return; }
     let Ok(_g) = acquire_lock_file(&state_dir.join(".provider-health.lock"), 1_000, "provider-health lock busy") else { return; };
-    let mut map = load_raw_health(state_dir);
-    if map.remove(&pkey).is_some() | map.remove(&skey).is_some() {
-        let _ = write_json_durable(&p, &map, true);
-    }
+    let Ok(mut map) = load_raw_health_strict(state_dir) else { return; };
+    let mut changed = false;
+    for k in [&pkey, &skey] { if map.get(k).is_some_and(|c| c.gen <= g) { map.remove(k); changed = true; } }
+    if changed { let _ = write_json_durable(&p, &map, true); }
 }
 
 pub fn clear_provider_health(state_dir: &Path, target: Option<&str>) -> Result<usize> {
-    let p = provider_health_path(state_dir);
-    if !p.exists() { return Ok(0); }
-    let _g = acquire_lock_file(&state_dir.join(".provider-health.lock"), 1_000, "provider-health lock busy")?;
-    let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
     let target_clean = target.map(str::trim).filter(|s| !s.is_empty());
+    let p = provider_health_path(state_dir);
+    let seq_p = provider_health_seq_path(state_dir);
+    if !p.exists() && (target_clean.is_some() || read_health_seq_strict(state_dir).is_ok()) { return Ok(0); }
+    let _g = acquire_lock_file(&state_dir.join(".provider-health.lock"), 1_000, "provider-health lock busy")?;
+    let mut repaired_seq = 0usize;
+    if target_clean.is_none() && read_health_seq_strict(state_dir).is_err() && fs::remove_file(&seq_p).is_ok() { sync_parent_dir(&seq_p)?; repaired_seq = 1; }
+    if !p.exists() { return Ok(repaired_seq); }
+    let raw = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
     let mut map: BTreeMap<String, ProviderCooldown> = match serde_json::from_str(&raw) {
         Ok(m) => m,
-        Err(_) if target_clean.is_none() => { fs::remove_file(&p)?; sync_parent_dir(&p)?; return Ok(1); }
+        Err(_) if target_clean.is_none() => { fs::remove_file(&p)?; sync_parent_dir(&p)?; return Ok(1 + repaired_seq); }
         Err(e) => bail!("corrupt provider-health.json ({e}); run `yohaku model health --reset` without a name to clear"),
     };
     let before = map.len();
@@ -809,7 +879,7 @@ pub fn clear_provider_health(state_dir: &Path, target: Option<&str>) -> Result<u
     if map.is_empty() {
         match fs::remove_file(&p) { Ok(()) => sync_parent_dir(&p)?, Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e.into()) }
     } else { write_json_durable(&p, &map, true)?; }
-    Ok(removed)
+    Ok(removed + repaired_seq)
 }
 
 // ---- Turn-Boundary Credit-Aware Multi-Pool Hysteresis Router ----
@@ -818,31 +888,38 @@ pub struct SelectedTurnRoute {
     pub provider: ProviderConfig, pub active_tier: Option<Tier>, pub active_spec: Option<String>,
     pub profile_key: Option<String>, pub failover_specs: Vec<(Tier, String)>,
     pub decision: Option<RouteDecision>, pub provider_epoch_suffix: Option<String>,
+    pub admission_gen: Option<u64>, pub unavailable_reason: Option<String>,
 }
 
 fn fresh_cache_ratio(slot: &TierCacheStats, profile_key: &str, now: u64) -> f64 {
     if slot.observed && slot.profile_key == profile_key && now.saturating_sub(slot.last_ms) <= CACHE_TTL_MS { slot.ratio } else { 0.0 }
 }
 
-/// Returns `(spec, cfg, cooled_until_ms)` where `None` = healthy, `Some(until)` = earliest-expiring cooled candidate.
+/// Returns `(spec, cfg, cooled_until_ms)` where `None` = healthy, `Some(until)` = earliest-expiring unleased cooled candidate.
 fn pick_pool_candidate(pool: &[String], providers_dir: &Path, health: &BTreeMap<String, ProviderCooldown>, now: u64) -> Option<(String, ProviderConfig, Option<u64>)> {
-    let mut best_cooled: Option<(u64, String, ProviderConfig)> = None;
+    let mut best_unleased: Option<(u64, String, ProviderConfig)> = None;
+    let mut best_leased: Option<(u64, String, ProviderConfig)> = None;
     for spec in pool {
         let Ok(cfg) = ProviderConfig::resolve_saved_profile_strict(spec, providers_dir, env_str) else { continue; };
         match spec_cooldown_until(health, spec, now) {
             None => return Some((spec.clone(), cfg, None)),
-            Some(until) if best_cooled.as_ref().is_none_or(|(u, _, _)| until < *u) => best_cooled = Some((until, spec.clone(), cfg)),
-            _ => {}
+            Some(until) => {
+                let trim = spec.trim();
+                let leased = [format!("profile:{}", profile_base_name(trim)), format!("spec:{trim}")].iter()
+                    .any(|k| health.get(k).is_some_and(|c| c.until_ms > now && c.probe_lease_until_ms > now));
+                let slot = if leased { &mut best_leased } else { &mut best_unleased };
+                if slot.as_ref().is_none_or(|(u, _, _)| until < *u) { *slot = Some((until, spec.clone(), cfg)); }
+            }
         }
     }
-    best_cooled.map(|(u, s, c)| (s, c, Some(u)))
+    best_unleased.or(best_leased).map(|(u, s, c)| (s, c, Some(u)))
 }
 
 pub fn select_turn_provider(
     base: &ProviderConfig, paths: &SessionPaths, providers_dir: &Path, explicit_model_override: Option<&str>,
     policy: &RoutePolicy, max_rounds: usize,
 ) -> SelectedTurnRoute {
-    let abstain = || SelectedTurnRoute { provider: base.clone(), active_tier: None, active_spec: None, profile_key: None, failover_specs: Vec::new(), decision: None, provider_epoch_suffix: None };
+    let abstain = || SelectedTurnRoute { provider: base.clone(), active_tier: None, active_spec: None, profile_key: None, failover_specs: Vec::new(), decision: None, provider_epoch_suffix: None, admission_gen: None, unavailable_reason: None };
     if explicit_model_override.is_some_and(|s| !s.trim().is_empty()) || !policy.is_active() { return abstain(); }
     let Ok(_lock) = acquire_session_lock(paths, 0) else { return abstain(); };
     let Ok(history) = paths.load_history() else { return abstain(); };
@@ -876,19 +953,37 @@ pub fn select_turn_provider(
         else if cur == Tier::Frontier && u < theta_down && can_switch { (Tier::Fast, format!("u={u:.2}<theta_down={theta_down:.2} (L={}k)", l_tok / 1000)) }
         else { (cur, format!("hold u={u:.2} band=[{theta_down:.2},{theta_up:.2}] dwell={eff_dwell}")) };
 
-    // Unified candidate comparison: prefer healthy desired tier -> healthy alternate tier -> globally earliest-expiring half-open probe!
-    let (pref, alt) = match desired_tier {
-        Tier::Frontier => (front_pick.map(|(s, c, u)| (Tier::Frontier, s, c, u)), fast_pick.map(|(s, c, u)| (Tier::Fast, s, c, u))),
-        Tier::Fast => (fast_pick.map(|(s, c, u)| (Tier::Fast, s, c, u)), front_pick.map(|(s, c, u)| (Tier::Frontier, s, c, u))),
+    // Unified candidate ranking (healthy desired -> healthy alternate -> earliest-expiring cooled) + atomic probe admission when Auto.
+    let (p_tier, primary_pool, s_tier, secondary_pool) = match desired_tier {
+        Tier::Fast => (Tier::Fast, &policy.fast_pool, Tier::Frontier, &policy.frontier_pool),
+        Tier::Frontier => (Tier::Frontier, &policy.frontier_pool, Tier::Fast, &policy.fast_pool),
     };
-    let (target, chosen_spec, chosen_cfg) = match (pref, alt) {
-        (Some((t, s, c, None)), _) => (t, s, c),
-        (Some(_), Some((at, aspec, acfg, None))) => { reason.push_str(" (preferred pool cooled -> fallback)"); (at, aspec, acfg) }
-        (Some((_, _, _, Some(pu))), Some((at, aspec, acfg, Some(au)))) if au < pu => { reason.push_str(" (earliest half-open probe)"); (at, aspec, acfg) }
-        (Some((pt, ps, pc, Some(_))), _) => { reason.push_str(" (half-open probe)"); (pt, ps, pc) }
-        (None, Some((at, aspec, acfg, _))) => (at, aspec, acfg),
-        (None, None) => return abstain(),
+    let (mut healthy, mut cooled, mut seen) = (Vec::new(), Vec::new(), std::collections::HashSet::new());
+    for (rank, (t, pool)) in [(0u8, (p_tier, primary_pool)), (1u8, (s_tier, secondary_pool))] {
+        for spec in pool {
+            if !seen.insert(spec.clone()) { continue; }
+            let Ok(cfg) = ProviderConfig::resolve_saved_profile_strict(spec, providers_dir, env_str) else { continue; };
+            match spec_cooldown_until(&health, spec, now) {
+                None => healthy.push((t, spec.clone(), cfg, false)),
+                Some(until) => cooled.push((until, rank, t, spec.clone(), cfg)),
+            }
+        }
+    }
+    cooled.sort_by_key(|(u, r, _, _, _)| (*u, *r));
+    let ranked = healthy.into_iter().chain(cooled.into_iter().map(|(_, _, t, s, c)| (t, s, c, true)));
+    let picked = if applied {
+        ranked.filter_map(|(t, s, c, pr)| try_admit_provider(&paths.root, &s, 30_000).map(|g| (t, s, c, pr, Some(g)))).next()
+    } else {
+        ranked.map(|(t, s, c, pr)| (t, s, c, pr, None)).next()
     };
+    let Some((target, chosen_spec, chosen_cfg, is_probe, admission_gen)) = picked else {
+        return SelectedTurnRoute {
+            unavailable_reason: applied.then(|| "all routed providers are cooled down with active probes in progress; retry shortly".into()),
+            ..abstain()
+        };
+    };
+    if is_probe { reason.push_str(if target != desired_tier { " (earliest half-open probe)" } else { " (half-open probe)" }); }
+    else if target != desired_tier { reason.push_str(" (preferred pool cooled -> fallback)"); }
 
     let dec = RouteDecision { from: cur, to: target, mode: policy.mode, difficulty: u, theta_up, theta_down, reason, applied };
     if applied {
@@ -922,9 +1017,9 @@ pub fn select_turn_provider(
                 failover_specs.push((t, s.clone()));
             }
         }
-        SelectedTurnRoute { provider: chosen_cfg, active_tier: Some(target), active_spec: Some(chosen_spec), profile_key: Some(pkey), failover_specs, decision: Some(dec), provider_epoch_suffix: Some(suffix) }
+        SelectedTurnRoute { provider: chosen_cfg, active_tier: Some(target), active_spec: Some(chosen_spec), profile_key: Some(pkey), failover_specs, decision: Some(dec), provider_epoch_suffix: Some(suffix), admission_gen, unavailable_reason: None }
     } else {
-        SelectedTurnRoute { provider: base.clone(), active_tier: None, active_spec: None, profile_key: None, failover_specs: Vec::new(), decision: Some(dec), provider_epoch_suffix: None }
+        SelectedTurnRoute { provider: base.clone(), active_tier: None, active_spec: None, profile_key: None, failover_specs: Vec::new(), decision: Some(dec), provider_epoch_suffix: None, admission_gen: None, unavailable_reason: None }
     }
 }
 
@@ -1454,10 +1549,43 @@ mod tests {
         let sel_probe = select_turn_provider(&base, &paths, &pdir, None, &pol, 20);
         assert_eq!(sel_probe.active_spec.as_deref(), Some("openai:gpt-6.3-astra"), "B5: must probe globally earliest-expiring spec");
 
-        // Targeted reset restores `cmd`; corrupt health file refuses targeted reset but allows full reset.
+        // Wave 2 probe lease & generation fence: `openai:gpt-6.3-astra` is now leased, so a concurrent caller skips it
+        // (picking the next unleased cooled spec `openai`), and a stale HTTP 200 cannot wipe a newer failure across scopes!
+        assert!(try_admit_provider(&paths.root, "openai:gpt-6.3-astra", 30_000).is_none(), "active probe lease must block stampede");
+        let sel_probe2 = select_turn_provider(&base, &paths, &pdir, None, &pol, 20);
+        assert_eq!(sel_probe2.active_spec.as_deref(), Some("openai"), "second concurrent caller must skip leased candidate");
+        // Cross-scope generation fence (P1 #4): spec gen < subsequent profile:openai 402 gen -> old success must NOT wipe profile failure!
+        let lease_gen = sel_probe.admission_gen.unwrap();
+        let _ = record_provider_failure(&paths.root, "openai:gpt-6.3-astra", &q402); // creates profile:openai with higher monotonic gen!
+        record_provider_success(&paths.root, "openai:gpt-6.3-astra", Some(lease_gen)); // stale success -> must NOT wipe!
+        assert!(spec_cooldown_until(&load_provider_health(&paths.root), "openai:gpt-6.3-astra", now_ms()).is_some());
+        assert!(load_provider_health(&paths.root).contains_key("profile:openai"), "newer profile failure must survive stale spec success");
+
+        // Targeted reset restores `cmd` (while frontier remains cooled, so router falls back to healthy `cmd`).
         assert!(clear_provider_health(&paths.root, Some("cmd")).unwrap() >= 1);
         assert_eq!(select_turn_provider(&base, &paths, &pdir, None, &pol, 20).active_spec.as_deref(), Some("cmd"));
+        let fresh_gen = try_admit_provider(&paths.root, "openai:gpt-6.3-astra", 30_000).unwrap();
+        // Regression: outstanding lease must still block admission even if cooldown timestamp already expired!
+        {
+            let mut m = load_raw_health_strict(&paths.root).unwrap();
+            if let Some(c) = m.get_mut("spec:openai:gpt-6.3-astra") { c.until_ms = 1; }
+            if let Some(c) = m.get_mut("profile:openai") { c.until_ms = 1; }
+            write_json_durable(&provider_health_path(&paths.root), &m, true).unwrap();
+        }
+        assert!(try_admit_provider(&paths.root, "openai:gpt-6.3-astra", 30_000).is_none(), "active lease must block even after cooldown expiry");
+        // Regression: delayed older failure must NOT clear another active probe's lease!
+        let _ = record_provider_failure_fenced(&paths.root, "openai:gpt-6.3-astra", &rl15, Some(1));
+        assert!(try_admit_provider(&paths.root, "openai:gpt-6.3-astra", 30_000).is_none(), "delayed failure must preserve live probe lease");
+        record_provider_success(&paths.root, "openai:gpt-6.3-astra", None); // None must NOT clear
+        assert!(!load_raw_health_strict(&paths.root).unwrap().is_empty());
+        // The delayed failure bumped gen > fresh_gen; verify own probe failure releases lease so a new probe can be admitted.
+        let cur_g = load_raw_health_strict(&paths.root).unwrap().values().map(|c| c.gen).max().unwrap_or(fresh_gen);
+        let _ = record_provider_failure_fenced(&paths.root, "openai:gpt-6.3-astra", &rl15, Some(cur_g));
+        let final_gen = try_admit_provider(&paths.root, "openai:gpt-6.3-astra", 30_000).unwrap();
+        record_provider_success(&paths.root, "openai:gpt-6.3-astra", Some(final_gen));
+        assert!(spec_cooldown_until(&load_provider_health(&paths.root), "openai:gpt-6.3-astra", now_ms()).is_none());
         fs::write(provider_health_path(&paths.root), "{corrupt").unwrap();
+        assert!(try_admit_provider(&paths.root, "cmd", 30_000).is_none(), "corrupt health file must fail closed on admission");
         assert!(clear_provider_health(&paths.root, Some("cmd")).is_err());
         assert_eq!(clear_provider_health(&paths.root, None).unwrap(), 1);
     }

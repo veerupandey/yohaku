@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0
+
+3-Wave mathematical & low-level runtime upgrade — single-pass all-phase streaming secret redaction, kernel-exact non-stalling pipe capture (`KCC-B1`), Monotonic Transactional Transcript Recovery (`MTR`), generation-fenced provider probe leases & schedules, target-fenced browser handoff, and Exit-Conditioned Streaming Diagnostic Matching (`EC-SDM+`) (`6,882` raw / `6,315` non-blank prod LOC, `128` tests, `0` new dependencies, `0` prompt words added).
+
+- **Wave 1 — Safety (`src/secrets.rs`, `src/bash.rs`, `src/memory.rs`, `src/agent/history.rs`, `src/handoff/`, `src/schedule.rs`, `src/events.rs`)**:
+  - Replaced multi-pass string redaction with a compact forward Aho–Corasick + all-phase streaming redactor (`RedactorStream`): catches Raw, URL, JSON, all 4 Base64 phases (including wrapped lines, `\r\n`, JSON `\n`, and ANSI CSI codes), and both Hex phases in O(holdback) memory (`active_end` incremental emission, stale-position eviction, exact Base64 padding consumption, atomic `resolve_with_redactor` cache snapshots, and binary-safe raw byte passthrough on disk).
+  - Made history redaction schema-aware (preserving `role`, `tool_call_id`, and `tool_calls[*].id`/`name`) and replaced blind `data:image/` skipping with full Base64 decode + MIME-matched magic-byte validation.
+  - Bounded crash receipt recovery reads with `Read::take(4097)` + lossy UTF-8 handling.
+  - Hardened browser handoff (`src/handoff/`): removed blind replay on mutating `dispatch_input()`, restored `init_session()` on same-target reconnect, enforced server-side `target_id` fencing (HTTP 409) and `X-Target-Id` frame tagging, serialized tab switches in the browser client with `ready()`/`dropFrame()` gesture invalidation, and surfaced HTTP 502/409 errors to the operator.
+  - Added cross-process `File::try_lock()` schedule locking (`schedules.lock`), persistent monotonic schedule generations (`.schedules.seq`), lock-fenced `commit_fired_job()` + `g{gen}` event IDs, and fail-closed corruption handling across mutations and CLI list/remove.
+- **Wave 2 — Reliability (`src/bash.rs`, `src/memory.rs`, `src/agent/mod.rs`, `src/control.rs`, `src/daemon/wake.rs`, `src/main.rs`)**:
+  - Implemented `KCC-B1` Unix pipe capture (`poll(pipe_fd, wake_fd)` + `ioctl(FIONREAD)` + bounded nonblocking fallback, Linux `pipe2(O_CLOEXEC)`, checked `setpgid`, bounded `DETACHED_DRAINERS <= 16`, deferred run-directory pruning after `save_history()`, and exact raw-source-byte accounting under the hard 32 KiB output cap).
+  - Implemented `MTR` context-overflow recovery: 8-class zero-crate token estimator, active owner prompt pinning (excluding `observation: true` and external events), deterministic minimax candidate ladder fixing parallel `8 × 24 KiB` aggregate overflow and `32,001 B` enlargement, valid JSON compact stubs, and transactional staging/rollback across failover, image stripping, and edited-history recovery.
+  - Implemented generation-fenced atomic provider probe admission (`try_admit_provider`, persistent monotonic `.provider-health.seq`, live-lease preservation across cooldown expiry and delayed concurrent failures, and fail-closed reads with `--reset` repair).
+- **Wave 3 — Diagnostics (`src/diag.rs`, `src/bash.rs`, `src/lib.rs`, `src/epuc.rs`)**:
+  - Added `EC-SDM+` (`src/diag.rs`): 1 KiB diagnostic blocks, 1 KiB L1-resident `[u32; 256]` packed 9-bit Gross-Substitutes DP, unpacked Max-Plus `stdout`/`stderr` subset convolution conditioned on exit status, explicit `first_failure` anchor, SWAR `path:line` detection, causal 4 KiB structural novelty sketch, per-line binary filtering, and UTF-8-safe grouped-digit failure counter parsing (`0 failed` vs `10 failed` / `1,000 failed`).
+
 ## 0.5.5
 
 Credit/quota-aware multi-pool routing with instant mid-turn failover, Epistemic Prefix-Ultrametric Control (EPUC), Conflict-Driven Trajectory Control (CDTC) with safe epistemic rewind, and image magic-byte hardening (`7,531` prod LOC, `127` tests, `0` new dependencies).

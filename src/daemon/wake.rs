@@ -69,9 +69,9 @@ impl Shared {
         ok
     }
 
-    pub fn enqueue_scheduled_event(self: &Arc<Self>, session: &str, job_id: &str, occurrence_unix_s: u64, text: String, workspace: Option<String>) -> Result<String> {
+    pub fn enqueue_scheduled_event(self: &Arc<Self>, session: &str, job_id: &str, generation: u64, occurrence_unix_s: u64, text: String, workspace: Option<String>) -> Result<String> {
         let sid = session::sanitize_session_id(session);
-        self.enqueue_event(&sid, &Event::new_scheduled(job_id, occurrence_unix_s, text, workspace))?;
+        self.enqueue_event(&sid, &Event::new_scheduled(job_id, generation, occurrence_unix_s, text, workspace))?;
         Ok(sid)
     }
 
@@ -260,11 +260,13 @@ fn run_say_registered(shared: &Shared, paths: &SessionPaths, text: String, image
         provider = provider.resolve_override_in(m, &shared.providers_dir, session::env_str)?;
     } else if allow_steer && opts.route_policy.is_active() {
         let sel = crate::control::select_turn_provider(&provider, paths, &shared.providers_dir, None, &opts.route_policy, opts.max_rounds);
+        if let Some(reason) = sel.unavailable_reason { bail!("{reason}"); }
         provider = sel.provider;
         opts.active_tier = sel.active_tier;
         opts.active_spec = sel.active_spec;
         opts.profile_key = sel.profile_key;
         opts.failover_specs = sel.failover_specs;
+        opts.admission_gen = sel.admission_gen;
         opts.providers_dir = Some(shared.providers_dir.clone());
         opts.provider_epoch_suffix = sel.provider_epoch_suffix;
         if let Some(d) = sel.decision { shared.log_event(&paths.session_id, &format!("route {:?}->{:?} ({:?}: {})", d.from, d.to, d.mode, d.reason)); }

@@ -268,6 +268,23 @@ fn high_context_generic_400_triggers_archive_and_trim() {
     let out = run_turn(&model, &paths, &AgentOptions::default(), "next", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert_eq!(out.reply, "TRIMMED_OK");
     assert_eq!(out.meter.compactions, 1);
+
+    // Regression P1 #5: if trimmed MTR candidates are ALSO rejected, history.json must NOT be overwritten with the rejected candidate!
+    let dir2 = TempDir::new("yh-mtr-rb");
+    let p2 = SessionPaths::from_root(&dir2, "mtr-rb");
+    p2.ensure_dirs().unwrap();
+    p2.save_history(&[
+        json!({"role": "user", "content": "x".repeat(40_000)}),
+        json!({"role": "assistant", "content": "y".repeat(40_000)}),
+    ]).unwrap();
+    let url_fail = spawn_mock_http(|_, _| {
+        (400, json!({"error": {"message": "context_length_exceeded: still too long", "code": "context_length_exceeded"}}))
+    });
+    let m2 = ModelClient::new(mock_provider(url_fail, "test-model")).unwrap();
+    assert!(run_turn(&m2, &p2, &AgentOptions::default(), "final_req", &[], &Arc::new(AtomicBool::new(false)), |_| {}).is_err());
+    let disk_hist = p2.load_history().unwrap();
+    assert_eq!(disk_hist.len(), 3, "rejected MTR trim must not overwrite history.json on disk");
+    assert_eq!(disk_hist[0]["content"].as_str().unwrap().len(), 40_000);
 }
 
 #[test]

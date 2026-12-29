@@ -1,13 +1,18 @@
-use crate::{chrome_cdp::ChromeEndpoints, secrets, session::{ceil_char_boundary, env_parse, env_str, floor_char_boundary, now_ms, sanitize_session_id, write_json, SessionPaths}};
+use crate::{chrome_cdp::ChromeEndpoints, diag, secrets, session::{ceil_char_boundary, env_parse, env_str, floor_char_boundary, now_ms, sanitize_session_id, write_json, SessionPaths}};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::json;
 use std::{collections::VecDeque, fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, thread, time::{Duration, Instant, UNIX_EPOCH}};
 
 #[cfg(unix)]
-use std::os::unix::process::CommandExt;
+use std::{os::unix::{io::{AsRawFd, FromRawFd, OwnedFd}, process::CommandExt}, sync::{atomic::AtomicUsize, Condvar}};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+
+#[cfg(unix)]
+static DETACHED_DRAINERS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(unix)]
+const MAX_DETACHED_DRAINERS: usize = 16;
 
 const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 const STREAM_PREVIEW_HALF: usize = 16 * 1024;
@@ -28,23 +33,18 @@ impl BashResult {
     fn cancelled(duration_ms: u64) -> Self { Self { exit_code: -1, timed_out: false, cancelled: true, duration_ms, output: String::new(), truncated_log: None, stdout_path: None, stderr_path: None, stdout_bytes: 0, stderr_bytes: 0, bg_process_alive: false } }
 }
 
-struct StreamSink {
-    file: Option<File>, file_written: usize, file_cap: usize, file_capped: bool, write_failed: bool, closed: bool,
+struct StreamOut {
+    file: Option<File>, file_written: usize, file_cap: usize, file_capped: bool, write_failed: bool,
     head: Vec<u8>, tail: VecDeque<u8>, total_bytes: usize,
-    pending: Vec<u8>, needles: Arc<Vec<String>>, overlap: usize,
+    diag: diag::DiagBasis,
 }
 
-impl StreamSink {
-    fn new(path: &Path, needles: Arc<Vec<String>>, file_cap: usize) -> Self {
-        let (file, write_failed) = match open_private_file(path) { Ok(f) => (Some(f), false), Err(_) => (None, true) };
-        let overlap = needles.iter().map(String::len).max().unwrap_or(0).saturating_sub(1);
-        Self { file, file_written: 0, file_cap, file_capped: false, write_failed, closed: false, head: Vec::new(), tail: VecDeque::new(), total_bytes: 0, pending: Vec::new(), needles, overlap }
-    }
-
+impl StreamOut {
     fn emit(&mut self, bytes: &[u8]) {
         if bytes.is_empty() { return; }
         self.total_bytes += bytes.len();
-        if let Some(f) = &mut self.file {
+        self.diag.push_bytes(bytes);
+        if let Some(f) = self.file.as_mut() {
             if self.file_written < self.file_cap {
                 let take = (self.file_cap - self.file_written).min(bytes.len());
                 if f.write_all(&bytes[..take]).is_ok() { self.file_written += take; } else { self.write_failed = true; }
@@ -60,56 +60,99 @@ impl StreamSink {
             self.tail.extend(bytes);
         }
     }
+}
+
+struct StreamSink { out: StreamOut, closed: bool, redactor: secrets::RedactorStream }
+
+impl StreamSink {
+    fn new(path: &Path, redactor: Arc<secrets::Redactor>, file_cap: usize) -> Self {
+        let (file, write_failed) = match open_private_file(path) { Ok(f) => (Some(f), false), Err(_) => (None, true) };
+        Self { out: StreamOut { file, file_written: 0, file_cap, file_capped: false, write_failed, head: Vec::new(), tail: VecDeque::new(), total_bytes: 0, diag: diag::DiagBasis::default() }, closed: false, redactor: secrets::RedactorStream::new(redactor) }
+    }
 
     fn push(&mut self, chunk: &[u8]) {
         if self.closed { return; }
-        if self.needles.is_empty() { self.emit(chunk); return; }
-        self.pending.extend_from_slice(chunk);
-        let valid_end = trailing_incomplete_utf8_start(&self.pending);
-        if valid_end <= self.overlap { return; }
-        let (trailing, raw) = (self.pending.split_off(valid_end), std::mem::take(&mut self.pending));
-        let text = String::from_utf8_lossy(&raw);
-        let redacted = secrets::redact_cow(&text, &self.needles);
-        let keep_from = floor_char_boundary(&redacted, redacted.len().saturating_sub(self.overlap));
-        self.emit(&redacted.as_bytes()[..keep_from]);
-        self.pending = [&redacted.as_bytes()[keep_from..], &trailing].concat();
+        let out = &mut self.out;
+        self.redactor.push(chunk, &mut |b| out.emit(b));
     }
 
     fn finish(&mut self) {
         if self.closed { return; }
-        if !self.pending.is_empty() {
-            let raw = std::mem::take(&mut self.pending);
-            self.emit(secrets::redact_cow(&String::from_utf8_lossy(&raw), &self.needles).as_bytes());
-        }
-        if let Some(mut f) = self.file.take() { let _ = f.flush(); }
+        let out = &mut self.out;
+        self.redactor.finish(&mut |b| out.emit(b));
+        self.out.diag.finish();
+        if let Some(mut f) = self.out.file.take() { let _ = f.flush(); }
         self.closed = true;
     }
 
-    fn preview(&self, path: &Path) -> String {
-        if self.total_bytes == 0 { return String::new(); }
-        if self.total_bytes <= STREAM_PREVIEW_HALF { return String::from_utf8_lossy(&self.head).into_owned(); }
-        let tail: Vec<u8> = self.tail.iter().copied().collect();
-        let cap = self.head.len() + tail.len();
-        if self.total_bytes <= cap {
-            return String::from_utf8_lossy(&[self.head.as_slice(), &tail[cap - self.total_bytes..]].concat()).into_owned();
-        }
-        let note = if self.write_failed { "log file write failed".into() }
-            else if self.file_capped { format!("first {} bytes saved at {}", self.file_written, path.display()) }
+    fn preview_bounded(&self, path: &Path, max_bytes: usize) -> (String, bool) {
+        let o = &self.out;
+        if o.total_bytes == 0 || max_bytes == 0 { return (String::new(), o.total_bytes > 0); }
+        let note = if o.write_failed { "log file write failed".into() }
+            else if o.file_capped { format!("first {} bytes saved at {}", o.file_written, path.display()) }
             else { format!("saved at {}", path.display()) };
-        format!("{}\n\n... [truncated {} bytes; {note}] ...\n\n{}", String::from_utf8_lossy(&self.head), self.total_bytes - cap, String::from_utf8_lossy(&tail))
+        if o.total_bytes <= STREAM_PREVIEW_HALF {
+            let s = String::from_utf8_lossy(&o.head);
+            if s.len() <= max_bytes { return (s.into_owned(), false); }
+            return (format_raw_head_tail_bounded(&o.head, &o.head, o.total_bytes, max_bytes, &note), true);
+        }
+        let tail: Vec<u8> = o.tail.iter().copied().collect();
+        let cap = o.head.len() + tail.len();
+        if o.total_bytes <= cap {
+            let full = [o.head.as_slice(), &tail[cap - o.total_bytes..]].concat();
+            let s = String::from_utf8_lossy(&full);
+            if s.len() <= max_bytes { return (s.into_owned(), false); }
+            return (format_raw_head_tail_bounded(&full, &full, o.total_bytes, max_bytes, &note), true);
+        }
+        (format_raw_head_tail_bounded(&o.head, &tail, o.total_bytes, max_bytes, &note), true)
     }
 }
 
-fn trailing_incomplete_utf8_start(buf: &[u8]) -> usize {
-    let len = buf.len();
-    for back in 1..=len.min(3) {
-        let b = buf[len - back];
-        if (b & 0xC0) != 0x80 {
-            let expected = if b < 0x80 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 };
-            return if back < expected { len - back } else { len };
+fn take_lossy_prefix(raw: &[u8], max_utf8: usize) -> (String, usize) {
+    let (mut out, mut src) = (String::new(), 0usize);
+    for ch in raw.utf8_chunks() {
+        let take = floor_char_boundary(ch.valid(), max_utf8.saturating_sub(out.len()));
+        out.push_str(&ch.valid()[..take]); src += take;
+        if take < ch.valid().len() { break; }
+        if !ch.invalid().is_empty() { if out.len() + 3 > max_utf8 { break; } out.push('\u{FFFD}'); src += ch.invalid().len(); }
+    }
+    (out, src)
+}
+
+fn take_lossy_suffix(raw: &[u8], max_utf8: usize) -> (String, usize) {
+    let mut toks = Vec::new();
+    for ch in raw.utf8_chunks() {
+        if !ch.valid().is_empty() { toks.push(Ok(ch.valid())); }
+        if !ch.invalid().is_empty() { toks.push(Err(ch.invalid().len())); }
+    }
+    let (mut kept, mut used, mut src) = (Vec::new(), 0usize, 0usize);
+    for tok in toks.into_iter().rev() {
+        let rem = max_utf8.saturating_sub(used);
+        match tok {
+            Ok(v) if v.len() <= rem => { kept.push(v); used += v.len(); src += v.len(); }
+            Ok(v) => { let s = &v[ceil_char_boundary(v, v.len().saturating_sub(rem))..]; kept.push(s); src += s.len(); break; }
+            Err(n) if 3 <= rem => { kept.push("\u{FFFD}"); used += 3; src += n; }
+            Err(_) => break,
         }
     }
-    len
+    kept.reverse();
+    (kept.concat(), src)
+}
+
+fn format_raw_head_tail_bounded(head_raw: &[u8], tail_raw: &[u8], total_bytes: usize, max_bytes: usize, note: &str) -> String {
+    let probe = format!("\n\n... [truncated {total_bytes} bytes; {note}] ...\n\n");
+    let avail = max_bytes.saturating_sub(probe.len());
+    if avail < 32 { return take_lossy_prefix(head_raw, max_bytes).0; }
+    let (h, sh) = take_lossy_prefix(head_raw, avail / 2);
+    let (t, st) = take_lossy_suffix(tail_raw, avail - avail / 2);
+    let omitted = total_bytes.saturating_sub(sh.saturating_add(st));
+    let out = format!("{h}\n\n... [truncated {omitted} bytes; {note}] ...\n\n{t}");
+    if out.len() <= max_bytes { out } else { out[..floor_char_boundary(&out, max_bytes)].to_owned() }
+}
+
+fn clamp_utf8_head_tail(s: &str, max_bytes: usize, orig_total: usize, note: &str) -> String {
+    if s.len() <= max_bytes { return s.to_owned(); }
+    format_raw_head_tail_bounded(s.as_bytes(), s.as_bytes(), orig_total.max(s.len()), max_bytes, note)
 }
 
 fn open_private_file(path: &Path) -> Result<File> {
@@ -128,14 +171,21 @@ pub fn run_dir_for_turn(paths: &SessionPaths, turn_id: Option<&str>, call_id: &s
 }
 
 pub fn run(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, command: &str, timeout_s: u64, cancelled: &Arc<AtomicBool>) -> Result<BashResult> {
-    run_call(paths, chrome, &format!("run-{}-{}", now_ms(), &uuid::Uuid::new_v4().simple().to_string()[..8]), command, timeout_s, cancelled)
+    run_call_inner(paths, chrome, None, &format!("run-{}-{}", now_ms(), &uuid::Uuid::new_v4().simple().to_string()[..8]), command, timeout_s, cancelled, true)
 }
 
 pub fn run_call(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, call_id: &str, command: &str, timeout_s: u64, cancelled: &Arc<AtomicBool>) -> Result<BashResult> {
-    run_call_in_turn(paths, chrome, None, call_id, command, timeout_s, cancelled)
+    run_call_inner(paths, chrome, None, call_id, command, timeout_s, cancelled, true)
 }
 
 pub fn run_call_in_turn(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, turn_id: Option<&str>, call_id: &str, command: &str, timeout_s: u64, cancelled: &Arc<AtomicBool>) -> Result<BashResult> {
+    run_call_inner(paths, chrome, turn_id, call_id, command, timeout_s, cancelled, false)
+}
+
+pub fn prune_old_runs_in(runs_dir: &Path) { prune_old_runs(runs_dir, env_parse("YOHAKU_MAX_RUN_DIRS", DEFAULT_MAX_RUN_DIRS)); }
+
+#[allow(clippy::too_many_arguments)]
+fn run_call_inner(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, turn_id: Option<&str>, call_id: &str, command: &str, timeout_s: u64, cancelled: &Arc<AtomicBool>, prune_now: bool) -> Result<BashResult> {
     if cancelled.load(Ordering::Relaxed) { return Ok(BashResult::cancelled(0)); }
     let (timeout, start) = (Duration::from_secs(timeout_s.clamp(1, 3600)), Instant::now());
     let run_dir = run_dir_for_turn(paths, turn_id, call_id);
@@ -155,7 +205,7 @@ pub fn run_call_in_turn(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, 
     let expose_keys = env_str("YOHAKU_EXPOSE_PROVIDER_KEYS").as_deref() == Some("1");
     for k in STRIPPED_PROVIDER_KEYS { if *k == "TELEGRAM_BOT_TOKEN" || !expose_keys { cmd.env_remove(k); } }
 
-    let resolved_secrets = secrets::resolve_all(&paths.root);
+    let (resolved_secrets, redactor) = secrets::resolve_with_redactor(&paths.root);
     for (k, v) in &resolved_secrets { cmd.env(secrets::env_var_name(k), v); }
     if let Some(ep) = chrome { cmd.env("YOHAKU_CHROME_CDP_URL", &ep.ws_url).env("YOHAKU_CHROME_HTTP_URL", &ep.http_url); }
     if let Some(bin_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
@@ -163,15 +213,20 @@ pub fn run_call_in_turn(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, 
         if !p.iter().any(|x| x == &bin_dir) { p.insert(0, bin_dir); if let Ok(j) = std::env::join_paths(p) { cmd.env("PATH", j); } }
     }
     #[cfg(unix)]
-    unsafe { cmd.pre_exec(|| { libc::setpgid(0, 0); Ok(()) }); }
+    unsafe { cmd.pre_exec(|| { if libc::setpgid(0, 0) != 0 { return Err(std::io::Error::last_os_error()); } Ok(()) }); }
     #[cfg(windows)]
     cmd.creation_flags(0x0000_0200);
 
-    let (file_cap, needles) = (env_parse("YOHAKU_MAX_RUN_LOG_BYTES", DEFAULT_MAX_RUN_LOG_BYTES), Arc::new(secrets::needles(&resolved_secrets)));
+    let file_cap = env_parse("YOHAKU_MAX_RUN_LOG_BYTES", DEFAULT_MAX_RUN_LOG_BYTES);
     if cancelled.load(Ordering::Relaxed) { return Ok(BashResult::cancelled(start.elapsed().as_millis() as u64)); }
+    #[cfg(unix)]
+    let (out_wake, err_wake) = (make_cloexec_pipe().context("create stdout wake pipe")?, make_cloexec_pipe().context("create stderr wake pipe")?);
     let mut child = cmd.spawn().context("spawn shell")?;
     let pid = child.id();
-    let (out_sink, err_sink) = (Arc::new(Mutex::new(StreamSink::new(&stdout_file, needles.clone(), file_cap))), Arc::new(Mutex::new(StreamSink::new(&stderr_file, needles, file_cap))));
+    let (out_sink, err_sink) = (Arc::new(Mutex::new(StreamSink::new(&stdout_file, redactor.clone(), file_cap))), Arc::new(Mutex::new(StreamSink::new(&stderr_file, redactor, file_cap))));
+    #[cfg(unix)]
+    let (out_r, err_r) = (spawn_reader(child.stdout.take(), out_wake, out_sink.clone()), spawn_reader(child.stderr.take(), err_wake, err_sink.clone()));
+    #[cfg(not(unix))]
     let (out_r, err_r) = (spawn_reader(child.stdout.take(), out_sink.clone()), spawn_reader(child.stderr.take(), err_sink.clone()));
     let (mut timed_out, mut was_cancelled) = (false, false);
     let exit_code = loop {
@@ -186,32 +241,52 @@ pub fn run_call_in_turn(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, 
     let bg_process_alive = !timed_out && !was_cancelled && unsafe { libc::kill(-(pid as i32), 0) == 0 };
     #[cfg(not(unix))]
     let bg_process_alive = false;
-    for h in [out_r, err_r].into_iter().flatten() { let t0 = Instant::now(); while !h.is_finished() && t0.elapsed() < Duration::from_millis(300) { thread::sleep(Duration::from_millis(2)); } }
+    for r in [out_r, err_r].into_iter().flatten() { r.complete_cut(); }
 
-    let (stdout_bytes, stdout_written, stdout_preview) = finalize_sink(&out_sink, &stdout_file);
-    let (stderr_bytes, stderr_written, stderr_preview) = finalize_sink(&err_sink, &stderr_file);
-    let combined = match (stdout_preview.is_empty(), stderr_preview.is_empty()) {
-        (false, false) => format!("{stdout_preview}\n[stderr]\n{stderr_preview}"), (false, true) => stdout_preview,
-        (true, false) => format!("[stderr]\n{stderr_preview}"), (true, true) => String::new(),
-    };
-    let truncated = stdout_bytes > MAX_OUTPUT_BYTES || stderr_bytes > MAX_OUTPUT_BYTES || combined.len() > MAX_OUTPUT_BYTES;
-    let output = if combined.len() > MAX_OUTPUT_BYTES {
-        let half = MAX_OUTPUT_BYTES / 2;
-        format!("{}\n\n... [truncated {} bytes; logs in {}] ...\n\n{}", &combined[..floor_char_boundary(&combined, half)], combined.len() - MAX_OUTPUT_BYTES, run_dir.display(), &combined[ceil_char_boundary(&combined, combined.len() - half)..])
-    } else { combined };
+    let (stdout_bytes, stdout_written, stderr_bytes, stderr_written, output, truncated) =
+        render_final_output(&out_sink, &stdout_file, &err_sink, &stderr_file, &run_dir, exit_code, timed_out, was_cancelled);
 
     let (stdout_path, stderr_path) = ((stdout_written > 0).then(|| stdout_file.display().to_string()), (stderr_written > 0).then(|| stderr_file.display().to_string()));
     let truncated_log = truncated.then(|| stdout_path.clone().or_else(|| stderr_path.clone()).unwrap_or_else(|| run_dir.display().to_string()));
     let duration_ms = start.elapsed().as_millis() as u64;
     let _ = write_json(&run_dir.join("meta.json"), &json!({"turn_id": turn_id, "call_id": call_id, "exit_code": exit_code, "timed_out": timed_out, "cancelled": was_cancelled, "duration_ms": duration_ms, "stdout_bytes": stdout_bytes, "stdout_persisted_bytes": stdout_written, "stderr_bytes": stderr_bytes, "stderr_persisted_bytes": stderr_written, "stdout_path": stdout_path, "stderr_path": stderr_path, "completed_at_ms": now_ms()}), true);
-    prune_old_runs(&paths.runs, env_parse("YOHAKU_MAX_RUN_DIRS", DEFAULT_MAX_RUN_DIRS));
+    if prune_now { prune_old_runs_in(&paths.runs); }
     Ok(BashResult { exit_code, timed_out, cancelled: was_cancelled, duration_ms, output, truncated_log, stdout_path: truncated.then_some(stdout_path).flatten(), stderr_path: truncated.then_some(stderr_path).flatten(), stdout_bytes, stderr_bytes, bg_process_alive })
 }
 
-fn finalize_sink(sink: &Mutex<StreamSink>, path: &Path) -> (usize, usize, String) {
-    let mut s = sink.lock().unwrap_or_else(|e| e.into_inner());
-    s.finish();
-    (s.total_bytes, s.file_written, s.preview(path))
+#[allow(clippy::too_many_arguments)]
+fn render_final_output(
+    out_sink: &Mutex<StreamSink>, stdout_file: &Path, err_sink: &Mutex<StreamSink>, stderr_file: &Path,
+    run_dir: &Path, exit_code: i32, timed_out: bool, cancelled: bool,
+) -> (usize, usize, usize, usize, String, bool) {
+    let mut os = out_sink.lock().unwrap_or_else(|e| e.into_inner());
+    let mut es = err_sink.lock().unwrap_or_else(|e| e.into_inner());
+    os.finish();
+    es.finish();
+    let (ob, ow, eb, ew) = (os.out.total_bytes, os.out.file_written, es.out.total_bytes, es.out.file_written);
+    let truncated = ob + eb > MAX_OUTPUT_BYTES;
+    if !truncated {
+        let (sp, st) = os.preview_bounded(stdout_file, MAX_OUTPUT_BYTES);
+        let (ep, et) = es.preview_bounded(stderr_file, MAX_OUTPUT_BYTES);
+        let combined = match (sp.is_empty(), ep.is_empty()) {
+            (false, false) => format!("{sp}\n[stderr]\n{ep}"), (false, true) => sp,
+            (true, false) => format!("[stderr]\n{ep}"), (true, true) => String::new(),
+        };
+        if !st && !et && combined.len() <= MAX_OUTPUT_BYTES { return (ob, ow, eb, ew, combined, false); }
+    }
+    // Single final 32 KiB combined budget: exit-conditioned EC-SDM+ diagnostic blocks + bounded stream head/tail.
+    let diag_section = diag::merge_diagnostics(&os.out.diag, &es.out.diag, exit_code, timed_out, cancelled, 12_288);
+    let rem = MAX_OUTPUT_BYTES.saturating_sub(diag_section.len() + 256);
+    let (out_cap, err_cap) = match (ob > 0, eb > 0) { (true, true) => (rem * 3 / 5, rem * 2 / 5), (true, false) => (rem, 0), (false, true) => (0, rem), _ => (0, 0) };
+    let mut parts = Vec::new();
+    if !diag_section.is_empty() { parts.push(format!("[diagnostics]\n{}", diag_section.trim_end())); }
+    if ob > 0 { parts.push(os.preview_bounded(stdout_file, out_cap.max(512)).0); }
+    if eb > 0 { parts.push(format!("[stderr]\n{}", es.preview_bounded(stderr_file, err_cap.max(512)).0)); }
+    let mut combined = parts.join("\n\n");
+    if combined.len() > MAX_OUTPUT_BYTES {
+        combined = clamp_utf8_head_tail(&combined, MAX_OUTPUT_BYTES, combined.len(), &format!("logs in {}", run_dir.display()));
+    }
+    (ob, ow, eb, ew, combined, true)
 }
 
 fn prune_old_runs(runs_dir: &Path, max_dirs: usize) {
@@ -222,11 +297,150 @@ fn prune_old_runs(runs_dir: &Path, max_dirs: usize) {
     for (_, p) in &dirs[..dirs.len() - max_dirs] { let _ = fs::remove_dir_all(p); }
 }
 
-fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>, sink: Arc<Mutex<StreamSink>>) -> Option<thread::JoinHandle<()>> {
-    pipe.map(|mut r| thread::spawn(move || {
+#[cfg(unix)]
+struct ReaderHandle { wake_w: Option<OwnedFd>, done: Arc<(Mutex<bool>, Condvar)>, handle: thread::JoinHandle<()> }
+
+#[cfg(unix)]
+impl ReaderHandle {
+    fn complete_cut(mut self) {
+        if let Some(w) = self.wake_w.take() {
+            let b = [1u8; 1];
+            let _ = unsafe { libc::write(w.as_raw_fd(), b.as_ptr().cast(), 1) };
+            drop(w);
+        }
+        let (mtx, cv) = &*self.done;
+        let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !*guard {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
+            let (g, res) = cv.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+            guard = g;
+            if res.timed_out() { break; }
+        }
+        drop(guard);
+        if self.handle.is_finished() { let _ = self.handle.join(); }
+    }
+}
+
+#[cfg(unix)]
+fn make_cloexec_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0i32; 2];
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 { return Err(std::io::Error::last_os_error()); }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 { return Err(std::io::Error::last_os_error()); }
+        for fd in fds {
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { libc::close(fds[0]); libc::close(fds[1]); }
+                return Err(err);
+            }
+        }
+    }
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+#[cfg(unix)]
+fn drain_nonblocking_bounded<R: Read + AsRawFd>(r: &mut R, sink: &Mutex<StreamSink>, chunk: &mut [u8]) {
+    let pfd = r.as_raw_fd();
+    let old = unsafe { libc::fcntl(pfd, libc::F_GETFL) };
+    if old < 0 || unsafe { libc::fcntl(pfd, libc::F_SETFL, old | libc::O_NONBLOCK) } != 0 { return; }
+    let mut drained = 0usize;
+    while drained < 256 * 1024 {
+        match r.read(chunk) {
+            Ok(0) => break,
+            Ok(n) => { sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]); drained += n; }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = unsafe { libc::fcntl(pfd, libc::F_SETFL, old) };
+}
+
+#[cfg(unix)]
+fn spawn_reader<R: Read + AsRawFd + Send + 'static>(pipe: Option<R>, wake: (OwnedFd, OwnedFd), sink: Arc<Mutex<StreamSink>>) -> Option<ReaderHandle> {
+    let (mut r, (wake_r, wake_w)) = (pipe?, wake);
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_bg = done.clone();
+    let handle = thread::spawn(move || {
+        let signal_done = || { *done_bg.0.lock().unwrap_or_else(|e| e.into_inner()) = true; done_bg.1.notify_all(); };
+        let ((pfd, wfd), mut chunk, mut cut) = ((r.as_raw_fd(), wake_r.as_raw_fd()), [0u8; 4096], false);
+        loop {
+            let mut pfds = [libc::pollfd { fd: pfd, events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: wfd, events: libc::POLLIN, revents: 0 }];
+            if unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) } < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                break;
+            }
+            if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                let mut avail: libc::c_int = 0;
+                let ioctl_ok = loop {
+                    if unsafe { libc::ioctl(pfd, libc::FIONREAD, &mut avail) } == 0 { break true; }
+                    if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted { break false; }
+                };
+                if ioctl_ok {
+                    let mut rem = avail.max(0) as usize;
+                    while rem > 0 {
+                        let want = rem.min(chunk.len());
+                        match r.read(&mut chunk[..want]) {
+                            Ok(0) => break,
+                            Ok(n) => { sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]); rem = rem.saturating_sub(n); }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                } else { drain_nonblocking_bounded(&mut r, &sink, &mut chunk); }
+                cut = true; signal_done(); break;
+            }
+            if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                match r.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        if !cut { signal_done(); return; }
+        if DETACHED_DRAINERS.fetch_add(1, Ordering::Relaxed) < MAX_DETACHED_DRAINERS {
+            struct DrainGuard;
+            impl Drop for DrainGuard { fn drop(&mut self) { DETACHED_DRAINERS.fetch_sub(1, Ordering::Relaxed); } }
+            let _g = DrainGuard;
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        } else { DETACHED_DRAINERS.fetch_sub(1, Ordering::Relaxed); }
+    });
+    Some(ReaderHandle { wake_w: Some(wake_w), done, handle })
+}
+
+#[cfg(not(unix))]
+struct ReaderHandle(thread::JoinHandle<()>);
+#[cfg(not(unix))]
+impl ReaderHandle {
+    fn complete_cut(self) {
+        let t0 = Instant::now();
+        while !self.0.is_finished() && t0.elapsed() < Duration::from_millis(300) { thread::sleep(Duration::from_millis(2)); }
+    }
+}
+#[cfg(not(unix))]
+fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>, sink: Arc<Mutex<StreamSink>>) -> Option<ReaderHandle> {
+    pipe.map(|mut r| ReaderHandle(thread::spawn(move || {
         let mut chunk = [0u8; 4096];
-        while let Ok(n) = r.read(&mut chunk) { if n == 0 { break; } sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]); }
-    }))
+        loop {
+            match r.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => sink.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    })))
 }
 
 fn build_shell_command(command: &str) -> Command {
@@ -294,10 +508,10 @@ mod tests {
         let disk_out = fs::read_to_string(run_dir_for(&paths, "call_sec_1").join("stdout")).unwrap();
         assert!(disk_out.contains("[REDACTED]") && !disk_out.contains("MyTopSecret#42"));
 
-        // Direct chunk-boundary redaction test: secret split across 2-byte reads
+        // Direct chunk-boundary redaction test: secret split across 3-byte reads
         let sink_path = dir.join("chunk.log");
-        let needles = Arc::new(vec!["SECRET_SPLIT_99".to_owned()]);
-        let mut sink = StreamSink::new(&sink_path, needles, 1024 * 1024);
+        let red = Arc::new(secrets::Redactor::from_needles(&["SECRET_SPLIT_99".to_owned()]));
+        let mut sink = StreamSink::new(&sink_path, red, 1024 * 1024);
         for b in b"prefix SECRET_SPLIT_99 suffix".chunks(3) { sink.push(b); }
         sink.finish();
         let saved = fs::read_to_string(&sink_path).unwrap();
@@ -322,5 +536,27 @@ mod tests {
         assert!(fs::read_to_string(r2.stdout_path.unwrap()).unwrap().contains(&"B".repeat(100)));
         assert!(run_dir_for(&paths, "c_alpha").join("meta.json").is_file());
         assert!(run_dir_for(&paths, "c_beta").join("meta.json").is_file());
+        assert!(r1.output.len() <= MAX_OUTPUT_BYTES && r2.output.len() <= MAX_OUTPUT_BYTES, "hard 32KiB output cap must hold");
+
+        // Regression P1 #2 & P2: invalid UTF-8 expansion never exceeds MAX_OUTPUT_BYTES and sets truncated=true
+        let bad_path = dir.join("bad_utf8.log");
+        let mut bad_sink = StreamSink::new(&bad_path, Arc::new(secrets::Redactor::from_needles(&[])), 1024 * 1024);
+        bad_sink.push(&vec![0xFFu8; 20_000]);
+        bad_sink.finish();
+        let (bp, bt) = bad_sink.preview_bounded(&bad_path, MAX_OUTPUT_BYTES);
+        assert!(bp.len() <= MAX_OUTPUT_BYTES && bt);
+        let omitted: usize = bp.split("[truncated ").nth(1).and_then(|s| s.split(" bytes").next()).unwrap().parse().unwrap();
+        assert!(omitted < 20_000 && omitted > 8_000, "omitted must report exact raw source bytes (~9,100), got {omitted}");
+
+        // Wave 2 KCC-B1 test (Unix): background child keeps stdout/stderr open, yet pre-exit output is captured in << 600ms!
+        #[cfg(unix)]
+        {
+            let t0 = Instant::now();
+            let res = run_call(&paths, None, "c_kcc", "printf 'KCC_PRE_EXIT_LINE\\n'; (sleep 2) &", 10, &flag).unwrap();
+            let elapsed = t0.elapsed();
+            assert_eq!(res.exit_code, 0);
+            assert!(res.output.contains("KCC_PRE_EXIT_LINE"), "must capture all pre-exit output");
+            assert!(elapsed < Duration::from_millis(450), "KCC-B1 should not stall 600ms waiting on bg pipes (took {:?})", elapsed);
+        }
     }
 }

@@ -198,26 +198,39 @@ fn serve_one_http(mut stream: TcpStream, tokens: &Mutex<HashMap<String, TokenEnt
         }
         ("browser", "GET", "") => { write_http(&mut stream, 200, "text/html; charset=utf-8", "", browser_page_html(token).as_bytes()); None }
         ("browser", "GET", "/frame") => {
-            if let Some((w, h, jpeg, alert)) = cdp.as_ref()?.lock().ok().and_then(|mut t| { let (w, h, j) = t.screenshot().ok()?; Some((w, h, j, t.active_alert().map(str::to_owned))) }) {
-                let mut hdr = format!("X-Viewport-W: {w}\r\nX-Viewport-H: {h}\r\n");
+            if let Some((w, h, jpeg, alert, tid)) = cdp.as_ref()?.lock().ok().and_then(|mut t| { let (w, h, j) = t.screenshot().ok()?; Some((w, h, j, t.active_alert().map(str::to_owned), t.target_id().to_owned())) }) {
+                let mut hdr = format!("X-Viewport-W: {w}\r\nX-Viewport-H: {h}\r\nX-Target-Id: {tid}\r\n");
                 if let Some(a) = alert { hdr.push_str(&format!("X-Alert: {a}\r\n")); }
                 write_http(&mut stream, 200, "image/jpeg", &hdr, &jpeg);
             } else { write_http(&mut stream, 500, "text/plain", "", b"CDP frame error"); }
             None
         }
-        ("browser", "GET", "/tabs") => { write_http(&mut stream, 200, "application/json", "", cdp.as_ref()?.lock().ok().and_then(|t| t.tabs_json().ok()).unwrap_or_else(|| json!({"active": "", "tabs": []})).to_string().as_bytes()); None }
+        ("browser", "GET", "/tabs") => {
+            match cdp.as_ref()?.lock().ok().and_then(|t| t.tabs_json().ok()) {
+                Some(v) => write_http(&mut stream, 200, "application/json", "", v.to_string().as_bytes()),
+                None => write_http(&mut stream, 502, "application/json", "", br#"{"ok":false,"error":"CDP tab enumeration failed"}"#),
+            }
+            None
+        }
         ("browser", "POST", "/tab") => {
             let ok = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["id"].as_str().map(str::to_owned)).and_then(|id| cdp.as_ref()?.lock().ok().map(|mut t| t.connect_tab(Some(&id)).is_ok())).unwrap_or(false);
             write_http(&mut stream, if ok { 200 } else { 500 }, "application/json", "", if ok { br#"{"ok":true}"# } else { br#"{"ok":false}"# }); None
         }
         ("browser", "POST", "/input") => {
             if !tokens.lock().unwrap().contains_key(token) { write_http(&mut stream, 404, "text/plain", "", b"Expired or handed back."); return None; }
-            let sel = serde_json::from_slice::<Value>(&body).ok().and_then(|ev| {
-                let mut t = cdp.as_ref()?.lock().ok()?;
-                tokens.lock().unwrap().contains_key(token).then(|| t.dispatch_input(&ev).ok().flatten()).flatten()
-            });
-            let resp = match sel { Some(s) => json!({"ok": true, "select": s}), None => json!({"ok": true}) };
-            write_http(&mut stream, 200, "application/json", "", resp.to_string().as_bytes()); None
+            let Ok(ev) = serde_json::from_slice::<Value>(&body) else { write_http(&mut stream, 400, "application/json", "", br#"{"ok":false,"error":"invalid input JSON"}"#); return None; };
+            let Ok(mut t) = cdp.as_ref()?.lock() else { write_http(&mut stream, 502, "application/json", "", br#"{"ok":false,"error":"CDP lock poisoned"}"#); return None; };
+            if !tokens.lock().unwrap().contains_key(token) { write_http(&mut stream, 404, "text/plain", "", b"Expired or handed back."); return None; }
+            if ev["target_id"].as_str().is_some_and(|w| !w.is_empty() && w != t.target_id()) {
+                write_http(&mut stream, 409, "application/json", "", json!({"ok": false, "error": "active tab changed; refresh tabs", "active_target_id": t.target_id()}).to_string().as_bytes());
+                return None;
+            }
+            match t.dispatch_input(&ev) {
+                Ok(Some(s)) => write_http(&mut stream, 200, "application/json", "", json!({"ok": true, "select": s}).to_string().as_bytes()),
+                Ok(None) => write_http(&mut stream, 200, "application/json", "", br#"{"ok":true}"#),
+                Err(err) => write_http(&mut stream, 502, "application/json", "", json!({"ok": false, "error": format!("{err:#}"), "delivery_uncertain": true}).to_string().as_bytes()),
+            }
+            None
         }
         ("browser", "POST", "/done") => {
             let Some(claimed) = tokens.lock().unwrap().remove(token) else { write_http(&mut stream, 404, "text/plain", "", b"Expired or already handed back."); return None; };
@@ -258,7 +271,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>)
 }
 
 fn write_http(stream: &mut TcpStream, status: u16, ct: &str, extra: &str, body: &[u8]) {
-    let reason = match status { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", _ => "Error" };
+    let reason = match status { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", 409 => "Conflict", _ => "Error" };
     let _ = stream.write_all(format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n{extra}Cache-Control: no-store\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();

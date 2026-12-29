@@ -24,27 +24,48 @@ impl CdpTab {
     pub(super) fn connect(http_base: &str, filter: Option<&str>) -> Result<Self> {
         let (base, pages) = (http_base.trim_end_matches('/'), Self::list_pages(http_base.trim_end_matches('/'))?);
         let q = filter.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
-        let page = q.as_deref().and_then(|f| pages.iter().find(|p| p["id"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(f)) || p["url"].as_str().is_some_and(|s| s.to_ascii_lowercase().contains(f)) || p["title"].as_str().is_some_and(|s| s.to_ascii_lowercase().contains(f))))
-            .or_else(|| pages.iter().find(|p| p["url"].as_str().is_some_and(|u| u.starts_with("http")))).or_else(|| pages.first()).context("no debuggable Chrome tab found")?;
+        let page = match q.as_deref() {
+            Some(f) => pages.iter().find(|p| p["id"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(f)) || p["url"].as_str().is_some_and(|s| s.to_ascii_lowercase().contains(f)) || p["title"].as_str().is_some_and(|s| s.to_ascii_lowercase().contains(f)))
+                .with_context(|| format!("requested Chrome tab '{f}' not found"))?,
+            None => pages.iter().find(|p| p["url"].as_str().is_some_and(|u| u.starts_with("http"))).or_else(|| pages.first()).context("no debuggable Chrome tab found")?,
+        };
         let target_id = page["id"].as_str().unwrap_or("").to_owned();
         if !target_id.is_empty() { let _ = http_fast().get(format!("{base}/json/activate/{target_id}")).send(); }
         let (mut ws, _) = connect(page["webSocketDebuggerUrl"].as_str().context("missing webSocketDebuggerUrl")?).context("connect CDP WebSocket")?;
         if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_mut() { let _ = s.set_read_timeout(Some(Duration::from_secs(4))); }
         let mut tab = Self { http_base: base.to_owned(), target_id, ws, seq: 0, last_alert: None };
-        let _ = tab.call("Page.bringToFront", &json!({}));
-        let _ = tab.call("Emulation.setFocusEmulationEnabled", &json!({"enabled": true}));
-        tab.call("Page.getLayoutMetrics", &json!({})).with_context(|| {
-            format!("CDP tab '{}' renderer is unresponsive (hung/blocked) — reopen its URL in a new tab and close the hung tab", tab.target_id)
-        })?;
-        let _ = tab.call("Page.enable", &json!({}));
-        let _ = tab.call("Page.addScriptToEvaluateOnNewDocument", &json!({"source": SELECT_GUARD_JS}));
-        let _ = tab.call("Runtime.evaluate", &json!({"expression": SELECT_GUARD_JS}));
+        tab.init_session()?;
         Ok(tab)
     }
 
+    fn init_session(&mut self) -> Result<()> {
+        let _ = self.call("Page.bringToFront", &json!({}));
+        let _ = self.call("Emulation.setFocusEmulationEnabled", &json!({"enabled": true}));
+        self.call("Page.getLayoutMetrics", &json!({})).with_context(|| {
+            format!("CDP tab '{}' renderer is unresponsive (hung/blocked) — reopen its URL in a new tab and close the hung tab", self.target_id)
+        })?;
+        let _ = self.call("Page.enable", &json!({}));
+        let _ = self.call("Page.addScriptToEvaluateOnNewDocument", &json!({"source": SELECT_GUARD_JS}));
+        let _ = self.call("Runtime.evaluate", &json!({"expression": SELECT_GUARD_JS}));
+        Ok(())
+    }
+
+    fn reconnect_same_target(&mut self) -> Result<()> {
+        let base = self.http_base.clone();
+        let tid = self.target_id.clone();
+        let pages = Self::list_pages(&base)?;
+        let page = pages.iter().find(|p| p["id"].as_str() == Some(tid.as_str()))
+            .with_context(|| format!("CDP tab '{tid}' is no longer open; select a tab explicitly before retrying"))?;
+        let (mut ws, _) = connect(page["webSocketDebuggerUrl"].as_str().context("missing webSocketDebuggerUrl")?).context("reconnect CDP WebSocket")?;
+        if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_mut() { let _ = s.set_read_timeout(Some(Duration::from_secs(4))); }
+        self.ws = ws;
+        self.init_session()?;
+        Ok(())
+    }
+    pub(super) fn target_id(&self) -> &str { &self.target_id }
     pub(super) fn connect_tab(&mut self, filter: Option<&str>) -> Result<()> { *self = Self::connect(&self.http_base, filter)?; Ok(()) }
     fn with_retry<T>(&mut self, f: impl Fn(&mut Self) -> Result<T>) -> Result<T> {
-        f(self).or_else(|_| { self.connect_tab(Some(&self.target_id.clone())).or_else(|_| self.connect_tab(None))?; f(self) })
+        f(self).or_else(|_| { self.reconnect_same_target()?; f(self) })
     }
 
     pub(super) fn tabs_json(&self) -> Result<Value> {
@@ -94,55 +115,60 @@ impl CdpTab {
         })
     }
 
-    fn hit_select(&mut self, x: f64, y: f64) -> Option<Value> {
-        if !x.is_finite() || !y.is_finite() { return None; }
+    fn hit_select(&mut self, x: f64, y: f64) -> Result<Option<Value>> {
+        if !x.is_finite() || !y.is_finite() { bail!("invalid pointer coordinates"); }
         let expr = format!(
             "((x,y)=>{{let d=document,el=null;for(let i=0;i<6;i++){{el=d.elementFromPoint(x,y);if(!el)return null;while(el.shadowRoot){{const n=el.shadowRoot.elementFromPoint(x,y);if(!n||n===el)break;el=n;}}if(el.tagName==='IFRAME'){{let cd=null;try{{cd=el.contentDocument;}}catch{{}}if(cd){{const r=el.getBoundingClientRect();x-=r.left;y-=r.top;d=cd;continue;}}}}break;}}const s=el&&el.closest?el.closest('select'):null;if(!s||s.disabled||s.multiple||s.size>1)return null;window.__yhSel=s;return {{selected:s.selectedIndex,options:Array.from(s.options).map((o,i)=>({{i,l:o.text.trim(),d:!!o.disabled}}))}};}})({x},{y})"
         );
-        let val = self.call("Runtime.evaluate", &json!({"expression": expr, "returnByValue": true})).ok()?;
-        let sel = val.pointer("/result/value")?.clone();
-        sel.get("options").and_then(Value::as_array).is_some().then_some(sel)
+        let val = self.call("Runtime.evaluate", &json!({"expression": expr, "returnByValue": true}))?;
+        if !val["exceptionDetails"].is_null() { bail!("CDP select hit-test exception: {}", val["exceptionDetails"]); }
+        let sel = val.pointer("/result/value").cloned().unwrap_or(Value::Null);
+        Ok(sel.get("options").and_then(Value::as_array).is_some().then_some(sel))
     }
 
     fn apply_select(&mut self, idx: i64) -> Result<()> {
         let expr = format!(
             "((i)=>{{const s=window.__yhSel;if(!s||i<0||i>=s.options.length||s.options[i].disabled)return false;const d=Object.getOwnPropertyDescriptor(s.ownerDocument.defaultView.HTMLSelectElement.prototype,'value');if(d&&d.set)d.set.call(s,s.options[i].value);s.selectedIndex=i;s.dispatchEvent(new Event('input',{{bubbles:true,composed:true}}));s.dispatchEvent(new Event('change',{{bubbles:true,composed:true}}));s.blur();return true;}})({idx})"
         );
-        let _ = self.call("Runtime.evaluate", &json!({"expression": expr, "returnByValue": true}))?;
+        let val = self.call("Runtime.evaluate", &json!({"expression": expr, "returnByValue": true}))?;
+        if !val["exceptionDetails"].is_null() { bail!("CDP select exception: {}", val["exceptionDetails"]); }
+        if val.pointer("/result/value").and_then(Value::as_bool) != Some(true) { bail!("select option {idx} could not be applied"); }
         Ok(())
     }
 
     pub(super) fn dispatch_input(&mut self, ev: &Value) -> Result<Option<Value>> {
-        self.with_retry(|s| {
-            let (x, y) = (ev["x"].as_f64().unwrap_or(0.0), ev["y"].as_f64().unwrap_or(0.0));
-            let m = |s: &mut Self, p: &Value| s.call("Input.dispatchMouseEvent", p).map(|_| ());
-            match ev["kind"].as_str() {
-                Some("click" | "down") => {
-                    if let Some(sel) = s.hit_select(x, y) { return Ok(Some(sel)); }
-                    m(s, &json!({"type": "mouseMoved", "x": x, "y": y, "buttons": 0}))?;
-                    m(s, &json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1}))?;
-                    if ev["kind"].as_str() == Some("click") { m(s, &json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1}))?; }
-                }
-                Some("select") => if let Some(idx) = ev["index"].as_i64() { s.apply_select(idx)?; },
-                Some("move") => m(s, &json!({"type": "mouseMoved", "x": x, "y": y, "buttons": ev["buttons"].as_i64().unwrap_or(0)}))?,
-                Some("up") => m(s, &json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1}))?,
-                Some("wheel") => m(s, &json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": ev["dx"].as_f64().unwrap_or(0.0), "deltaY": ev["dy"].as_f64().unwrap_or(0.0)}))?,
-                Some("resize") => {
-                    let (w, h) = (ev["w"].as_i64().unwrap_or(1280).clamp(320, 1600), ev["h"].as_i64().unwrap_or(800).clamp(320, 1200));
-                    s.call("Emulation.setDeviceMetricsOverride", &json!({"width": w, "height": h, "deviceScaleFactor": 1, "mobile": ev["mobile"].as_bool().unwrap_or(false)}))?;
-                }
-                Some("text") => if let Some(t) = ev["text"].as_str() { s.call("Input.insertText", &json!({"text": t}))?; },
-                Some("key") => if let Some(k) = ev["key"].as_str() {
-                    let vk = match k { "Backspace" => 8, "Tab" => 9, "Enter" => 13, "Escape" => 27, "PageUp" => 33, "PageDown" => 34, "End" => 35, "Home" => 36, "ArrowLeft" => 37, "ArrowUp" => 38, "ArrowRight" => 39, "ArrowDown" => 40, "Delete" => 46, _ => 0 };
-                    for t in ["keyDown", "keyUp"] {
-                        let mut p = json!({"type": t, "key": k, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk});
-                        if t == "keyDown" && k == "Enter" { p["text"] = json!("\r"); }
-                        s.call("Input.dispatchKeyEvent", &p)?;
-                    }
-                },
-                _ => {}
+        // Mutation fence: never blindly replay mutating input after ambiguous transport delivery or onto a different tab.
+        let (x, y) = (ev["x"].as_f64().unwrap_or(0.0), ev["y"].as_f64().unwrap_or(0.0));
+        let m = |s: &mut Self, p: &Value| s.call("Input.dispatchMouseEvent", p).map(|_| ());
+        match ev["kind"].as_str() {
+            Some("click" | "down") => {
+                if let Some(sel) = self.hit_select(x, y)? { return Ok(Some(sel)); }
+                m(self, &json!({"type": "mouseMoved", "x": x, "y": y, "buttons": 0}))?;
+                m(self, &json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1}))?;
+                if ev["kind"].as_str() == Some("click") { m(self, &json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1}))?; }
             }
-            Ok(None)
-        })
+            Some("select") => {
+                let idx = ev["index"].as_i64().context("missing select index")?;
+                self.apply_select(idx)?;
+            }
+            Some("move") => m(self, &json!({"type": "mouseMoved", "x": x, "y": y, "buttons": ev["buttons"].as_i64().unwrap_or(0)}))?,
+            Some("up") => m(self, &json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1}))?,
+            Some("wheel") => m(self, &json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": ev["dx"].as_f64().unwrap_or(0.0), "deltaY": ev["dy"].as_f64().unwrap_or(0.0)}))?,
+            Some("resize") => {
+                let (w, h) = (ev["w"].as_i64().unwrap_or(1280).clamp(320, 1600), ev["h"].as_i64().unwrap_or(800).clamp(320, 1200));
+                self.call("Emulation.setDeviceMetricsOverride", &json!({"width": w, "height": h, "deviceScaleFactor": 1, "mobile": ev["mobile"].as_bool().unwrap_or(false)}))?;
+            }
+            Some("text") => if let Some(t) = ev["text"].as_str() { self.call("Input.insertText", &json!({"text": t}))?; },
+            Some("key") => if let Some(k) = ev["key"].as_str() {
+                let vk = match k { "Backspace" => 8, "Tab" => 9, "Enter" => 13, "Escape" => 27, "PageUp" => 33, "PageDown" => 34, "End" => 35, "Home" => 36, "ArrowLeft" => 37, "ArrowUp" => 38, "ArrowRight" => 39, "ArrowDown" => 40, "Delete" => 46, _ => 0 };
+                for t in ["keyDown", "keyUp"] {
+                    let mut p = json!({"type": t, "key": k, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk});
+                    if t == "keyDown" && k == "Enter" { p["text"] = json!("\r"); }
+                    self.call("Input.dispatchKeyEvent", &p)?;
+                }
+            },
+            _ => {}
+        }
+        Ok(None)
     }
 }

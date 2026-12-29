@@ -29,7 +29,7 @@ pub struct AgentOptions {
     pub steer_queue: Option<SteerQueue>, pub atif_path: Option<PathBuf>, pub ack_items: Vec<(PathBuf, String)>,
     pub control_mode: ControlMode, pub route_policy: RoutePolicy, pub active_tier: Option<Tier>, pub active_spec: Option<String>,
     pub profile_key: Option<String>, pub provider_epoch_suffix: Option<String>,
-    pub failover_specs: Vec<(Tier, String)>, pub providers_dir: Option<PathBuf>,
+    pub failover_specs: Vec<(Tier, String)>, pub providers_dir: Option<PathBuf>, pub admission_gen: Option<u64>,
 }
 impl Default for AgentOptions {
     fn default() -> Self {
@@ -40,7 +40,7 @@ impl Default for AgentOptions {
             steer_queue: None, atif_path: None, ack_items: Vec::new(),
             control_mode: crate::control::parse_control_mode(None), route_policy: RoutePolicy::from_env(),
             active_tier: None, active_spec: None, profile_key: None, provider_epoch_suffix: None,
-            failover_specs: Vec::new(), providers_dir: None,
+            failover_specs: Vec::new(), providers_dir: None, admission_gen: None,
         }
     }
 }
@@ -73,7 +73,7 @@ struct TurnState {
     last_good_provenance: Option<ProvenanceLedger>,
     image_cache: HashMap<String, String>, edited_pending: bool, edit_reverted_this_round: bool,
     atif: Option<AtifWriter>, epuc: Option<EpucEngine>, control: ControlEngine,
-    failover_client: Option<ModelClient>, active_spec: Option<String>,
+    failover_client: Option<ModelClient>, active_spec: Option<String>, admission_gen: Option<u64>,
     failover_specs: VecDeque<(Tier, String)>, providers_dir: PathBuf, outbound_conv_id: String,
 }
 
@@ -173,7 +173,7 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
         last_good: history.clone(), history, meter,
         reasoning: HashMap::new(), last_good_reasoning: HashMap::new(), last_good_provenance,
         image_cache: HashMap::new(), edited_pending: false, edit_reverted_this_round: false, atif, epuc, control,
-        failover_client: None, active_spec: options.active_spec.clone(),
+        failover_client: None, active_spec: options.active_spec.clone(), admission_gen: options.admission_gen,
         failover_specs: options.failover_specs.iter().cloned().collect(),
         providers_dir: options.providers_dir.clone().unwrap_or_else(model::providers_dir),
         outbound_conv_id,
@@ -366,6 +366,7 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
             state.control.persist(paths);
         }
         for p in obs_paths { let _ = fs::remove_file(p); }
+        bash::prune_old_runs_in(&paths.runs);
     }
 
     if cancelled.load(Ordering::Relaxed) { return Ok(finish_cancelled(paths, &conv_id, &turn_id, max_rounds, state.meter)); }
@@ -444,8 +445,20 @@ fn call_with_recovery(
 ) -> Result<ModelReply> {
     let (mut overflow_trims, mut reverted, mut stripped_imgs, mut failovers) = (0u8, false, 0u8, 0u8);
     let mut tried: std::collections::HashSet<String> = state.active_spec.iter().cloned().collect();
+    type MtrSnapshot = (Vec<Value>, ReasoningMap, ReasoningMap, Meter, Option<ProvenanceLedger>, bool);
+    let mut mtr_rollback: Option<MtrSnapshot> = None;
+    let restore_mtr = |state: &mut TurnState, rb: &mut Option<MtrSnapshot>| {
+        if let Some((orig_h, orig_r, orig_lgr, orig_m, orig_p, orig_ed)) = rb.take() {
+            state.history = orig_h;
+            state.reasoning = orig_r;
+            state.last_good_reasoning = orig_lgr;
+            state.meter = orig_m;
+            state.edited_pending = orig_ed;
+            if let (Some(ep), Some(p)) = (&mut state.epuc, orig_p) { ep.provenance = p; }
+        }
+    };
     for _attempt in 0..10 {
-        if cancelled.load(Ordering::Relaxed) { bail!("turn cancelled"); }
+        if cancelled.load(Ordering::Relaxed) { restore_mtr(state, &mut mtr_rollback); bail!("turn cancelled"); }
         let (proto, model_name) = { let c = state.model(base_model).config(); (c.protocol.clone(), c.model.clone()) };
         let mut outbound = attach_in_turn_reasoning(&state.history, &state.reasoning, proto, &model_name);
         let active_ng = state.control.enabled.then(|| state.control.state.active_nogood_transient_note()).flatten();
@@ -469,7 +482,17 @@ fn call_with_recovery(
         match res {
             Ok(r) => {
                 if route_mode == crate::control::RouteMode::Auto {
-                    if let Some(spec) = state.active_spec.as_deref() { crate::control::record_provider_success(&paths.root, spec); }
+                    if let Some(spec) = state.active_spec.as_deref() { crate::control::record_provider_success(&paths.root, spec, state.admission_gen); }
+                }
+                if mtr_rollback.take().is_some() {
+                    if let Some(ep) = &mut state.epuc {
+                        ep.mark_history_mutated();
+                        ep.provenance.sync_history(&state.history);
+                        let _ = ep.provenance.save_out_of_band(paths);
+                    }
+                    state.control.mark_history_mutated(paths);
+                    paths.save_history(&state.history)?;
+                    paths.save_meter(&state.meter)?;
                 }
                 state.edited_pending = false;
                 state.last_good = state.history.clone();
@@ -481,7 +504,7 @@ fn call_with_recovery(
                 if let Some(api_err) = err.downcast_ref::<ModelApiError>() {
                     if route_mode == crate::control::RouteMode::Auto && api_err.is_failover_eligible() {
                         if let Some(cur_spec) = state.active_spec.clone() {
-                            let reason = crate::control::record_provider_failure(&paths.root, &cur_spec, api_err).map_or("error".into(), |(r, _)| r);
+                            let reason = crate::control::record_provider_failure_fenced(&paths.root, &cur_spec, api_err, state.admission_gen).map_or("error".into(), |(r, _)| r);
                             if failovers < 6 {
                                 let health = crate::control::load_provider_health(&paths.root);
                                 let now = session::now_ms();
@@ -490,8 +513,9 @@ fn call_with_recovery(
                                     if crate::control::spec_cooldown_until(&health, &next_spec, now).is_some() { continue; }
                                     if let Ok(cfg) = model::ProviderConfig::resolve_saved_profile_strict(&next_spec, &state.providers_dir, session::env_str) {
                                         if let Ok(next_client) = ModelClient::new(cfg.clone()) {
+                                            let Some(gen) = crate::control::try_admit_provider(&paths.root, &next_spec, 30_000) else { continue; };
                                             failovers += 1;
-                                            state.reasoning.clear(); state.last_good_reasoning.clear();
+                                            state.reasoning.clear();
                                             state.outbound_conv_id = format!("{base_conv_id}-fo-{}", next_spec.replace([':', '@'], "-"));
                                             *ctx_window = cfg.context_window.unwrap_or_else(|| memory::context_window_for_model(&cfg.model));
                                             if let Some(ep) = &mut state.epuc { ep.switch_pricing(&cfg.pricing, cfg.protocol == Protocol::Anthropic); }
@@ -499,6 +523,7 @@ fn call_with_recovery(
                                             state.control.state.router.active = next_tier;
                                             state.control.profile_key = Some(format!("{:?}|{}|{}", cfg.protocol, cfg.url, cfg.model));
                                             state.control.persist(paths);
+                                            state.admission_gen = Some(gen);
                                             state.active_spec = Some(next_spec.clone());
                                             state.failover_client = Some(next_client);
                                             on_event(&format!("failover -> {next_spec} ({reason})"));
@@ -515,12 +540,16 @@ fn call_with_recovery(
                         let removed = if stripped_imgs == 0 { model::strip_latest_images_from_history(&mut state.history) } else { model::strip_images_from_history(&mut state.history) };
                         if removed > 0 {
                             stripped_imgs += 1;
-                            if let Some(ep) = &mut state.epuc { ep.mark_history_mutated(); }
-                            state.control.mark_history_mutated(paths);
-                            paths.save_history(&state.history)?; continue;
+                            if mtr_rollback.is_none() {
+                                if let Some(ep) = &mut state.epuc { ep.mark_history_mutated(); }
+                                state.control.mark_history_mutated(paths);
+                                paths.save_history(&state.history)?;
+                            }
+                            continue;
                         }
                     }
                     if state.edited_pending && !reverted && api_err.is_transcript_rejection() {
+                        restore_mtr(state, &mut mtr_rollback);
                         reverted = true; state.edited_pending = false; state.edit_reverted_this_round = true;
                         state.reasoning = state.last_good_reasoning.clone();
                         if let (Some(ep), Some(lgp)) = (&mut state.epuc, &state.last_good_provenance) {
@@ -534,32 +563,37 @@ fn call_with_recovery(
                         state.history.push(json!({"role": "user", "content": format!("[harness] the API rejected your edited history.json (HTTP {}); restored last accepted history. Error: {snippet}", api_err.status)}));
                         paths.save_history(&state.history)?; continue;
                     }
-                    let high_ctx_400 = api_err.is_transcript_rejection() && state.meter.last_context_tokens >= 128_000.min(*ctx_window / 2);
-                    if overflow_trims < 2 && (api_err.is_context_overflow() || high_ctx_400) && memory::archive_and_trim_history(paths, &mut state.history, &mut state.meter, secret_map).unwrap_or(false) {
-                        overflow_trims += 1; state.edited_pending = false; state.reasoning.clear(); state.last_good_reasoning.clear();
-                        state.last_good = state.history.clone();
-                        if let Some(ep) = &mut state.epuc {
-                            ep.mark_history_mutated();
-                            ep.provenance.sync_history(&state.history);
-                            state.last_good_provenance = Some(ep.provenance.clone());
+                    let est_tok = memory::estimate_history_tokens(&state.history);
+                    let high_ctx_400 = api_err.is_transcript_rejection() && (state.meter.last_context_tokens.max(est_tok) >= 128_000.min(*ctx_window / 2));
+                    if overflow_trims < 2 && (api_err.is_context_overflow() || high_ctx_400) {
+                        if mtr_rollback.is_none() {
+                            mtr_rollback = Some((state.history.clone(), state.reasoning.clone(), state.last_good_reasoning.clone(), state.meter.clone(), state.epuc.as_ref().map(|e| e.provenance.clone()), state.edited_pending));
                         }
-                        state.control.mark_history_mutated(paths);
-                        paths.save_history(&state.history)?; paths.save_meter(&state.meter)?; continue;
+                        if memory::archive_and_trim_history_mtr(paths, &mut state.history, &mut state.meter, secret_map, overflow_trims > 0, Some(est_tok)).unwrap_or(false) {
+                            overflow_trims += 1; state.reasoning.clear();
+                            // Stage MTR candidate in RAM only; keep edited_pending intact & commit only when the provider accepts it.
+                            continue;
+                        }
                     }
                     if stripped_imgs < 2 && api_err.is_transcript_rejection() {
                         let removed = if stripped_imgs == 0 { model::strip_latest_images_from_history(&mut state.history) } else { model::strip_images_from_history(&mut state.history) };
                         if removed > 0 {
                             stripped_imgs += 1;
-                            if let Some(ep) = &mut state.epuc { ep.mark_history_mutated(); }
-                            state.control.mark_history_mutated(paths);
-                            paths.save_history(&state.history)?; continue;
+                            if mtr_rollback.is_none() {
+                                if let Some(ep) = &mut state.epuc { ep.mark_history_mutated(); }
+                                state.control.mark_history_mutated(paths);
+                                paths.save_history(&state.history)?;
+                            }
+                            continue;
                         }
                     }
                 }
+                restore_mtr(state, &mut mtr_rollback);
                 return Err(err);
             }
         }
     }
+    restore_mtr(state, &mut mtr_rollback);
     bail!("model call failed after recovery attempts")
 }
 

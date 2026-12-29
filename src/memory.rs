@@ -44,61 +44,289 @@ pub fn load_bounded_memory(path: &Path, max_bytes: usize, secret_map: &BTreeMap<
     format!("{}\n\n[truncated: {}B over {max_bytes}B budget; move details into $YOHAKU_MEMORY_DIR]", t[..cut].trim_end(), t.len() - cut)
 }
 
-pub fn redact_history_value(messages: &mut [Value], secret_map: &BTreeMap<String, String>) {
-    if !secret_map.is_empty() { redact_history_with_needles(messages, &secrets::needles(secret_map)); }
+fn is_valid_data_image_uri(s: &str) -> bool {
+    let Some((mime_sub, b64)) = s.strip_prefix("data:image/").and_then(|r| r.split_once(";base64,")) else { return false };
+    let norm = match mime_sub.to_ascii_lowercase().as_str() { "jpg" => "jpeg".into(), o if !o.is_empty() => o.to_owned(), _ => return false };
+    if b64.len() < 16 { return false; }
+    let clean: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, clean.as_bytes()).ok()
+        .is_some_and(|d| crate::model::detect_image_mime_ext(&d, "", "").is_some_and(|(m, _)| m == format!("image/{norm}")))
 }
 
+pub fn redact_history_value(messages: &mut [Value], secret_map: &BTreeMap<String, String>) {
+    if !secret_map.is_empty() { redact_history_with_redactor(messages, &secrets::redactor_for_map(secret_map)); }
+}
 pub fn redact_history_with_needles(messages: &mut [Value], needles: &[String]) {
-    if needles.is_empty() { return; }
-    fn walk(v: &mut Value, needles: &[String]) {
+    if !needles.is_empty() { redact_history_with_redactor(messages, &Arc::new(secrets::Redactor::from_needles(needles))); }
+}
+
+pub fn redact_history_with_redactor(messages: &mut [Value], redactor: &Arc<secrets::Redactor>) {
+    if redactor.is_empty() { return; }
+    fn walk_payload(v: &mut Value, red: &Arc<secrets::Redactor>) {
         match v {
-            Value::String(t) if !t.starts_with("data:image/") => if let std::borrow::Cow::Owned(r) = secrets::redact_cow(t, needles) { *t = r; },
-            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, needles)),
-            Value::Object(m) => for (k, x) in m.iter_mut() { if k != "images" { walk(x, needles); } },
+            Value::String(t) => if let std::borrow::Cow::Owned(r) = secrets::redact_with_redactor(t, red) { *t = r; },
+            Value::Array(a) => a.iter_mut().for_each(|x| walk_payload(x, red)),
+            Value::Object(m) => m.values_mut().for_each(|x| walk_payload(x, red)),
             _ => {}
         }
     }
-    messages.iter_mut().for_each(|m| walk(m, needles));
+    for msg in messages.iter_mut() {
+        let Some(obj) = msg.as_object_mut() else { walk_payload(msg, redactor); continue };
+        if !obj.contains_key("role") { walk_payload(msg, redactor); continue; }
+        // Schema-aware redaction: scrub textual payloads & tool arguments while preserving protocol IDs (role, tool_call_id, tool_calls[*].id/name).
+        if let Some(c) = obj.get_mut("content") { walk_payload(c, redactor); }
+        if let Some(calls) = obj.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            for c in calls { if let Some(a) = c.as_object_mut().and_then(|o| o.get_mut("arguments")) { walk_payload(a, redactor); } }
+        }
+        if let Some(imgs) = obj.get_mut("images").and_then(Value::as_array_mut) {
+            for img in imgs { if let Value::String(s) = img { if !is_valid_data_image_uri(s) { if let std::borrow::Cow::Owned(r) = secrets::redact_with_redactor(s, redactor) { *s = r; } } } }
+        }
+        if let Some(r) = obj.get_mut("reasoning") { walk_payload(r, redactor); }
+    }
 }
 
-/// Emergency overflow recovery: archives redacted raw history on disk and trims older turns
-/// (or oversized single messages) without breaking tool-call pairs.
-pub fn archive_and_trim_history(paths: &SessionPaths, history: &mut Vec<Value>, meter: &mut Meter, secret_map: &BTreeMap<String, String>) -> Result<bool> {
-    redact_history_value(history, secret_map);
-    let split = find_split(history, 80_000).or_else(|| find_split(history, 0));
-    if split.is_none() && !history.iter().any(|m| m["content"].as_str().is_some_and(|s| s.len() > 32_000)) { return Ok(false); }
-
-    let archive = paths.session_dir.join(format!("history.archive.{}.json", now_ms()));
-    write_json(&archive, history, false)?;
-    if let Some(idx) = split {
-        let tail = history.split_off(idx);
-        *history = std::iter::once(json!({"role": "user", "content": format!("[harness] context limit reached: archived {idx} earlier messages to {} (inspect via bash if needed).", archive.display())}))
-            .chain(tail).collect();
-    } else {
-        for msg in history.iter_mut() {
-            if let Some(s) = msg["content"].as_str().filter(|s| s.len() > 32_000).map(str::to_owned) {
-                msg["content"] = json!(format!("{}\n...[truncated {}B; archive: {}]...\n{}", &s[..floor_char_boundary(&s, 16_000)], s.len() - 32_000, archive.display(), &s[ceil_char_boundary(&s, s.len() - 16_000)..]));
+/// 8-class single-pass BPE-free token estimator (zero tokenizer crates, deterministic linear-time approximation).
+pub fn estimate_str_tokens(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let mut c = [0u64; 8];
+    let (mut i, mut prev_kind) = (0usize, 0u8); // 1=lower, 2=upper, 3=digit
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            match b {
+                b'a'..=b'z' => { c[usize::from(prev_kind == 3)] += 1; prev_kind = 1; }
+                b'A'..=b'Z' => { c[usize::from(prev_kind == 1 || prev_kind == 3)] += 1; prev_kind = 2; }
+                b'0'..=b'9' => { c[2] += 1; prev_kind = 3; }
+                b' ' | b'\t' | b'\n' | b'\r' => { c[3] += 1; prev_kind = 0; }
+                _ => { c[4] += 1; prev_kind = 0; }
             }
+            i += 1;
+        } else {
+            let w = if b & 0xE0 == 0xC0 { 2 } else if b & 0xF0 == 0xE0 { 3 } else if b & 0xF8 == 0xF0 { 4 } else { 1 };
+            let adv = w.min(bytes.len() - i);
+            c[match adv { 2 => 5, 3 => 6, 4 => 7, _ => 4 }] += adv as u64;
+            prev_kind = 0;
+            i += adv;
         }
     }
+    // Weighted integer sum in hundredths of a token (prose 0.25, high-entropy 0.55, digits 0.45, ws 0.20, punct 0.60, utf8 2/3/4B 0.45/0.55/0.65).
+    let hundredths = c[0] * 25 + c[1] * 55 + c[2] * 45 + c[3] * 20 + c[4] * 60 + c[5] * 45 + c[6] * 55 + c[7] * 65;
+    hundredths.div_ceil(100)
+}
+
+pub fn estimate_msg_tokens(msg: &Value) -> u64 {
+    let mut tok = 12u64;
+    if let Some(s) = msg["content"].as_str() { tok += estimate_str_tokens(s); }
+    if let Some(calls) = msg["tool_calls"].as_array() {
+        for c in calls {
+            tok += 24 + estimate_str_tokens(c["name"].as_str().unwrap_or("")) + estimate_str_tokens(&c["arguments"].to_string());
+        }
+    }
+    if let Some(imgs) = msg["images"].as_array() { tok += imgs.len() as u64 * 1024; }
+    tok
+}
+
+pub fn estimate_history_tokens(history: &[Value]) -> u64 { history.iter().map(estimate_msg_tokens).sum() }
+
+fn is_trusted_owner_prompt(msg: &Value) -> bool {
+    if msg["role"].as_str() != Some("user") { return false; }
+    if msg.get("observation").and_then(Value::as_bool) == Some(true) { return false; }
+    if msg.get("event_ids").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) { return false; }
+    let Some(t) = msg["content"].as_str().map(str::trim_start) else { return false };
+    !t.is_empty() && ![
+        "[harness", "[Observed image(s):", "[Event (", "[External event",
+        "[Scheduled task:", "[Decision answered", "[Handoff completed]", "[Subagent worker:", "[truncated:", "[note]",
+    ].iter().any(|p| t.starts_with(p))
+}
+
+fn atomic_groups(history: &[Value]) -> Vec<(usize, usize)> {
+    let (mut out, mut i) = (Vec::new(), 0usize);
+    while i < history.len() {
+        let start = i;
+        i += 1;
+        if history[start]["role"].as_str() == Some("assistant") && history[start]["tool_calls"].as_array().is_some_and(|a| !a.is_empty()) {
+            while i < history.len() && history[i]["role"].as_str() == Some("tool") { i += 1; }
+        }
+        out.push((start, i));
+    }
+    out
+}
+
+fn compact_tool_content(raw: &str, max_bytes: usize, archive: &Path) -> String {
+    if raw.len() <= max_bytes { return raw.to_owned(); }
+    if max_bytes <= 256 {
+        let exit_hint: Option<i64> = raw.lines().next()
+            .and_then(|l| serde_json::from_str::<Value>(l).ok())
+            .and_then(|v| v.get("exit_code").and_then(Value::as_i64))
+            .or_else(|| raw.split("\"exit_code\":").nth(1).and_then(|s| s.split([',', '}']).next()).and_then(|s| s.trim().parse::<i64>().ok()));
+        return json!({"exit_code": exit_hint, "output_archived": true, "archive": archive.display().to_string()}).to_string();
+    }
+    let half = (max_bytes.saturating_sub(140)) / 2;
+    if half < 64 { return compact_tool_content(raw, 256, archive); }
+    let head = &raw[..floor_char_boundary(raw, half)];
+    let tail = &raw[ceil_char_boundary(raw, raw.len().saturating_sub(half))..];
+    format!("{head}\n...[truncated {}B; archive: {}]...\n{tail}", raw.len().saturating_sub(head.len() + tail.len()), archive.display())
+}
+
+fn bound_message_content(msg: &mut Value, max_bytes: usize, archive: &Path) -> bool {
+    let Some(s) = msg["content"].as_str() else { return false };
+    let before = estimate_str_tokens(s);
+    let cand = compact_tool_content(s, max_bytes, archive);
+    if estimate_str_tokens(&cand) < before && cand.len() < s.len() {
+        msg["content"] = json!(cand);
+        return true;
+    }
+    false
+}
+
+/// MTR Core: coherent aggregate-aware transcript recovery with pinned owner objective,
+/// bounded H_0 baseline, strict token-progress invariant, and repaired deterministic minimax selector.
+pub fn archive_and_trim_history(paths: &SessionPaths, history: &mut Vec<Value>, meter: &mut Meter, secret_map: &BTreeMap<String, String>) -> Result<bool> {
+    archive_and_trim_history_mtr(paths, history, meter, secret_map, false, None)
+}
+
+pub fn archive_and_trim_history_mtr(
+    paths: &SessionPaths, history: &mut Vec<Value>, meter: &mut Meter, secret_map: &BTreeMap<String, String>,
+    force_baseline: bool, rejected_tok: Option<u64>,
+) -> Result<bool> {
+    redact_history_value(history, secret_map);
+    let cur_tok = estimate_history_tokens(history);
+    let cap_tok = rejected_tok.map_or(cur_tok, |r| r.min(cur_tok));
+    if history.is_empty() || cur_tok <= 64 { return Ok(false); }
+
+    let archive = paths.session_dir.join(format!("history.archive.{}.json", now_ms()));
+    let groups = atomic_groups(history);
+    // Pin the current turn's trusted owner objective (latest owner prompt before/in active turn) so long single turns never lose their goal.
+    let active_owner = history.iter().rposition(is_trusted_owner_prompt);
+
+    // Build coherent candidate ladder (preserving tool-call pairs & active owner objective) with strict token shrink.
+    let mut candidates: Vec<(Vec<Value>, u64, u64)> = Vec::new(); // (msgs, est_tok, prefix_preserved_tok)
+    let mut push_cand = |cand: Vec<Value>, prefix_tok: u64| {
+        let tok = estimate_history_tokens(&cand);
+        if tok < cap_tok { candidates.push((cand, tok, prefix_tok)); }
+    };
+
+    // Shared prefix builder: pins active owner objective before `cut_idx` + emits archive notice only when messages are dropped.
+    let prefix_with_archive = |cut_idx: usize, obj_cap: Option<usize>| -> (Vec<Value>, u64, Option<(usize, usize)>) {
+        let (mut c, mut pref_tok, mut pinned) = (Vec::new(), 0u64, false);
+        if let Some(oi) = active_owner.filter(|&i| i < cut_idx) {
+            let mut obj = history[oi].clone();
+            let untouched = obj_cap.is_none_or(|cap| !bound_message_content(&mut obj, cap, &archive));
+            if oi == 0 && untouched { pref_tok = estimate_msg_tokens(&history[0]); }
+            c.push(obj);
+            pinned = true;
+        }
+        let dropped = cut_idx.saturating_sub(usize::from(pinned));
+        let notice = (dropped > 0).then(|| {
+            let ni = c.len();
+            c.push(json!({"role": "user", "content": format!("[harness] context limit reached: archived {dropped} earlier messages to {} (inspect via bash if needed).", archive.display())}));
+            (ni, dropped)
+        });
+        (c, pref_tok, notice)
+    };
+
+    // H_0: mandatory baseline — active owner objective (bounded if giant) + archive marker + latest group with compact tool stubs.
+    let last_grp = groups.last().copied().unwrap_or((0, history.len()));
+    let (mut h0, h0_prefix, notice_meta) = prefix_with_archive(last_grp.0, Some(if force_baseline { 4096 } else { 16_000 }));
+    for (offset, msg) in history[last_grp.0..last_grp.1].iter().enumerate() {
+        let (mut m, is_obj) = (msg.clone(), active_owner == Some(last_grp.0 + offset));
+        if m["role"].as_str() == Some("tool") { bound_message_content(&mut m, 256, &archive); }
+        else if force_baseline || (is_obj && m["content"].as_str().is_some_and(|s| s.len() > 16_000)) { bound_message_content(&mut m, if force_baseline { 4096 } else { 16_000 }, &archive); }
+        else if !is_obj { bound_message_content(&mut m, 16_000, &archive); }
+        h0.push(m);
+    }
+    if estimate_history_tokens(&h0) >= cap_tok {
+        if let Some((ni, dropped)) = notice_meta {
+            let fname = archive.file_name().and_then(|n| n.to_str()).unwrap_or("history.archive.json");
+            h0[ni] = json!({"role": "user", "content": format!("[harness] archived {dropped} msgs ({fname})")});
+        }
+    }
+    if estimate_history_tokens(&h0) >= cap_tok {
+        for m in &mut h0 {
+            if let Some(obj) = m.as_object_mut() { obj.remove("images"); }
+            bound_message_content(m, 1024, &archive);
+        }
+    }
+    push_cand(h0, h0_prefix);
+
+    if !force_baseline {
+        // Rung A (single-turn / active-turn aggregate overflow): preserve prefix & shrink tool receipts in-place (fixes 8x24KiB overflow).
+        if active_owner.is_none_or(|oi| oi == 0) {
+            for tool_cap in [256usize, 2048, 6144] {
+                let (mut c, mut first_mut) = (history.clone(), history.len());
+                for (idx, m) in c.iter_mut().enumerate() {
+                    if m["role"].as_str() == Some("tool") && bound_message_content(m, tool_cap, &archive) { first_mut = first_mut.min(idx); }
+                }
+                if first_mut < c.len() { push_cand(c, history[..first_mut].iter().map(estimate_msg_tokens).sum()); }
+            }
+        }
+        // Rung B: keep active owner objective + recent suffix of atomic groups (with 4 KiB tool cap on older kept groups).
+        for keep_tok in [8_000u64, 20_000, 40_000] {
+            if let Some(cut_grp) = find_group_cut(&groups, history, keep_tok) {
+                if groups[cut_grp].0 > 0 {
+                    let (mut c, pref_tok, _) = prefix_with_archive(groups[cut_grp].0, None);
+                    for (gi, &(gs, ge)) in groups.iter().enumerate().skip(cut_grp) {
+                        for m in &history[gs..ge] {
+                            let mut mc = m.clone();
+                            if gi + 1 < groups.len() && mc["role"].as_str() == Some("tool") { bound_message_content(&mut mc, 4096, &archive); }
+                            c.push(mc);
+                        }
+                    }
+                    push_cand(c, pref_tok);
+                }
+            }
+        }
+        // Rung C: latest group with richer 4 KiB tool excerpts + active owner objective.
+        if last_grp.0 > 0 {
+            let (mut c, pref_tok, _) = prefix_with_archive(last_grp.0, None);
+            for m in &history[last_grp.0..last_grp.1] {
+                let mut mc = m.clone();
+                if mc["role"].as_str() == Some("tool") { bound_message_content(&mut mc, 4096, &archive); }
+                c.push(mc);
+            }
+            push_cand(c, pref_tok);
+        }
+    }
+
+    if candidates.is_empty() { return Ok(false); }
+    // Sort by strictly ascending token size (keeping best prefix preservation on equal sizes) for the coherent lattice H_0 <= ... <= H_k.
+    candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
+    candidates.dedup_by(|b, a| b.1 == a.1);
+
+    let chosen_idx = if force_baseline || candidates.len() == 1 { 0 } else { select_mtr_rung(&candidates) };
+    write_json(&archive, history, false)?;
+    *history = candidates.swap_remove(chosen_idx).0;
     meter.compactions = meter.compactions.saturating_add(1);
     Ok(true)
 }
 
-fn find_split(history: &[Value], keep_chars: usize) -> Option<usize> {
-    if history.len() < 4 { return None; }
-    let (mut kept, mut idx) = (0usize, history.len());
-    while idx > 0 {
-        idx -= 1;
-        let len = history[idx]["content"].as_str().map_or(0, str::len)
-            + history[idx]["tool_calls"].as_array().into_iter().flatten().map(|c| c["arguments"].to_string().len() + 32).sum::<usize>()
-            + history[idx]["images"].as_array().map_or(0, Vec::len) * 4_000;
-        kept += len.max(32);
-        if kept >= keep_chars && idx >= 2 && history[idx]["role"].as_str() != Some("tool") { return Some(idx); }
+/// Repaired deterministic minimax selector (Theorem 2.1): includes rung 0 (R_0 = V),
+/// uses pruned feasible rungs only, breaks ties by longest untouched KV prefix.
+fn select_mtr_rung(candidates: &[(Vec<Value>, u64, u64)]) -> usize {
+    let base_tok = candidates[0].1;
+    let utils: Vec<u64> = candidates.iter().map(|(_, t, _)| t.saturating_sub(base_tok)).collect();
+    let v_max = *utils.last().unwrap_or(&0);
+    if v_max == 0 { return 0; }
+    let (mut best_i, mut best_r, mut best_pref) = (0usize, v_max, candidates[0].2);
+    for i in 1..candidates.len() {
+        let retry_cost = utils[i] / 2; // conservative cost of burning retry 1 on an oversized candidate
+        let r_i = v_max.saturating_sub(utils[i]).max(utils[i - 1].saturating_add(retry_cost));
+        if r_i < best_r || (r_i == best_r && candidates[i].2 > best_pref) {
+            best_i = i; best_r = r_i; best_pref = candidates[i].2;
+        }
     }
-    let mut fb = history.len().saturating_sub(2);
-    while fb > 0 && history[fb]["role"].as_str() == Some("tool") { fb -= 1; }
-    (fb >= 2).then_some(fb)
+    best_i
+}
+
+fn find_group_cut(groups: &[(usize, usize)], history: &[Value], keep_tok: u64) -> Option<usize> {
+    if groups.len() < 2 { return None; }
+    let mut kept = 0u64;
+    for gi in (1..groups.len()).rev() {
+        let (s, e) = groups[gi];
+        kept += history[s..e].iter().map(estimate_msg_tokens).sum::<u64>();
+        if kept >= keep_tok { return Some(gi); }
+    }
+    None
 }
 
 // ---- Idle & manual autonomous consolidation ----
@@ -357,6 +585,67 @@ mod tests {
         let mut short = vec![json!({"role": "user", "content": "z".repeat(60_000)})];
         assert!(archive_and_trim_history(&paths, &mut short, &mut meter, &BTreeMap::new()).unwrap());
         assert!(short[0]["content"].as_str().unwrap().len() < 35_000 && short[0]["content"].as_str().unwrap().contains("archive:"));
+
+        // Wave 2 MTR regression 1: 8x24KiB aggregate parallel tool overflow must recover cleanly & keep pairing!
+        let calls: Vec<Value> = (0..8).map(|i| json!({"id": format!("c{i}"), "name": "bash", "arguments": {"command": "echo x"}})).collect();
+        let mut agg = vec![
+            json!({"role": "user", "content": "Investigate 8 logs"}),
+            json!({"role": "assistant", "content": "", "tool_calls": calls}),
+        ];
+        for i in 0..8 { agg.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": "L".repeat(24_576)})); }
+        let agg_before = estimate_history_tokens(&agg);
+        assert!(archive_and_trim_history(&paths, &mut agg, &mut meter, &BTreeMap::new()).unwrap());
+        assert!(estimate_history_tokens(&agg) < agg_before && agg.len() == 10 && agg[0]["content"] == "Investigate 8 logs");
+
+        // Wave 2 MTR regression 2: 32,001 B message must strictly shrink (never enlarge!)
+        let mut edge = vec![json!({"role": "user", "content": "a".repeat(32_001)})];
+        let edge_before = estimate_history_tokens(&edge);
+        assert!(archive_and_trim_history(&paths, &mut edge, &mut meter, &BTreeMap::new()).unwrap());
+        assert!(edge[0]["content"].as_str().unwrap().len() < 32_001 && estimate_history_tokens(&edge) < edge_before);
+
+        // Wave 2 MTR regression 3: Long single turn must pin the only user objective!
+        let mut single_turn = vec![
+            json!({"role": "user", "content": "PINNED_USER_OBJECTIVE"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a1", "name": "bash", "arguments": {"command": "ls"}}]}),
+            json!({"role": "tool", "tool_call_id": "a1", "content": "p".repeat(30_000)}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a2", "name": "bash", "arguments": {"command": "ls"}}]}),
+            json!({"role": "tool", "tool_call_id": "a2", "content": "q".repeat(30_000)}),
+        ];
+        assert!(archive_and_trim_history(&paths, &mut single_turn, &mut meter, &BTreeMap::new()).unwrap());
+        assert!(single_turn.iter().any(|m| m["content"].as_str() == Some("PINNED_USER_OBJECTIVE")), "objective must survive trim");
+
+        // Wave 1 & P1 #10 regressions: fake data:image/ prefix must be redacted, protocol tool_call IDs must stay intact,
+        // and observations/external events must NOT displace the trusted owner objective!
+        let mut secs = BTreeMap::new();
+        secs.insert("K".into(), "TopSecretVal99".into());
+        secs.insert("ID".into(), "call_secret_id".into());
+        let mut fake_img = vec![
+            json!({"role": "user", "content": "data:image/png;base64,TopSecretVal99"}),
+            json!({"role": "assistant", "content": "using TopSecretVal99", "tool_calls": [{"id": "call_secret_id", "name": "bash", "arguments": {"command": "echo TopSecretVal99", "images": ["TopSecretVal99"]}}]}),
+            json!({"role": "tool", "tool_call_id": "call_secret_id", "content": "ok TopSecretVal99"}),
+        ];
+        redact_history_value(&mut fake_img, &secs);
+        assert!(!fake_img[0]["content"].as_str().unwrap().contains("TopSecretVal99"));
+        assert_eq!(fake_img[1]["tool_calls"][0]["id"], "call_secret_id", "protocol tool call ID must remain consistent");
+        assert_eq!(fake_img[2]["tool_call_id"], "call_secret_id");
+        assert!(!fake_img[1]["tool_calls"][0]["arguments"]["images"][0].as_str().unwrap().contains("TopSecretVal99"));
+
+        // Regression P1 #6: observation with custom note must NOT replace pinned owner objective
+        let mut obs_hist = vec![
+            json!({"role": "user", "content": "REAL_OWNER_GOAL"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "o1", "name": "bash", "arguments": {"command": "ls"}}]}),
+            json!({"role": "tool", "tool_call_id": "o1", "content": "p".repeat(30_000)}),
+            json!({"role": "user", "content": "custom screenshot note", "observation": true, "images": ["a.png"]}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "o2", "name": "bash", "arguments": {"command": "ls"}}]}),
+            json!({"role": "tool", "tool_call_id": "o2", "content": "q".repeat(30_000)}),
+        ];
+        assert!(archive_and_trim_history(&paths, &mut obs_hist, &mut meter, &BTreeMap::new()).unwrap());
+        assert!(obs_hist.iter().any(|m| m["content"].as_str() == Some("REAL_OWNER_GOAL")), "observation must not displace owner objective");
+
+        // Regression P2 #3: compact stub emits valid JSON with null exit_code & escaped backslashes
+        let stub = compact_tool_content(&"x".repeat(500), 256, Path::new(r"C:\tmp\archive.json"));
+        let parsed: Value = serde_json::from_str(&stub).expect("compact stub must be valid JSON");
+        assert!(parsed["exit_code"].is_null() && parsed["output_archived"] == true);
     }
 
     #[test]

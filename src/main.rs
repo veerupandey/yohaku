@@ -243,7 +243,7 @@ fn main() -> Result<()> {
             println!("{}", daemon::call(&state_dir, &json!({"action": "notify", "session": session, "text": text, "files": resolve_readable_files(files)?}))?); Ok(())
         }
         Some(Command::Schedule { action }) => match action {
-            ScheduleAction::List => { println!("{}", schedule::format_summary(&schedule::load(&state_dir))); Ok(()) }
+            ScheduleAction::List => { println!("{}", schedule::format_summary(&schedule::load_checked(&state_dir)?)); Ok(()) }
             ScheduleAction::Add { prompt, id, session, in_dur, every, when, workspace } => {
                 let (in_s, every_s) = (in_dur.as_deref().map(schedule::parse_duration_s).transpose()?, every.as_deref().map(schedule::parse_duration_s).transpose()?);
                 let ws = workspace.map(abs_path).transpose()?.map(|p| p.display().to_string()).or_else(|| session::env_str("YOHAKU_WORKSPACE"));
@@ -252,7 +252,10 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&out)?); Ok(())
             }
             ScheduleAction::Remove { id } => {
-                let removed = daemon::call(&state_dir, &json!({"action": "schedule_remove", "id": id})).ok().and_then(|v| v["removed"].as_bool()).unwrap_or_else(|| schedule::remove(&state_dir, &id).unwrap_or(false));
+                let removed = match daemon::call(&state_dir, &json!({"action": "schedule_remove", "id": id})) {
+                    Ok(v) => v["removed"].as_bool().unwrap_or(false),
+                    Err(_) => schedule::remove(&state_dir, &id)?,
+                };
                 println!("{}", if removed { format!("Removed schedule '{id}'.") } else { format!("Schedule '{id}' not found.") }); Ok(())
             }
         },
@@ -384,10 +387,12 @@ fn run_chat(
             let active_client = if model_spec.is_none() && parent_session.is_none() && !text.starts_with("[Scheduled task:") && turn_opts.route_policy.is_active() {
                 let base_cfg = client.context("missing local provider")?.config();
                 let sel = control::select_turn_provider(base_cfg, &paths, &model::providers_dir(), None, &turn_opts.route_policy, turn_opts.max_rounds);
+                if let Some(reason) = sel.unavailable_reason { anyhow::bail!("{reason}"); }
                 turn_opts.active_tier = sel.active_tier;
                 turn_opts.active_spec = sel.active_spec;
                 turn_opts.profile_key = sel.profile_key;
                 turn_opts.failover_specs = sel.failover_specs;
+                turn_opts.admission_gen = sel.admission_gen;
                 turn_opts.providers_dir = Some(model::providers_dir());
                 turn_opts.provider_epoch_suffix = sel.provider_epoch_suffix;
                 routed_client = ModelClient::new(sel.provider)?;

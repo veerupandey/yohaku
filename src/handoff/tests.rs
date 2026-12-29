@@ -119,6 +119,10 @@ fn browser_handoff_intercepts_select_without_mouse_press_and_rejects_hung_render
         "Runtime.evaluate" if req["params"]["expression"].as_str().is_some_and(|e| e.contains("elementFromPoint")) => {
             json!({"result": {"result": {"value": {"selected": 0, "options": [{"i": 0, "l": "VISA", "d": false}, {"i": 1, "l": "MasterCard", "d": false}]}}}})
         }
+        "Runtime.evaluate" if req["params"]["expression"].as_str().is_some_and(|e| e.contains("window.__yhSel")) => {
+            let ok = req["params"]["expression"].as_str().is_some_and(|e| e.ends_with("(1)"));
+            json!({"result": {"result": {"value": ok}}})
+        }
         _ => json!({"result": {}}),
     });
     let (hung_ws_port, _) = spawn_mock_ws(|m, _| {
@@ -140,6 +144,13 @@ fn browser_handoff_intercepts_select_without_mouse_press_and_rejects_hung_render
 
     let apply: Value = http_fast().post(format!("{}/input", session.url)).json(&json!({"kind": "select", "index": 1})).send().unwrap().json().unwrap();
     assert_eq!(apply["ok"], true);
+    let bad_sel = http_fast().post(format!("{}/input", session.url)).json(&json!({"kind": "select", "index": 99})).send().unwrap();
+    assert_eq!(bad_sel.status(), 502);
+    let bad_body: Value = bad_sel.json().unwrap();
+    assert_eq!(bad_body["ok"], false);
+    assert_eq!(bad_body["delivery_uncertain"], true);
+    let wrong_tab = http_fast().post(format!("{}/input", session.url)).json(&json!({"kind": "text", "text": "x", "target_id": "tab_other"})).send().unwrap();
+    assert_eq!(wrong_tab.status(), 409);
     assert_eq!(http_fast().post(format!("{}/done", session.url)).json(&json!({})).send().unwrap().status(), 200);
     assert_eq!(session.wait(), "done");
 
