@@ -29,6 +29,7 @@ pub type SteerQueue = Arc<Mutex<VecDeque<SteerMessage>>>;
 #[derive(Debug, Clone)]
 pub struct AgentOptions {
     pub chrome_cdp: Option<String>, pub chrome_data_dir: Option<PathBuf>, pub max_rounds: usize, pub checkpoint_rounds: usize,
+    pub wall_budget_s: Option<u64>,
     pub steer_queue: Option<SteerQueue>, pub atif_path: Option<PathBuf>, pub ack_items: Vec<(PathBuf, String)>,
     pub route_policy: RoutePolicy, pub active_tier: Option<Tier>, pub active_spec: Option<String>,
     pub profile_key: Option<String>, pub provider_epoch_suffix: Option<String>,
@@ -41,6 +42,7 @@ impl Default for AgentOptions {
             chrome_cdp: None, chrome_data_dir: None,
             max_rounds: session::env_parse("YOHAKU_MAX_ROUNDS", DEFAULT_MAX_ROUNDS).clamp(1, MAX_ALLOWED_ROUNDS),
             checkpoint_rounds: session::env_parse("YOHAKU_CHECKPOINT_ROUNDS", DEFAULT_CHECKPOINT_ROUNDS),
+            wall_budget_s: Some(session::env_parse("YOHAKU_WALL_BUDGET_S", 0u64)).filter(|&s| s > 0),
             steer_queue: None, atif_path: None, ack_items: Vec::new(),
             route_policy: RoutePolicy::from_env(), active_tier: None, active_spec: None,
             profile_key: None, provider_epoch_suffix: None, failover_specs: Vec::new(), providers_dir: None, admission_gen: None,
@@ -66,6 +68,12 @@ impl AgentOptions {
 
 fn format_elapsed(d: Duration) -> String {
     match d.as_secs() { s if s < 60 => format!("{s}s"), s if s < 3600 => format!("{}m{:02}s", s / 60, s % 60), s => format!("{}h{:02}m", s / 3600, (s % 3600) / 60) }
+}
+
+fn wall_budget_note(elapsed_ms: u128, budget_s: Option<u64>) -> Option<String> {
+    let b = budget_s.filter(|&s| s > 0 && elapsed_ms >= u128::from(s) * 750)?;
+    let elapsed_s = (elapsed_ms / 1000) as u64;
+    Some(format!("[harness] Wall budget: {elapsed_s}s of {b}s used (~{}s left). Save required deliverables and verify now, then refine if time remains.", b.saturating_sub(elapsed_s)))
 }
 
 fn budget_harness_note(round_no: usize, max_rounds: usize, checkpoint_rounds: usize, elapsed: &str, daemon_active: bool) -> (Option<String>, bool) {
@@ -198,7 +206,8 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
     };
     let bash_sessions = bash::SessionPool::default();
     let (mut no_tool_retries, mut empty_retries) = (0u8, 0u8);
-    let mut pending_retry_note: Option<String> = None;
+    let (mut pending_retry_note, mut pending_retry_effort): (Option<String>, Option<&'static str>) = (None, None);
+    let mut wall_budget = options.wall_budget_s;
     let effective_redactor = || -> Arc<secrets::Redactor> {
         let (fresh_map, fresh_red) = secrets::resolve_with_redactor(&paths.root);
         if fresh_map == turn_secrets { return turn_redactor.clone(); }
@@ -216,18 +225,20 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
         write_turn_state(paths, &conv_id, &turn_id, "running", round_no, &[], &[], &[]);
         on_event(&format!("thinking (round {round_no})"));
 
-        let retry_note = pending_retry_note.take();
+        let (retry_note, mut retry_effort) = (pending_retry_note.take(), pending_retry_effort.take());
+        let pre_spec = state.active_spec.clone();
         let initial_hint = retry_note.as_deref().or_else(|| (max_rounds == 1 && round == 0).then_some("[harness] Last tool round (1/1). Complete essential actions now; a text-only reply follows if you use tools."));
         state.edit_reverted_this_round = false;
         let fail_turn = |msg: &str| -> anyhow::Error {
             write_turn_state(paths, &conv_id, &turn_id, "failed", round_no, &[], &[], &[]);
             anyhow::anyhow!("{msg}")
         };
-        let reply = match call_with_recovery(model, paths, &conv_id, &sys, &mut ctx_window, options.route_policy.mode, &redactor, &mut state, initial_hint, None, true, cancelled, &mut on_event) {
+        let reply = match call_with_recovery(model, paths, &conv_id, &sys, &mut ctx_window, options.route_policy.mode, &redactor, &mut state, initial_hint, retry_effort.map(Some), true, cancelled, &mut on_event) {
             Ok(r) => r,
             Err(_) if cancelled.load(Ordering::Relaxed) => return Ok(finish_cancelled(paths, &conv_id, &turn_id, round_no, state.meter)),
             Err(err) => { write_turn_state(paths, &conv_id, &turn_id, "failed", round_no, &[], &[], &[]); return Err(err); }
         };
+        if state.active_spec != pre_spec { retry_effort = None; }
         let active_cfg = state.model(model).config().clone();
         record_usage(&mut state.meter, &reply.usage, &active_cfg);
         let last_cache_pct = (reply.usage.input_tokens > 0 && reply.usage.cache_reported)
@@ -239,33 +250,55 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
 
         // Guard against executing ANY tool call from a truncated or incomplete (content_filter/refusal) batch!
         if (reply.truncated || reply.incomplete) && !reply.tool_calls.is_empty() {
-            let note = "[harness] [truncated: tool call response hit max_tokens; issue a shorter command or split into smaller steps]";
+            let heavy_thresh = if reply.usage.output_tokens >= 1024 { (reply.usage.output_tokens as usize).saturating_mul(2) } else { 16_384 };
+            let heavy = reason_txt.as_deref().is_some_and(|s| s.len() >= heavy_thresh);
+            let note = if heavy {
+                "[harness] [truncated: max_tokens] Extensive reasoning left insufficient output budget for the tool call, which was cut off and not executed. Keep reasoning brief and issue a small concrete command now; split large writes across steps."
+            } else {
+                "[harness] [truncated: tool call response hit max_tokens; issue a shorter command or split into smaller steps]"
+            };
             if let Some(w) = &mut state.atif {
                 w.record_agent(&reply, reason_txt.as_deref(), &redactor.redact_str(&reply.text), None, &redactor, &state.meter);
                 if reply.truncated && no_tool_retries < 3 { w.push_user(note, &state.meter); }
             }
             if !reply.truncated { return Err(fail_turn("model response was incomplete (content_filter/refusal); refused to execute partial tool calls")); }
-            if no_tool_retries < 3 { no_tool_retries += 1; pending_retry_note = Some(note.to_owned()); continue; }
+            if no_tool_retries < 3 {
+                no_tool_retries += 1;
+                pending_retry_note = Some(note.to_owned());
+                pending_retry_effort = if heavy { state.model(model).retry_effort(retry_effort) } else { retry_effort };
+                continue;
+            }
             return Err(fail_turn("model tool call remained truncated after 3 retries"));
         }
 
         if reply.tool_calls.is_empty() {
             let redacted = if reply.text.trim().is_empty() { String::new() } else { redactor.redact_str(&reply.text).into_owned() };
             if reply.truncated {
+                let persist = !redacted.is_empty() && active_cfg.protocol != Protocol::Anthropic;
+                let note = if persist {
+                    "[truncated: max_tokens]"
+                } else if redacted.is_empty() && reason_txt.as_deref().is_some_and(|s| !s.is_empty()) {
+                    "[harness] [truncated: max_tokens] Reasoning exhausted the output budget before emitting any action or reply. Keep reasoning brief and issue one concrete bash command or concise answer now."
+                } else if redacted.is_empty() {
+                    "[harness] [truncated: max_tokens] Output budget ran out before emitting any visible reply or command. Keep reasoning brief and act now or answer concisely."
+                } else {
+                    "[harness] [truncated: max_tokens] Continue concisely or run a bash command."
+                };
                 if let Some(w) = &mut state.atif {
                     w.record_agent(&reply, reason_txt.as_deref(), &redacted, None, &redactor, &state.meter);
-                    if no_tool_retries < 3 { w.push_user("[truncated: max_tokens]", &state.meter); }
+                    if no_tool_retries < 3 { w.push_user(note, &state.meter); }
                 }
                 if no_tool_retries < 3 {
                     no_tool_retries += 1;
+                    pending_retry_effort = if redacted.is_empty() { state.model(model).retry_effort(retry_effort) } else { retry_effort };
                     // Only persist partial assistant text when non-empty (and never on Anthropic with thinking enabled where missing thinking block causes 400).
-                    if !redacted.is_empty() && active_cfg.protocol != Protocol::Anthropic {
-                        for m in [json!({"role": "assistant", "content": redacted}), json!({"role": "user", "content": "[truncated: max_tokens]"})] {
+                    if persist {
+                        for m in [json!({"role": "assistant", "content": redacted}), json!({"role": "user", "content": note})] {
                             state.history.push(m.clone()); state.last_good.push(m);
                         }
                         paths.save_history(&state.history)?;
                     } else {
-                        pending_retry_note = Some("[harness] [truncated: max_tokens] Continue concisely or run a bash command.".into());
+                        pending_retry_note = Some(note.to_owned());
                     }
                     continue;
                 }
@@ -440,6 +473,10 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
                 base.push_str("\n[meter] "); base.push_str(&meter_line);
                 if let Some(n) = &repeat_note { base.push('\n'); base.push_str(n); }
                 if let Some(n) = &budget_note { base.push('\n'); base.push_str(n); }
+                if let Some(n) = wall_budget_note(turn_start.elapsed().as_millis(), wall_budget) {
+                    base.push('\n'); base.push_str(&n);
+                    wall_budget = None;
+                }
             }
             let tool_good = json!({"role": "tool", "tool_call_id": tid, "content": base});
             state.last_good.push(tool_good);
@@ -533,7 +570,7 @@ fn drain_steer_queue(options: &AgentOptions, paths: &SessionPaths, redactor: &Ar
 fn call_with_recovery(
     base_model: &ModelClient, paths: &SessionPaths, base_conv_id: &str, sys: &str, ctx_window: &mut u64,
     route_mode: RouteMode, redactor: &Arc<secrets::Redactor>, state: &mut TurnState, transient_note: Option<&str>,
-    effort_override: Option<Option<&str>>, tools_enabled: bool, cancelled: &AtomicBool, on_event: &mut impl FnMut(&str),
+    mut effort_override: Option<Option<&str>>, tools_enabled: bool, cancelled: &AtomicBool, on_event: &mut impl FnMut(&str),
 ) -> Result<ModelReply> {
     let (mut overflow_trims, mut shed_reasoning, mut reverted, mut stripped_imgs, mut failovers) = (0u8, false, false, 0u8, 0u8);
     let mut tried: HashSet<String> = state.active_spec.iter().cloned().collect();
@@ -633,6 +670,7 @@ fn call_with_recovery(
                                             state.admission_gen = Some(gen);
                                             state.active_spec = Some(next_spec.clone());
                                             state.failover_client = Some(next_client);
+                                            if tools_enabled { effort_override = None; }
                                             on_event(&format!("failover -> {next_spec} ({reason})"));
                                             break;
                                         }

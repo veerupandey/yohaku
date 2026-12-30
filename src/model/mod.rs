@@ -37,7 +37,7 @@ impl ModelApiError {
     pub fn is_effort_param_error(&self) -> bool {
         matches!(self.status, 400 | 422) && !self.has(&["signature", "encrypted"]) && (
             self.has(&["reasoning_effort", "reasoning.effort", "budget_tokens"])
-                || (self.has(&["effort"]) && self.has(&["unrecognized", "extra_forbidden", "unknown", "unsupported", "invalid", "not allowed", "not supported", "additionalproperties", "additional properties"]))
+                || (self.has(&["effort"]) && self.has(&["unrecognized", "extra_forbidden", "unknown", "unsupported", "invalid", "not allowed", "not supported", "additionalproperties", "additional properties", "expected one of"]))
         )
     }
     pub fn is_reasoning_error(&self) -> bool { matches!(self.status, 400 | 422) && self.has(&["reasoning", "encrypted", "thinking", "signature", "thought"]) }
@@ -244,6 +244,18 @@ impl ModelClient {
     pub fn model_name(&self) -> &str { &self.config.model }
     pub fn config(&self) -> &ProviderConfig { &self.config }
 
+    pub(crate) fn retry_effort(&self, prior: Option<&str>) -> Option<&'static str> {
+        match (prior.or(self.config.effort.as_deref()), self.effort_fallback.load(Ordering::Relaxed)) {
+            (_, 2) => None,
+            (Some("max" | "xhigh"), 1) | (Some("high"), _) => Some("medium"),
+            (Some("max" | "xhigh"), _) => Some("high"),
+            (Some("medium"), _) => Some("low"),
+            (Some("low"), _) => Some("minimal"),
+            (Some("minimal"), _) if prior.is_some() => Some("minimal"),
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub fn complete_with_workspace(&self, session_id: &str, system: &str, history: &[Value], workspace: Option<&Path>) -> Result<ModelReply> {
         self.complete_with_controls(session_id, system, history, workspace, None, false, None, true, None)
@@ -269,20 +281,27 @@ impl ModelClient {
         let start = Instant::now();
         let has_reasoning = resolved.iter().any(|m| m["reasoning"].as_array().is_some_and(|a| !a.is_empty()));
         let fb_mode = self.effort_fallback.load(Ordering::Relaxed);
-        let base_effort = effort_override.unwrap_or(self.config.effort.as_deref());
-        // Respect known disabled-effort fallback (fb_mode == 2) even when wrap-up requests an override.
-        let mut cur_effort = match (base_effort, fb_mode) { (_, 2) => None, (Some("max" | "xhigh"), 1) => Some("high"), (e, _) => e };
+        let resolve = |e| match (e, fb_mode) { (_, 2) => None, (Some("max" | "xhigh"), 1) => Some("high"), (e, _) => e };
+        let configured = resolve(self.config.effort.as_deref());
+        // Respect known disabled-effort fallback (fb_mode == 2) even when an override is requested.
+        let mut cur_effort = effort_override.map(resolve).unwrap_or(configured);
+        let mut restore = (cur_effort != configured).then_some(configured);
         let is_effort_err = |e: &anyhow::Error| e.downcast_ref::<ModelApiError>().is_some_and(|ae| ae.is_effort_param_error() || (!has_reasoning && ae.is_reasoning_error()));
+        let is_override_reject = |e: &anyhow::Error| e.downcast_ref::<ModelApiError>().is_some_and(|ae| {
+            matches!(ae.status, 400 | 422) && !ae.is_context_overflow() && !ae.is_policy_rejection() && !ae.is_image_error() && !ae.is_quota_exhausted() && !ae.has(&["signature", "encrypted"])
+        });
         let mut stepped = 0u8;
         let mut reply = loop {
             match self.call_once(session_id, system, &resolved, cur_effort, fast_failover, tools_enabled, cancelled) {
                 Ok(r) => {
-                    if stepped == 1 && effort_override.is_none() { self.effort_fallback.store(1, Ordering::Relaxed); }
+                    if stepped == 1 { self.effort_fallback.store(1, Ordering::Relaxed); }
                     else if stepped == 2 { self.effort_fallback.store(2, Ordering::Relaxed); }
                     break r;
                 }
-                Err(e) if cur_effort.is_some() && is_effort_err(&e) => {
-                    if matches!(cur_effort, Some("max" | "xhigh")) { cur_effort = Some("high"); stepped = 1; }
+                Err(e) if cur_effort.is_some() && (is_effort_err(&e) || (restore.is_some() && is_override_reject(&e))) => {
+                    // Never let a rejected one-shot override poison effort_fallback; restore configured effort first.
+                    if let Some(base) = restore.take() { cur_effort = base; continue; }
+                    if matches!(cur_effort, Some("max" | "xhigh")) && effort_override != Some(Some("high")) { cur_effort = Some("high"); stepped = 1; }
                     else { cur_effort = None; stepped = 2; }
                 }
                 Err(e) => return Err(e),

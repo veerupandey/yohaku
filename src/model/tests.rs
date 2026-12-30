@@ -1167,3 +1167,97 @@ fn ajec_sse_parallel_collision_and_prompt_cache_key_fallback() {
     let live_resp = assemble_responses_sse(LiveCrReader { chunks: cr_chunks, idx: 0, pos: 0 }).unwrap();
     assert_eq!(live_resp["output"][0]["content"][0]["text"], "live-cr");
 }
+
+#[test]
+fn retry_effort_ladder_and_override_safe_fallback() {
+    use super::ModelClient;
+    use crate::test_util::spawn_mock_http;
+    use std::sync::{Arc, Mutex};
+
+    let client_with = |effort: Option<&str>, url: String| {
+        let mut cfg = crate::test_util::mock_provider(url, "mock-eff");
+        cfg.effort = effort.map(str::to_owned);
+        ModelClient::new(cfg).unwrap()
+    };
+
+    // 1. Ladder checks across all configured efforts & fallback modes.
+    let dummy_url = "http://127.0.0.1:1".to_owned();
+    assert_eq!(client_with(Some("max"), dummy_url.clone()).retry_effort(None), Some("high"));
+    assert_eq!(client_with(Some("xhigh"), dummy_url.clone()).retry_effort(None), Some("high"));
+    assert_eq!(client_with(Some("high"), dummy_url.clone()).retry_effort(None), Some("medium"));
+    assert_eq!(client_with(Some("medium"), dummy_url.clone()).retry_effort(None), Some("low"));
+    assert_eq!(client_with(Some("low"), dummy_url.clone()).retry_effort(None), Some("minimal"));
+    assert_eq!(client_with(Some("low"), dummy_url.clone()).retry_effort(Some("minimal")), Some("minimal"));
+    assert_eq!(client_with(Some("minimal"), dummy_url.clone()).retry_effort(None), None);
+    assert_eq!(client_with(Some("none"), dummy_url.clone()).retry_effort(None), None);
+    assert_eq!(client_with(None, dummy_url.clone()).retry_effort(None), None);
+
+    // 2. Config=low, override=minimal rejected via fieldless 400 ("invalid value 'minimal'") AND isolated "expected one of" -> restores low, never poisons fallback!
+    let effs1 = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let e1 = effs1.clone();
+    let url1 = spawn_mock_http(move |step, req| {
+        let e = req.get("reasoning_effort").and_then(|v| v.as_str()).map(str::to_owned);
+        e1.lock().unwrap().push(e.clone());
+        if e.as_deref() == Some("minimal") {
+            if step == 0 { (400, json!({"error": {"message": "invalid value 'minimal'"}})) }
+            else { (422, json!({"error": {"message": "effort: expected one of 'low', 'medium', 'high'"}})) }
+        } else {
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": "OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}))
+        }
+    });
+    let c1 = client_with(Some("low"), url1);
+    let msg = [json!({"role": "user", "content": "hi"})];
+    assert_eq!(c1.complete_with_controls("s1", "sys", &msg, None, None, false, Some(Some("minimal")), true, None).unwrap().text, "OK");
+    assert_eq!(c1.complete_with_controls("s1", "sys", &msg, None, None, false, Some(Some("minimal")), true, None).unwrap().text, "OK");
+    // Subsequent normal call must still send "low" (fallback not poisoned to 2) and explicit Some(None) still omits effort.
+    assert_eq!(c1.complete_with_controls("s1", "sys", &msg, None, None, false, None, true, None).unwrap().text, "OK");
+    assert_eq!(c1.complete_with_controls("s1", "sys", &msg, None, None, false, Some(None), true, None).unwrap().text, "OK");
+    assert_eq!(*effs1.lock().unwrap(), vec![Some("minimal".into()), Some("low".into()), Some("minimal".into()), Some("low".into()), Some("low".into()), None]);
+
+    // 3. Config=max, override=medium rejected AND max rejected -> falls back to high (fb_mode=1), retry_effort skips high -> medium!
+    let effs2 = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let e2 = effs2.clone();
+    let url2 = spawn_mock_http(move |_, req| {
+        let e = req.get("reasoning_effort").and_then(|v| v.as_str()).map(str::to_owned);
+        e2.lock().unwrap().push(e.clone());
+        if matches!(e.as_deref(), Some("medium" | "max")) {
+            (400, json!({"error": {"message": "unsupported reasoning_effort"}}))
+        } else {
+            (200, json!({"choices": [{"message": {"role": "assistant", "content": "HIGH_OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}))
+        }
+    });
+    let c2 = client_with(Some("max"), url2);
+    assert_eq!(c2.complete_with_controls("s2", "sys", &msg, None, None, false, Some(Some("medium")), true, None).unwrap().text, "HIGH_OK");
+    assert_eq!(c2.retry_effort(None), Some("medium"), "fb_mode=1 must step max directly below high");
+    assert_eq!(*effs2.lock().unwrap(), vec![Some("medium".into()), Some("max".into()), Some("high".into())]);
+
+    // 4. Config=max/xhigh with rejected override=high AND rejected configured effort must NOT duplicate "high": high -> max/xhigh -> None!
+    for cfg_eff in ["max", "xhigh"] {
+        let effs_d = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let ed = effs_d.clone();
+        let url_d = spawn_mock_http(move |_, req| {
+            let e = req.get("reasoning_effort").and_then(|v| v.as_str()).map(str::to_owned);
+            ed.lock().unwrap().push(e.clone());
+            if e.is_some() { (400, json!({"error": {"message": "reasoning_effort not supported"}})) }
+            else { (200, json!({"choices": [{"message": {"role": "assistant", "content": "NO_DUP"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}})) }
+        });
+        let cd = client_with(Some(cfg_eff), url_d);
+        assert_eq!(cd.complete_with_controls("sd", "sys", &msg, None, None, false, Some(Some("high")), true, None).unwrap().text, "NO_DUP");
+        assert_eq!(cd.retry_effort(None), None);
+        assert_eq!(cd.complete_with_controls("sd", "sys", &msg, None, None, false, Some(Some("low")), true, None).unwrap().text, "NO_DUP");
+        assert_eq!(*effs_d.lock().unwrap(), vec![Some("high".into()), Some(cfg_eff.into()), None, None]);
+    }
+
+    // 5. Config=None, wrap-up override=low rejected -> restores None cleanly without poisoning fallback.
+    let effs4 = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let e4 = effs4.clone();
+    let url4 = spawn_mock_http(move |_, req| {
+        let e = req.get("reasoning_effort").and_then(|v| v.as_str()).map(str::to_owned);
+        e4.lock().unwrap().push(e.clone());
+        if e.is_some() { (400, json!({"error": {"message": "invalid value 'low'"}})) }
+        else { (200, json!({"choices": [{"message": {"role": "assistant", "content": "WRAP_OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}})) }
+    });
+    let c4 = client_with(None, url4);
+    assert_eq!(c4.complete_with_controls("s4", "sys", &msg, None, None, false, Some(Some("low")), false, None).unwrap().text, "WRAP_OK");
+    assert_eq!(*effs4.lock().unwrap(), vec![Some("low".into()), None]);
+}

@@ -1090,3 +1090,87 @@ fn beat_clippi_pillars_truncation_guard_empty_reasoning_dedup_cache_meter_and_re
     assert_eq!(rmap.len(), 1);
     assert_eq!(rmap.get(&(2, fp)).unwrap().2[0]["signature"], "sig3");
 }
+
+#[test]
+fn v064_reasoning_heavy_truncation_recovery_and_opt_in_wall_budget() {
+    // 1. Pure wall_budget_note boundary & overflow checks.
+    assert_eq!(wall_budget_note(999_999, None), None);
+    assert_eq!(wall_budget_note(999_999, Some(0)), None);
+    assert_eq!(wall_budget_note(749, Some(1)), None);
+    assert!(wall_budget_note(750, Some(1)).unwrap().contains("Wall budget:"));
+    assert!(wall_budget_note(75_000, Some(100)).unwrap().contains("~25s left"));
+    assert!(wall_budget_note(500_000, Some(100)).unwrap().contains("~0s left"));
+    assert_eq!(wall_budget_note(1_000, Some(u64::MAX)), None);
+
+    // 2. End-to-end: heavy-reasoning truncated tool calls step down effort (max -> high -> medium), partial-text preserves
+    //    lowered effort mid-streak, 4 cumulative truncations across a successful tool prove retry counter resets, ATIF matches
+    //    exact retry notes, and wall_budget_s=None emits zero wall notes.
+    let dir = TempDir::new("yh-v064");
+    let paths = SessionPaths::from_root(&dir, "v064");
+    paths.ensure_dirs().unwrap();
+    let atif_path = dir.join("atif.json");
+    let cmd_ok = if cfg!(windows) { "Write-Output ok" } else { "echo ok" }.to_owned();
+    let heavy_rc = "r".repeat(86_355);
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap2 = captured.clone();
+    let (cok, hrc) = (cmd_ok.clone(), heavy_rc);
+    let url = spawn_mock_http(move |step, req| {
+        cap2.lock().unwrap().push(req);
+        match step {
+            // Steps 0 & 1: heavy-reasoning truncated tool calls -> max -> high -> medium, 0 tools executed.
+            0 | 1 => (200, json!({"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning_content": hrc, "tool_calls": [{"id": format!("t{step}"), "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"cat > big.R"}}]}}], "usage": {"prompt_tokens": 500, "completion_tokens": 32768}})),
+            // Step 2: successful tool call resets no_tool_retries and restores max on step 3.
+            2 => (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "ok1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cok}).to_string()}}, {"id": "ok2", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cok}).to_string()}}]}}], "usage": {"prompt_tokens": 600, "completion_tokens": 30}})),
+            // Step 3: pure reasoning exhaustion (3rd cumulative truncation) -> steps max -> high!
+            3 => (200, json!({"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning_content": "spiraling"}}], "usage": {"prompt_tokens": 700, "completion_tokens": 32768}})),
+            // Step 4: partial-text truncation (4th cumulative truncation, proves counter reset!) -> MUST preserve high on step 5!
+            4 => (200, json!({"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "partial draft"}}], "usage": {"prompt_tokens": 750, "completion_tokens": 100}})),
+            // Step 5: tool call succeeds -> restores max on step 6.
+            5 => (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "ok3", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cok}).to_string()}}]}}], "usage": {"prompt_tokens": 800, "completion_tokens": 20}})),
+            _ => (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "V064_DONE"}}], "usage": {"prompt_tokens": 900, "completion_tokens": 10}})),
+        }
+    });
+    let mut cfg = mock_provider(url, "mock-v064");
+    cfg.effort = Some("max".into());
+    let opts = AgentOptions { max_rounds: 20, checkpoint_rounds: 0, atif_path: Some(atif_path.clone()), wall_budget_s: None, ..AgentOptions::default() };
+    let out = run_turn(&ModelClient::new(cfg).unwrap(), &paths, &opts, "solve", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(out.reply, "V064_DONE");
+    let reqs = captured.lock().unwrap();
+    let efforts: Vec<Option<&str>> = reqs.iter().map(|r| r.get("reasoning_effort").and_then(Value::as_str)).collect();
+    assert_eq!(efforts, vec![Some("max"), Some("high"), Some("medium"), Some("max"), Some("high"), Some("high"), Some("max")]);
+    assert!(serde_json::to_string(&reqs[1]).unwrap().contains("Extensive reasoning left insufficient output budget"));
+    assert!(serde_json::to_string(&reqs[4]).unwrap().contains("Reasoning exhausted the output budget"));
+    assert!(!serde_json::to_string(&*reqs).unwrap().contains("Wall budget:"), "wall_budget_s=None must emit zero wall notes");
+    let atif: Value = serde_json::from_str(&fs::read_to_string(&atif_path).unwrap()).unwrap();
+    let user_steps: Vec<&str> = atif["steps"].as_array().unwrap().iter().filter(|s| s["source"] == "user").filter_map(|s| s["message"].as_str()).collect();
+    assert!(user_steps.iter().any(|s| s.contains("Extensive reasoning left insufficient output budget")), "ATIF must match heavy note: {user_steps:?}");
+    assert!(user_steps.iter().any(|s| s.contains("Reasoning exhausted the output budget")), "ATIF must match pure-reasoning note: {user_steps:?}");
+
+    // 3. Opt-in wall_budget_s=1 fires ONCE after >=750ms across multiple tool results and rounds, coexisting with round checkpoints.
+    let p_wb = SessionPaths::from_root(&dir, "wb");
+    p_wb.ensure_dirs().unwrap();
+    let sleep_cmd = if cfg!(windows) { "Start-Sleep -Milliseconds 850" } else { "sleep 0.85" }.to_owned();
+    let wb_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let wr2 = wb_reqs.clone();
+    let (sc, cok2) = (sleep_cmd, cmd_ok);
+    let wb_url = spawn_mock_http(move |step, req| {
+        wr2.lock().unwrap().push(req);
+        match step {
+            0 => (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "w1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": sc}).to_string()}}, {"id": "w2", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cok2}).to_string()}}]}}], "usage": {"prompt_tokens": 50, "completion_tokens": 10}})),
+            1 => (200, json!({"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "w3", "type": "function", "function": {"name": "bash", "arguments": json!({"command": cok2}).to_string()}}]}}], "usage": {"prompt_tokens": 80, "completion_tokens": 10}})),
+            _ => (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "WB_DONE"}}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}})),
+        }
+    });
+    let wb_opts = AgentOptions { max_rounds: 20, checkpoint_rounds: 1, wall_budget_s: Some(1), ..AgentOptions::default() };
+    let wb_out = run_turn(&ModelClient::new(mock_provider(wb_url, "mock-wb")).unwrap(), &p_wb, &wb_opts, "timed", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!(wb_out.reply, "WB_DONE");
+    let wreqs = wb_reqs.lock().unwrap();
+    let r1_msgs = wreqs[1]["messages"].as_array().unwrap();
+    // Only the LAST tool result in round 1 carries both Checkpoint and Wall budget note.
+    assert!(!r1_msgs[r1_msgs.len() - 2]["content"].as_str().unwrap().contains("Wall budget:"));
+    let r1_last = r1_msgs.last().unwrap()["content"].as_str().unwrap();
+    assert!(r1_last.contains("[harness] Checkpoint:") && r1_last.contains("[harness] Wall budget:"), "expected coexistence: {r1_last}");
+    // Round 2 tool result must NOT repeat the wall budget note.
+    let r2_last = wreqs[2]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    assert!(!r2_last.contains("[harness] Wall budget:"), "wall budget note must fire only once: {r2_last}");
+}
