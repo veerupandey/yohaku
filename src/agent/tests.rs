@@ -1173,4 +1173,40 @@ fn v064_reasoning_heavy_truncation_recovery_and_opt_in_wall_budget() {
     // Round 2 tool result must NOT repeat the wall budget note.
     let r2_last = wreqs[2]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
     assert!(!r2_last.contains("[harness] Wall budget:"), "wall budget note must fire only once: {r2_last}");
+    // Wire tool schema omits global `required: ["command"]` so job-N polls/kills never need dummy commands.
+    assert!(wreqs[0]["tools"][0]["function"]["parameters"].get("required").is_none());
+}
+
+#[test]
+fn v066_shell_timing_and_execute_call_validation() {
+    assert_eq!(shell_timing(None, None), (300, 60_000));
+    assert_eq!(shell_timing(Some(0), Some(0)), (300, 60_000));
+    assert_eq!(shell_timing(Some(30), None), (30, 60_000));
+    assert_eq!(shell_timing(Some(90), None), (90, 120_000));
+    assert_eq!(shell_timing(Some(600), None), (600, 120_000));
+    assert_eq!(shell_timing(None, Some(430_000)), (460, 430_000));
+    assert_eq!(shell_timing(Some(300), Some(430_000)), (300, 430_000));
+    assert_eq!(shell_timing(None, Some(3_600_000)), (3600, 3_600_000));
+    assert_eq!(shell_timing(Some(u64::MAX), Some(u64::MAX)), (3600, 3_600_000));
+
+    let dir = TempDir::new("yh-v066-exec");
+    let paths = SessionPaths::from_root(&dir, "v066");
+    paths.ensure_dirs().unwrap();
+    let pool = bash::SessionPool::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let call = |args: Value| ToolCall { id: "c1".into(), name: "bash".into(), arguments: args, parse_error: None };
+
+    // kill=true without session must fail rather than running a fresh shell.
+    let r_kill = execute_call(&pool, &paths, None, "t1", &call(json!({"kill": true, "command": "echo bad"})), &cancel);
+    assert!(r_kill.res.as_ref().unwrap_err().contains("kill=true requires a non-empty 'session'"));
+
+    // Fresh shell requires non-empty command.
+    let r_empty = execute_call(&pool, &paths, None, "t1", &call(json!({})), &cancel);
+    assert!(r_empty.res.as_ref().unwrap_err().contains("missing required non-empty string argument 'command'"));
+    let r_blank = execute_call(&pool, &paths, None, "t1", &call(json!({"command": "   "})), &cancel);
+    assert!(r_blank.res.as_ref().unwrap_err().contains("missing required non-empty string argument 'command'"));
+
+    // Omitted command with session=job-99 reaches job lookup (never fails on missing command).
+    let r_poll = execute_call(&pool, &paths, None, "t1", &call(json!({"session": "job-99", "wait_ms": 0})), &cancel);
+    assert!(r_poll.res.as_ref().unwrap_err().contains("no such job 'job-99'"));
 }

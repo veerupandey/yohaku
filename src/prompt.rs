@@ -50,15 +50,15 @@ fn system_prompt_for(
     // Static, path-free core first so prefix bytes stay identical across sessions/trials and rounds.
     let mut prompt = format!(
         "You are Yohaku, an autonomous agent.\n\
-         - Tool: {shell_line} in `YOHAKU_WORKSPACE` (`timeout_s` 1–3600, default 300; `max_output_bytes`, `pipefail`). Concurrent fresh shells (chain with `&&`) yield after 60s (`wait_ms`) as `job-N`; `session` (`stdin`, `wait_ms`, `until`, `kill`) awaits/kills jobs or stateful shells. Await jobs over sleep-polling; `{bg_example}` outlives exit (sessions/jobs close on exit).\n\
-         - Output & Completion: Excerpts give log paths—slice (`sed`/`tail`/`rg`), don't re-run. Plain text without a tool call ends the run; solve independently, verify every requirement against real artifacts, report outcomes.\n\
-         - Context: Editable `{hist_var}` (early edits bust cache; bad edits revert); `yohaku see <files...>` views images; `[meter]` shows context/cache, `[jobs]` notes completed jobs."
+         - Tool: {shell_line} in `YOHAKU_WORKSPACE` (`timeout_s` 1–3600, 300s default; `max_output_bytes`, `pipefail`). Fresh shells run concurrently (`&&` chains), yielding as still-running `job-N` (`wait_ms` 60s; 120s if `timeout_s>60`). Await/kill `job-N` via `session` before dependents (or stateful shells); `{bg_example}` outlives exit (sessions/jobs exit too).\n\
+         - Output & Completion: Slice truncated logs over rerunning; use `pipefail` filtering tests. Plain text ends the run; solve independently. Before finishing, recheck original requirements, run existing tests, probe edge cases/defaults/errors/interactions, fix gaps, report outcomes.\n\
+         - Context: Editable `{hist_var}` (early edits bust cache; invalid revert); `yohaku see <files...>` views images; `[meter]` usage/cache, `[jobs]` events."
     );
     if has_mem_or_skills {
         prompt.push_str("\n- Memory/Skills: `YOHAKU_GLOBAL_MEMORY`, `YOHAKU_MEMORY`, `YOHAKU_MEMORY_DIR`, `YOHAKU_SESSIONS`, `YOHAKU_SKILLS`.");
     }
     if has_secrets {
-        prompt.push_str("\n- Secrets (blind, auto-redacted): never ask in chat; use `yohaku handoff secret <name>`, `browser`, or `ask \"<q>\" --opt ...`.");
+        prompt.push_str("\n- Secrets (blind, redacted): never ask in chat—use `yohaku handoff secret <name>`, `browser`, or `ask \"<q>\" --opt ...`.");
     }
     if daemon_active {
         prompt.push_str(&format!("\n- Comms/Files: `YOHAKU_INBOX`/`YOHAKU_OUTBOX`; `yohaku react`, `notify`, `emit`, `schedule add [--when <cmd>]` (`{sched_var}`)."));
@@ -82,6 +82,15 @@ fn system_prompt_for(
         format!("workspace={}", paths.workspace.display()),
         format!("history={}", paths.history.display()),
     ];
+    let mut guidance = Vec::new();
+    for group in [&["AGENTS.override.md"][..], &["AGENTS.md", "AGENTS.MD"], &["CLAUDE.md", "CLAUDE.MD"]] {
+        if let Some(&name) = group.iter().find(|n| std::fs::symlink_metadata(paths.workspace.join(n)).is_ok_and(|m| m.is_file())) {
+            guidance.push(name);
+        }
+    }
+    if !guidance.is_empty() {
+        rt.push(format!("guidance=[{}]", guidance.join(", ")));
+    }
     if has_mem_or_skills {
         let mem_list = if memory_files.is_empty() { "none".into() } else if memory_omitted > 0 { format!("{}, +{memory_omitted} more", memory_files.join(", ")) } else { memory_files.join(", ") };
         let skill_list = if skills.is_empty() { "none".into() } else { skills.join(", ") };
@@ -106,20 +115,31 @@ mod tests {
 
     #[test]
     fn system_prompt_is_lean_and_cache_stable() {
-        let paths = SessionPaths::from_root(&PathBuf::from("/tmp/yh"), "default");
+        let paths = SessionPaths::from_root_with_workspace(&PathBuf::from("/tmp/yh"), "default", None);
         // 1. Standalone headless prompt omits dead daemon/handoff/worker/outbox noise and states completion contract.
         let headless = system_prompt_for(&paths, None, "", "", &[], 0, &[], &[], false, false, false, true);
-        assert!(headless.contains("Plain text without a tool call ends the run") && headless.contains("Nothing else is prescribed."));
-        assert!(headless.contains("`job-N`") && headless.contains("`session`") && headless.contains("[jobs]") && headless.contains("setsid nohup cmd") && headless.contains("yohaku see <files...>"));
+        assert!(headless.contains("Plain text ends the run") && headless.contains("Nothing else is prescribed."));
+        assert!(headless.contains("`job-N`") && headless.contains("`pipefail`") && headless.contains("recheck original requirements") && headless.contains("[jobs]") && headless.contains("setsid nohup cmd") && headless.contains("yohaku see <files...>"));
         assert!(!headless.contains("yohaku react") && !headless.contains("yohaku handoff") && !headless.contains("yohaku chat -s <w>"));
         assert!(headless.split_whitespace().count() < 130, "headless prompt was {} words", headless.split_whitespace().count());
+
+        // Repository guidance filenames appear after Runtime: without busting static prefix or touching YOHAKU_WORKSPACE.
+        let gdir = crate::test_util::TempDir::new("yh-prompt-guide");
+        let gpaths = SessionPaths::from_root_with_workspace(&gdir, "g", None);
+        gpaths.ensure_dirs().unwrap();
+        std::fs::write(gpaths.workspace.join("AGENTS.override.md"), "# ov").unwrap();
+        std::fs::write(gpaths.workspace.join("AGENTS.md"), "# guide").unwrap();
+        std::fs::write(gpaths.workspace.join("CLAUDE.md"), "# guide").unwrap();
+        let guided = system_prompt_for(&gpaths, None, "", "", &[], 0, &[], &[], false, false, false, true);
+        assert_eq!(headless.split("\n\nRuntime:").next(), guided.split("\n\nRuntime:").next());
+        assert!(guided.contains("guidance=[AGENTS.override.md, AGENTS.md, CLAUDE.md]"));
 
         // macOS prompt avoids Linux-only setsid while keeping nohup.
         let mac = system_prompt_for(&paths, None, "", "", &[], 0, &[], &[], false, false, false, false);
         assert!(mac.contains("nohup cmd") && !mac.contains("setsid nohup"));
 
         // Cross-session static prefix before Runtime: is 100% byte-identical across different workspaces!
-        let paths2 = SessionPaths::from_root(&PathBuf::from("/tmp/other-trial"), "bench2");
+        let paths2 = SessionPaths::from_root_with_workspace(&PathBuf::from("/tmp/other-trial"), "bench2", None);
         let headless2 = system_prompt_for(&paths2, None, "", "", &[], 0, &[], &[], false, false, false, true);
         assert_eq!(headless.split("\n\nRuntime:").next(), headless2.split("\n\nRuntime:").next());
 
@@ -136,8 +156,8 @@ mod tests {
         let b = system_prompt_for(&paths, Some(&ep), "pref", "note", &["new.md".into()], 0, &skills, &secrets, true, false, false, true);
         assert_eq!(a.split("\n\nRuntime:").next(), b.split("\n\nRuntime:").next(), "static prefix + memory must stay byte-identical");
 
-        let win = system_prompt_for(&paths, None, "pref", "note", &mem_files, 2, &skills, &secrets, true, false, true, false);
-        assert!(win.contains("PowerShell") && win.contains("$env:YOHAKU_CHROME_PROFILE") && win.contains("Start-Process") && win.contains("+2 more"));
+        let win = system_prompt_for(&gpaths, None, "pref", "note", &mem_files, 2, &skills, &secrets, true, false, true, false);
+        assert!(win.contains("PowerShell") && win.contains("$env:YOHAKU_CHROME_PROFILE") && win.contains("Start-Process") && win.contains("+2 more") && win.contains("guidance=[AGENTS.override.md, AGENTS.md, CLAUDE.md]"));
         assert!(win.split_whitespace().count() < 200, "windows prompt was {} words", win.split_whitespace().count());
     }
 }

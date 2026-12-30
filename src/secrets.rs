@@ -218,19 +218,21 @@ impl Redactor {
         let (mut raw_pats, mut dec_pats): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
         let mut add = |val: &str| {
             raw_pats.push(val.as_bytes().to_vec());
-            dec_pats.push(val.as_bytes().to_vec());
-            let enc: String = url::form_urlencoded::byte_serialize(val.as_bytes()).collect();
-            if enc != val { raw_pats.push(enc.into_bytes()); }
-            if let Ok(js) = serde_json::to_string(val) {
-                let inner = js.trim_matches('"');
-                if inner != val && inner.len() >= 4 { raw_pats.push(inner.as_bytes().to_vec()); }
+            if val.len() >= 4 {
+                dec_pats.push(val.as_bytes().to_vec());
+                let enc: String = url::form_urlencoded::byte_serialize(val.as_bytes()).collect();
+                if enc != val { raw_pats.push(enc.into_bytes()); }
+                if let Ok(js) = serde_json::to_string(val) {
+                    let inner = js.trim_matches('"');
+                    if inner != val && inner.len() >= 4 { raw_pats.push(inner.as_bytes().to_vec()); }
+                }
             }
         };
-        for val in secrets.values().filter(|v| v.len() >= 4) {
+        for val in secrets.values().filter(|v| !v.is_empty()) {
             add(val);
             if val.contains("\r\n") {
                 let lf = val.replace("\r\n", "\n");
-                if lf.len() >= 4 { add(&lf); }
+                if !lf.is_empty() { add(&lf); }
             }
         }
         Self::from_matchers(AcMatcher::build(raw_pats.iter().map(Vec::as_slice)), AcMatcher::build(dec_pats.iter().map(Vec::as_slice)))

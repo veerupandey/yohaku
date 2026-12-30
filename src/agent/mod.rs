@@ -468,7 +468,7 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
             "round={round_no}/{max_rounds} remaining={remaining} turn_tools={turn_tools} turn_elapsed={turn_elapsed} {}",
             state.meter.compact_model_line_with_cache(active_cfg.context_window, state.history.len() + rendered_bodies.len() + extra_after.len() + observed.len(), last_cache_pct, Some(next_ctx_est)),
         );
-        let job_notices = bash_sessions.take_job_notices();
+        let job_notices = bash_sessions.take_job_notices().map(|n| post_redactor.redact_str(&n).into_owned());
         for (idx, (tid, mut base)) in rendered_bodies.into_iter().enumerate() {
             if idx == last_idx {
                 if let Some(n) = &job_notices { base.push('\n'); base.push_str(n); }
@@ -736,11 +736,26 @@ fn parse_opt_u64(v: &Value) -> Option<u64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
 }
 
+/// Resolves `(hard_timeout_s, yield_ms)` for a fresh managed bash call.
+/// Explicit `timeout_s` always caps the hard deadline; omitted `timeout_s` is lifted to accommodate
+/// large `wait_ms` (`+30s` grace, clamped `300..=3600`); explicit `timeout_s > 60` without `wait_ms`
+/// uses a 120s first-yield window so medium builds finish synchronously without job-control churn.
+fn shell_timing(timeout_s: Option<u64>, wait_ms: Option<u64>) -> (u64, u64) {
+    let hard = timeout_s.filter(|&s| s > 0).map(|s| s.min(3600));
+    let wait = wait_ms.filter(|&ms| ms > 0).map(|ms| ms.min(3_600_000));
+    let timeout = hard.unwrap_or_else(|| {
+        wait.map_or(300, |ms| ms.div_ceil(1000).saturating_add(30).clamp(300, 3600))
+    });
+    let yield_ms = wait.unwrap_or_else(|| if hard.is_some_and(|s| s > 60) { 120_000 } else { 60_000 });
+    (timeout, yield_ms)
+}
+
 fn execute_call(pool: &bash::SessionPool, paths: &SessionPaths, chrome: Option<&chrome_cdp::ChromeEndpoints>, turn_id: &str, call: &ToolCall, cancelled: &Arc<AtomicBool>) -> ToolResult {
     let err_res = |msg: String| ToolResult { id: call.id.clone(), cmd: String::new(), res: Err(json!({"error": msg}).to_string()) };
     if call.name != "bash" { return err_res(format!("unknown tool '{}'; only 'bash' is available", call.name)); }
     if let Some(err) = &call.parse_error { return err_res(err.clone()); }
     let max_output_bytes = parse_opt_u64(&call.arguments["max_output_bytes"]).map(|n| n as usize);
+    let kill = call.arguments["kill"].as_bool().unwrap_or(false);
     if let Some(sname) = call.arguments["session"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         let command = call.arguments["command"].as_str().unwrap_or("");
         let until: Vec<String> = match &call.arguments["until"] {
@@ -748,16 +763,19 @@ fn execute_call(pool: &bash::SessionPool, paths: &SessionPaths, chrome: Option<&
             Value::Array(arr) => arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).take(16).map(str::to_owned).collect(),
             _ => Vec::new(),
         };
-        let res = bash::run_session_call(pool, paths, chrome, Some(turn_id), &call.id, sname, command, call.arguments["stdin"].as_str(), parse_opt_u64(&call.arguments["wait_ms"]), &until, call.arguments["kill"].as_bool().unwrap_or(false), max_output_bytes, cancelled)
+        let res = bash::run_session_call(pool, paths, chrome, Some(turn_id), &call.id, sname, command, call.arguments["stdin"].as_str(), parse_opt_u64(&call.arguments["wait_ms"]), &until, kill, max_output_bytes, cancelled)
             .map_err(|err| json!({"error": format!("{err:#}")}).to_string());
         return ToolResult { id: call.id.clone(), cmd: format!("session:{sname} {command}"), res };
     }
-    let Some(command) = call.arguments["command"].as_str() else {
+    if kill {
+        return err_res("kill=true requires a non-empty 'session' (named persistent session or yielded job-N)".into());
+    }
+    let Some(command) = call.arguments["command"].as_str().filter(|s| !s.trim().is_empty()) else {
         let keys: Vec<&str> = call.arguments.as_object().map(|m| m.keys().map(String::as_str).collect()).unwrap_or_default();
-        return err_res(format!("missing required string argument 'command' (got keys: {keys:?})"));
+        return err_res(format!("missing required non-empty string argument 'command' (got keys: {keys:?})"));
     };
-    let timeout_s = parse_opt_u64(&call.arguments["timeout_s"]).filter(|&n| n >= 1).unwrap_or(300);
-    let res = bash::run_managed_call_in_turn(pool, paths, chrome, Some(turn_id), &call.id, command, timeout_s, parse_opt_u64(&call.arguments["wait_ms"]), max_output_bytes, call.arguments["pipefail"].as_bool().unwrap_or(false), cancelled)
+    let (timeout_s, yield_ms) = shell_timing(parse_opt_u64(&call.arguments["timeout_s"]), parse_opt_u64(&call.arguments["wait_ms"]));
+    let res = bash::run_managed_call_in_turn(pool, paths, chrome, Some(turn_id), &call.id, command, timeout_s, Some(yield_ms), max_output_bytes, call.arguments["pipefail"].as_bool().unwrap_or(false), cancelled)
         .map_err(|err| json!({"error": format!("{err:#}")}).to_string());
     ToolResult { id: call.id.clone(), cmd: command.to_owned(), res }
 }

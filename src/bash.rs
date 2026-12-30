@@ -52,7 +52,14 @@ impl BashResult {
         if paths_safe && compact_receipts_enabled() {
             let cleaned = clean_terminal_preview(&self.output);
             if Self::is_compact_safe(&cleaned) {
-                let mut compact = format!("exit={}", self.exit_code);
+                let is_live_job = self.bg_process_alive
+                    && self.session_tag.as_deref().is_some_and(|t| {
+                        t.strip_prefix("job-")
+                            .and_then(|r| r.split_once(' ').map(|(n, _)| n))
+                            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                            && t.contains("alive=true")
+                    });
+                let mut compact = if is_live_job { "running".to_owned() } else { format!("exit={}", self.exit_code) };
                 if let Some(sig) = self.killed_by_signal.and_then(signal_name) { compact.push_str(" sig="); compact.push_str(sig); }
                 if let Some(tag) = &self.session_tag { compact.push_str(" session="); compact.push_str(tag); }
                 if self.bg_process_alive && self.session_tag.is_none() { compact.push_str(" bg=alive"); }
@@ -550,7 +557,7 @@ struct JobState { result: Option<std::result::Result<BashResult, String>>, annou
 
 struct ManagedJob {
     state: Mutex<JobState>, cv: Condvar, cancel: Arc<AtomicBool>, tail: Arc<Mutex<LiveTail>>,
-    run_dir: PathBuf, started: Instant, timeout_s: u64, worker: Mutex<Option<thread::JoinHandle<()>>>,
+    run_dir: PathBuf, started: Instant, timeout_s: u64, cmd_hash: u64, worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl ManagedJob {
@@ -579,7 +586,7 @@ impl ManagedJob {
         until.iter().take(16).find(|p| !p.is_empty() && txt.contains(p.as_str())).cloned()
     }
 
-    fn report(&self, name: &str, out_budget: usize, matched: Option<&str>, initial_yield: bool, kill_requested: bool) -> Result<BashResult> {
+    fn report(&self, name: &str, out_budget: usize, matched: Option<&str>, initial_yield: bool, kill_requested: bool, command_ignored: bool) -> Result<BashResult> {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(res) = st.result.clone() {
@@ -591,7 +598,9 @@ impl ManagedJob {
                     r.output = format_raw_head_tail_bounded(r.output.as_bytes(), r.output.as_bytes(), r.output.len(), out_budget, 25, &format!("logs in {}", self.run_dir.display()));
                 }
                 let was_killed = kill_requested && r.cancelled;
-                r.session_tag = Some(if was_killed { format!("{name} alive=false killed=true") } else { format!("{name} alive=false") });
+                let mut tag = if was_killed { format!("{name} alive=false killed=true") } else { format!("{name} alive=false") };
+                if command_ignored { tag.push_str(" command_ignored=true"); }
+                r.session_tag = Some(tag);
                 return Ok(r);
             }
         }
@@ -601,9 +610,13 @@ impl ManagedJob {
         let cpu_tag = pgid_cpu_ms(pid).map_or_else(String::new, |ms| format!(" cpu={:.1}s", ms as f64 / 1000.0));
         let mut tag = format!("{name} alive=true elapsed={elapsed_s}s silent={silent_s}s{cpu_tag}");
         if initial_yield { tag.push_str(" yielded=true"); }
+        if command_ignored { tag.push_str(" command_ignored=true"); }
         if let Some(pat) = matched { tag.push_str(&format!(" matched={}", pat.replace(['\n', '\r'], " "))); }
         let note = format!("logs in {}", self.run_dir.display());
-        let hint = initial_yield.then(|| format!("[still running as {name}: await with session=\"{name}\" command=\"\" wait_ms=60000 (or until=[...]), or kill=true; hard timeout {}s]", self.timeout_s));
+        let hint = initial_yield.then(|| format!(
+            "[still running as {name}; hard timeout {}s]\nAwait: {{\"session\":\"{name}\",\"wait_ms\":120000}}\nKill: {{\"session\":\"{name}\",\"kill\":true}}",
+            self.timeout_s
+        ));
         let body_budget = out_budget.saturating_sub(hint.as_ref().map_or(0, |h| h.len() + 1));
         let prefix = if dropped > 0 { format!("[dropped {dropped} earlier unread bytes; {note}]\n") } else { String::new() };
         let s = String::from_utf8_lossy(&raw);
@@ -626,6 +639,7 @@ impl ManagedJob {
 pub struct SessionPool {
     sessions: Mutex<HashMap<String, Arc<PersistentSession>>>,
     jobs: Mutex<Vec<Arc<ManagedJob>>>,
+    dup_hashes: Mutex<Vec<u64>>,
 }
 impl SessionPool {
     pub fn active_run_dirs(&self) -> Vec<PathBuf> {
@@ -642,8 +656,14 @@ impl SessionPool {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let live = jobs.iter().filter(|j| j.state.lock().unwrap_or_else(|e| e.into_inner()).result.is_none()).count();
         if live >= MAX_LIVE_JOBS || job.state.lock().unwrap_or_else(|e| e.into_inner()).result.is_some() { return None; }
+        let has_live_dup = jobs.iter().any(|j| j.cmd_hash == job.cmd_hash && j.state.lock().unwrap_or_else(|e| e.into_inner()).result.is_none());
         jobs.push(job.clone());
-        Some(format!("job-{}", jobs.len()))
+        let name = format!("job-{}", jobs.len());
+        if has_live_dup {
+            let mut dh = self.dup_hashes.lock().unwrap_or_else(|e| e.into_inner());
+            if !dh.contains(&job.cmd_hash) { dh.push(job.cmd_hash); }
+        }
+        Some(name)
     }
 
     fn has_other_job_news(&self, exclude: &Arc<ManagedJob>) -> bool {
@@ -658,19 +678,54 @@ impl SessionPool {
         for (i, j) in jobs.iter().enumerate() {
             let mut st = j.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.announced { continue; }
-            let status = match &st.result {
+            let (status, tail) = match &st.result {
                 None => continue,
-                Some(Ok(r)) if r.timed_out => format!("timed_out({}s)", r.duration_ms / 1000),
-                Some(Ok(r)) if r.cancelled => "cancelled".into(),
-                Some(Ok(r)) => format!("exit={}({}s)", r.exit_code, r.duration_ms / 1000),
-                Some(Err(_)) => "error".into(),
+                Some(Ok(r)) => {
+                    let s = if r.timed_out { format!("timed_out({}s)", r.duration_ms / 1000) }
+                        else if r.cancelled { "cancelled".into() }
+                        else { format!("exit={}({}s)", r.exit_code, r.duration_ms / 1000) };
+                    let clean = clean_terminal_preview(&r.output);
+                    let snippet = if !clean.trim().is_empty() && BashResult::is_compact_safe(&clean) {
+                        let collapsed: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let slice = if collapsed.len() > 120 {
+                            &collapsed[ceil_char_boundary(&collapsed, collapsed.len() - 120)..]
+                        } else { &collapsed };
+                        format!(" tail=\"{}\"", slice.replace('"', "'"))
+                    } else if !r.output.trim().is_empty() {
+                        let safe_dir: String = j.run_dir.display().to_string().chars().filter(|c| !c.is_control()).collect();
+                        format!(" logs={safe_dir}")
+                    } else { String::new() };
+                    (s, snippet)
+                }
+                Some(Err(_)) => ("error".into(), String::new()),
             };
             st.announced = true;
             drop(st);
             j.join_worker();
-            notices.push(format!("job-{}:{status}", i + 1));
+            notices.push(format!("job-{}:{status}{tail}", i + 1));
         }
-        (!notices.is_empty()).then(|| format!("[jobs] {}", notices.join(" ")))
+        // Revalidate duplicate-running hashes against currently live jobs so we never recommend awaiting a finished job.
+        for h in std::mem::take(&mut *self.dup_hashes.lock().unwrap_or_else(|e| e.into_inner())) {
+            let live_ids: Vec<String> = jobs.iter().enumerate()
+                .filter(|(_, j)| j.cmd_hash == h && j.state.lock().unwrap_or_else(|e| e.into_inner()).result.is_none())
+                .map(|(i, _)| format!("job-{}", i + 1))
+                .collect();
+            if live_ids.len() >= 2 {
+                let first = &live_ids[0];
+                notices.push(format!(
+                    "Same command already running as {}; await {} with {{\"session\":\"{}\",\"wait_ms\":120000}}.",
+                    live_ids.join(", "), first, first
+                ));
+            }
+        }
+        drop(jobs);
+        if notices.is_empty() { return None; }
+        let mut line = format!("[jobs] {}", notices.join(" | "));
+        if line.len() > 512 {
+            line.truncate(floor_char_boundary(&line, 509));
+            line.push_str("...");
+        }
+        Some(line)
     }
 }
 impl Drop for SessionPool {
@@ -697,7 +752,7 @@ pub fn run_managed_call_in_turn(
     let job = Arc::new(ManagedJob {
         state: Mutex::new(JobState::default()), cv: Condvar::new(), cancel: Arc::new(AtomicBool::new(false)),
         tail: Arc::new(Mutex::new(LiveTail::new())), run_dir, started: Instant::now(), timeout_s: timeout_clamped,
-        worker: Mutex::new(None),
+        cmd_hash: crate::memory::fnv1a_64(command.trim().as_bytes()), worker: Mutex::new(None),
     });
     let (j2, p2, c2, tc2, tid2, cid2, cmd2) = (job.clone(), paths.clone(), chrome.cloned(), cancelled.clone(), turn_id.map(str::to_owned), call_id.to_owned(), command.to_owned());
     let Ok(handle) = thread::Builder::new().name("bash-job".into()).spawn(move || {
@@ -720,7 +775,7 @@ pub fn run_managed_call_in_turn(
             return Ok(BashResult::cancelled(job.started.elapsed().as_millis() as u64));
         }
         if let Some(name) = pool.promote_job(&job) {
-            return job.report(&name, out_budget, None, true, false);
+            return job.report(&name, out_budget, None, true, false, false);
         }
         deadline = None;
     }
@@ -859,13 +914,15 @@ pub fn run_session_call(
     if let Some(n) = key.strip_prefix("job-").and_then(|s| s.parse::<usize>().ok()) {
         let job = n.checked_sub(1).and_then(|i| pool.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(i).cloned())
             .with_context(|| format!("no such job '{key}' (job-N names are reserved for yielded commands)"))?;
-        if !command.trim().is_empty() || stdin_text.is_some_and(|s| !s.is_empty()) {
-            bail!("job '{key}' has no stdin; pass command=\"\" to await it, kill=true to terminate, or run a separate call");
-        }
+        let has_real_cmd = !matches!(command.trim(), "" | "true" | ":");
         if kill {
-            job.cancel.store(true, Ordering::Relaxed);
+            let was_unfinished = job.state.lock().unwrap_or_else(|e| e.into_inner()).result.is_none();
+            let initiated_kill = !job.cancel.swap(true, Ordering::Relaxed) && was_unfinished;
             job.wait(Some(Instant::now() + Duration::from_secs(5)), || false);
-            return job.report(&key, out_budget, None, false, true);
+            return job.report(&key, out_budget, None, false, initiated_kill, has_real_cmd);
+        }
+        if has_real_cmd || stdin_text.is_some_and(|s| !s.is_empty()) {
+            bail!("{key} is already running and has no stdin. Await with {{\"session\":\"{key}\",\"wait_ms\":120000}} or kill with {{\"session\":\"{key}\",\"kill\":true}}. Run other commands separately.");
         }
         let wait_dur = Duration::from_millis(wait_ms.unwrap_or(if until.is_empty() { DEFAULT_YIELD_MS } else { 30_000 }).min(3_600_000));
         let end = Instant::now() + wait_dur;
@@ -877,7 +934,7 @@ pub fn run_session_call(
             });
             if matched.is_none() { matched = job.match_until(until); }
         }
-        return job.report(&key, out_budget, matched.as_deref(), false, false);
+        return job.report(&key, out_budget, matched.as_deref(), false, false, false);
     }
 
     if kill {
@@ -1390,8 +1447,13 @@ mod tests {
         let paths = SessionPaths::from_root(&dir, "jobs");
         paths.ensure_dirs().unwrap();
         secrets::set(&dir, "job_tok", "JobSecret#77").unwrap();
+        secrets::set(&dir, "pin", "Z9!").unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let pool = SessionPool::default();
+
+        // 0. Persistent session named `job-build` is NOT a numeric managed job and keeps `exit=0`.
+        let fake_job_sess = BashResult { exit_code: 0, bg_process_alive: true, session_tag: Some("job-build alive=true".into()), ..BashResult::default() };
+        assert!(fake_job_sess.format_for_model().starts_with("exit=0 session=job-build alive=true"));
 
         // 1. Fast call returns ordinary BashResult with no session_tag.
         let fast_cmd = if cfg!(windows) { "Write-Output FAST_OK" } else { "echo FAST_OK" };
@@ -1407,12 +1469,17 @@ mod tests {
         };
         let ry = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_slow", slow_cmd, 10, Some(200), Some(1024), false, &cancel).unwrap();
         assert!(ry.session_tag.as_deref().is_some_and(|t| t.starts_with("job-1 alive=true") && t.contains("yielded=true")), "tag={:?}", ry.session_tag);
-        assert!(ry.output.len() <= 1024 && !ry.output.contains("JobSecret#77") && ry.output.contains("still running as job-1"), "out={}", ry.output);
-        // Reserved job-N rejects stdin/command and unknown job-99 fails without spawning a shell.
+        assert!(ry.output.len() <= 1024 && !ry.output.contains("JobSecret#77") && ry.output.contains("still running as job-1") && ry.output.contains("Await:") && ry.output.contains("Kill:"), "out={}", ry.output);
+        let ry_fmt = ry.format_for_model();
+        assert!(ry_fmt.starts_with("running session=job-1") && !ry_fmt.starts_with("exit=0"), "live job must never render as exit=0: {ry_fmt}");
+        // Reserved job-N accepts dummy poll commands ("true", ":", ""), rejects real commands/stdin, and unknown job-99 fails without spawning a shell.
+        assert!(run_session_call(&pool, &paths, None, Some("t1"), "c_dummy1", "job-1", "true", None, Some(0), &[], false, None, &cancel).is_ok());
+        assert!(run_session_call(&pool, &paths, None, Some("t1"), "c_dummy2", "job-1", ":", None, Some(0), &[], false, None, &cancel).is_ok());
         assert!(run_session_call(&pool, &paths, None, Some("t1"), "c_bad1", "job-1", "echo nope", None, Some(500), &[], false, None, &cancel).is_err());
         assert!(run_session_call(&pool, &paths, None, Some("t1"), "c_bad2", "job-99", "", None, Some(500), &[], false, None, &cancel).is_err());
         let rd = run_session_call(&pool, &paths, None, Some("t1"), "c_wait", "job-1", "", None, Some(10_000), &[], false, None, &cancel).unwrap();
         assert!(rd.session_tag.as_deref() == Some("job-1 alive=false") && rd.exit_code == 0 && rd.output.contains("PART2") && !rd.output.contains("JobSecret#77"));
+        assert!(rd.format_for_model().starts_with("exit=0 session=job-1 alive=false"));
         assert!(pool.take_job_notices().is_none(), "polled terminal job must not emit a duplicate [jobs] notice");
         // kill=true on an already-completed job must NOT mislabel it killed=true!
         let rk_done = run_session_call(&pool, &paths, None, Some("t1"), "c_kdone", "job-1", "", None, None, &[], true, None, &cancel).unwrap();
@@ -1423,54 +1490,76 @@ mod tests {
         let rto = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_to", to_cmd, 1, Some(5_000), None, false, &cancel).unwrap();
         assert!(rto.timed_out && rto.session_tag.is_none());
 
-        // 4. Unpolled yielded job hits hard timeout in background -> emits once; early-wake triggers when another job exits; concurrent kill wakes long poll immediately!
-        let unpolled = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_bg_to", to_cmd, 1, Some(150), None, false, &cancel).unwrap();
+        // 4. Unpolled yielded job hits hard timeout in background -> emits once; duplicate live command emits advisory ONLY while both live; early-wake triggers when another job exits; concurrent kill ignores real command text and wakes long poll immediately!
+        let unpolled = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_bg_to", to_cmd, 2, Some(150), None, false, &cancel).unwrap();
         assert!(unpolled.session_tag.as_deref().is_some_and(|t| t.starts_with("job-2 alive=true")));
         let long_waiter = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_long", to_cmd, 30, Some(150), None, false, &cancel).unwrap();
         assert!(long_waiter.session_tag.as_deref().is_some_and(|t| t.starts_with("job-3 alive=true")));
+        let dup_n = pool.take_job_notices().expect("expected duplicate live-job notice while job-2 and job-3 both live");
+        assert!(dup_n.contains("Same command already running as job-2, job-3") && dup_n.len() <= 512, "dup_n={dup_n}");
         let t0 = Instant::now();
         let rw = run_session_call(&pool, &paths, None, Some("t1"), "c_wake", "job-3", "", None, Some(8_000), &[], false, None, &cancel).unwrap();
-        assert!(t0.elapsed() < Duration::from_secs(4), "waiting on job-3 must wake early when job-2 finishes");
+        assert!(t0.elapsed() < Duration::from_secs(5), "waiting on job-3 must wake early when job-2 finishes");
         assert!(rw.session_tag.as_deref().is_some_and(|t| t.starts_with("job-3 alive=true")));
         let n1 = pool.take_job_notices().expect("expected job-2 timed_out notice");
-        assert!(n1.contains("job-2:timed_out"), "notice={n1}");
+        assert!(n1.contains("job-2:timed_out") && !n1.contains("Same command already running"), "notice={n1}");
         assert!(pool.take_job_notices().is_none(), "notice must be emitted once");
-        // Concurrent long poll (30s) vs immediate wait_ms=0 poll (must return in <500ms!) AND kill=true (must wake & cancel in <4s!).
+        // Concurrent long poll (30s) vs immediate wait_ms=0 poll (must return in <500ms!) AND kill=true with real command text (must kill WITHOUT running command and tag command_ignored=true!).
+        let forbidden = dir.join("must-not-run.flag");
+        let kill_cmd = if cfg!(windows) { format!("Set-Content -Path '{}' -Value bad", forbidden.display()) } else { format!("touch '{}'", forbidden.display()) };
         let tk = Instant::now();
         let (poll_r, zero_dur, kill_r) = thread::scope(|s| {
             let p = s.spawn(|| run_session_call(&pool, &paths, None, Some("t1"), "c_lpoll", "job-3", "", None, Some(30_000), &[], false, None, &cancel).unwrap());
             thread::sleep(Duration::from_millis(80));
             let tz = Instant::now();
-            let rz = run_session_call(&pool, &paths, None, Some("t1"), "c_zpoll", "job-3", "", None, Some(0), &[], false, None, &cancel).unwrap();
+            let rz = run_session_call(&pool, &paths, None, Some("t1"), "c_zpoll", "job-3", "true", None, Some(0), &[], false, None, &cancel).unwrap();
             let zd = tz.elapsed();
             assert!(rz.session_tag.as_deref().is_some_and(|t| t.starts_with("job-3 alive=true")));
-            let k = run_session_call(&pool, &paths, None, Some("t1"), "c_kill", "job-3", "", None, None, &[], true, None, &cancel).unwrap();
+            let k = run_session_call(&pool, &paths, None, Some("t1"), "c_kill", "job-3", &kill_cmd, None, None, &[], true, None, &cancel).unwrap();
             (p.join().unwrap(), zd, k)
         });
         assert!(zero_dur < Duration::from_millis(500), "wait_ms=0 poll blocked behind concurrent 30s poll: {zero_dur:?}");
         assert!(tk.elapsed() < Duration::from_secs(4), "concurrent kill starved behind long poll: {:?}", tk.elapsed());
-        assert_eq!(kill_r.session_tag.as_deref(), Some("job-3 alive=false killed=true"));
+        assert_eq!(kill_r.session_tag.as_deref(), Some("job-3 alive=false killed=true command_ignored=true"));
+        assert!(!forbidden.exists(), "kill=true must never execute supplied command text");
         assert!(poll_r.session_tag.as_deref().is_some_and(|t| t.starts_with("job-3 alive=")));
+        // Repeating kill=true on an already-cancelled job must NOT report killed=true again!
+        let rk_repeat = run_session_call(&pool, &paths, None, Some("t1"), "c_krep", "job-3", "", None, None, &[], true, None, &cancel).unwrap();
+        assert_eq!(rk_repeat.session_tag.as_deref(), Some("job-3 alive=false"));
 
-        // 5. Unconditional buffered `until` match with wait_ms=0 + live job Drop cleanup + /proc/stat hostile-name parser + [jobs] spoof guard.
-        let ready_flag = dir.join("ready.flag");
-        let ready_cmd = if cfg!(windows) {
-            format!(
-                "Start-Sleep -Milliseconds 350; Write-Output READY_AFTER_YIELD; Set-Content -Path '{}' -Value ok; Start-Sleep -Seconds 5",
-                ready_flag.display()
-            )
+        // Unobserved completed job notice includes bounded redacted output tail (redacting BOTH long and 3-byte blind secrets!) and completed job does NOT trigger duplicate-running notice.
+        let quick_bg = if cfg!(windows) {
+            "Start-Sleep -Milliseconds 350; Write-Output ('BG_DONE ' + $env:YOHAKU_SECRET_JOB_TOK + ' ' + $env:YOHAKU_SECRET_PIN)"
         } else {
-            format!("sleep 0.35; echo READY_AFTER_YIELD; touch '{}'; sleep 5", ready_flag.display())
+            "sleep 0.35; echo \"BG_DONE $YOHAKU_SECRET_JOB_TOK $YOHAKU_SECRET_PIN\""
         };
-        let r_u = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_until", &ready_cmd, 30, Some(100), None, false, &cancel).unwrap();
-        assert!(r_u.session_tag.as_deref().is_some_and(|t| t.starts_with("job-4 alive=true")) && !r_u.output.contains("READY_AFTER_YIELD"));
-        let wait_flag = Instant::now();
-        while !ready_flag.exists() && wait_flag.elapsed() < Duration::from_secs(8) {
-            thread::sleep(Duration::from_millis(50));
+        let r_bg = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_bg_done", quick_bg, 15, Some(100), None, false, &cancel).unwrap();
+        assert!(r_bg.session_tag.as_deref().is_some_and(|t| t.starts_with("job-4 alive=true")));
+        let bg_wait = Instant::now();
+        let mut bg_notice = None;
+        while bg_notice.is_none() && bg_wait.elapsed() < Duration::from_secs(8) {
+            thread::sleep(Duration::from_millis(100));
+            bg_notice = pool.take_job_notices();
         }
-        assert!(ready_flag.exists(), "ready_cmd never reached marker");
-        thread::sleep(Duration::from_millis(150));
-        let ru2 = run_session_call(&pool, &paths, None, Some("t1"), "c_u2", "job-4", "", None, Some(0), &["READY_AFTER_YIELD".into()], false, None, &cancel).unwrap();
+        let bg_n = bg_notice.expect("expected unobserved job-4 completion notice");
+        assert!(bg_n.contains("job-4:exit=0") && bg_n.contains("BG_DONE") && !bg_n.contains("JobSecret#77") && !bg_n.contains("Z9!") && bg_n.len() <= 512, "bg_n={bg_n}");
+
+        // 5. Unconditional buffered `until` match with wait_ms=0 (condition-synchronized via LiveTail peek, zero sleep race on Windows!) + live job Drop cleanup + /proc/stat hostile-name parser + [jobs] spoof guard.
+        let ready_cmd = if cfg!(windows) {
+            "Start-Sleep -Milliseconds 350; Write-Output READY_AFTER_YIELD; Start-Sleep -Seconds 5"
+        } else {
+            "sleep 0.35; echo READY_AFTER_YIELD; sleep 5"
+        };
+        let r_u = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_until", ready_cmd, 30, Some(100), None, false, &cancel).unwrap();
+        assert!(r_u.session_tag.as_deref().is_some_and(|t| t.starts_with("job-5 alive=true")) && !r_u.output.contains("READY_AFTER_YIELD"));
+        let j5 = pool.jobs.lock().unwrap()[4].clone();
+        let wait_buf = Instant::now();
+        while wait_buf.elapsed() < Duration::from_secs(8) {
+            let (_, bytes) = j5.tail.lock().unwrap().unseen();
+            if bytes.windows(b"READY_AFTER_YIELD".len()).any(|w| w == b"READY_AFTER_YIELD") { break; }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let ru2 = run_session_call(&pool, &paths, None, Some("t1"), "c_u2", "job-5", "", None, Some(0), &["READY_AFTER_YIELD".into()], false, None, &cancel).unwrap();
         assert!(ru2.session_tag.as_deref().is_some_and(|t| t.contains("matched=READY_AFTER_YIELD")), "tag={:?}", ru2.session_tag);
         let drop_t0 = Instant::now();
         drop(pool);

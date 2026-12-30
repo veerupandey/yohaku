@@ -278,17 +278,16 @@ pub(super) fn bash_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "command": {"type": "string", "description": "Shell command to run in YOHAKU_WORKSPACE (empty string \"\" to await/kill an existing session or yielded job-N)"},
-            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Optional hard-kill timeout in seconds for ordinary calls (default 300)"},
-            "session": {"type": "string", "description": "Optional persistent shell session name, or yielded job-N to await or kill"},
-            "stdin": {"type": "string", "description": "Optional verbatim text written to an active session's stdin"},
-            "wait_ms": {"type": "integer", "minimum": 0, "maximum": 3600000, "description": "Optional wait duration in ms (session: default 30000 with until else 2000; ordinary call: default 60000 before yielding, 0 uses default; job-N: default 30000 with until else 60000, 0 polls immediately)"},
+            "command": {"type": "string", "description": "Shell command to run in YOHAKU_WORKSPACE (required for fresh shells; omit when awaiting or killing yielded job-N)"},
+            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Optional hard-kill timeout in seconds for fresh calls (default 300; lifted if wait_ms exceeds it)"},
+            "session": {"type": "string", "description": "Optional persistent shell session name, or yielded job-N returned by a still-running command"},
+            "stdin": {"type": "string", "description": "Optional verbatim text written to an active persistent session's stdin"},
+            "wait_ms": {"type": "integer", "minimum": 0, "maximum": 3600000, "description": "Optional wait duration in ms (fresh call: default 60000 before yielding, or 120000 when timeout_s>60; job-N: default 60000, 30000 with until, 0 polls immediately; persistent session: default 30000 with until else 2000)"},
             "until": {"description": "Optional substring or array of up to 16 substrings to wake on matching session or job output"},
             "kill": {"type": "boolean", "description": "Optional: terminate the named persistent session or yielded job-N and return remaining output"},
             "max_output_bytes": {"type": "integer", "minimum": 1024, "maximum": 65536, "description": "Optional preview size cap in bytes (default 32768)"},
             "pipefail": {"type": "boolean", "description": "Optional: enable bash pipefail so pipeline exit status reflects failing commands"}
-        },
-        "required": ["command"]
+        }
     })
 }
 pub(super) fn str_or_uuid(v: &Value) -> String { v.as_str().filter(|s| !s.is_empty()).map_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple()), str::to_owned) }
