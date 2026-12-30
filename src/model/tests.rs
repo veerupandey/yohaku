@@ -1260,4 +1260,39 @@ fn retry_effort_ladder_and_override_safe_fallback() {
     let c4 = client_with(None, url4);
     assert_eq!(c4.complete_with_controls("s4", "sys", &msg, None, None, false, Some(Some("low")), false, None).unwrap().text, "WRAP_OK");
     assert_eq!(*effs4.lock().unwrap(), vec![Some("low".into()), None]);
+
+    // 6. Default OpenAiCompat output cap (24,576) handles symbolic <=, pydantic 422, TGI max_new_tokens, and vLLM completion overflow cleanly.
+    for (status, err_msg) in [
+        (400, "max_tokens: must be <= 8192"),
+        (422, "max_tokens: Input should be less than or equal to 8192"),
+        (422, "`inputs` tokens + `max_new_tokens` must be <= 8193"),
+    ] {
+        let seen_caps = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+        let sc = seen_caps.clone();
+        let em = err_msg.to_owned();
+        let url5 = spawn_mock_http(move |_, req| {
+            let cap = req.get("max_tokens").and_then(|v| v.as_u64());
+            sc.lock().unwrap().push(cap);
+            if cap == Some(24_576) { (status, json!({"error": {"message": em}})) }
+            else { (200, json!({"choices": [{"message": {"role": "assistant", "content": "CAP_OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}})) }
+        });
+        let c5 = client_with(None, url5);
+        assert_eq!(c5.complete_with_controls("s5", "sys", &msg, None, None, false, None, true, None).unwrap().text, "CAP_OK");
+        assert_eq!(c5.complete_with_controls("s5", "sys", &msg, None, None, false, None, true, None).unwrap().text, "CAP_OK");
+        assert_eq!(*seen_caps.lock().unwrap(), vec![Some(24_576), None, None], "case: {err_msg}");
+    }
+
+    // Context-specific completion overflow (vLLM style without naming max_tokens) strips cap for that call WITHOUT permanently disabling it!
+    let seen_ctx = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+    let sctx = seen_ctx.clone();
+    let url6 = spawn_mock_http(move |step, req| {
+        let cap = req.get("max_tokens").and_then(|v| v.as_u64());
+        sctx.lock().unwrap().push(cap);
+        if step == 0 && cap == Some(24_576) { (400, json!({"error": {"message": "This model's maximum context length is 32768 tokens. However, you requested 40000 tokens (15424 in the messages, 24576 in the completion)."}})) }
+        else { (200, json!({"choices": [{"message": {"role": "assistant", "content": "CTX_CAP_OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}})) }
+    });
+    let c6 = client_with(None, url6);
+    assert_eq!(c6.complete_with_controls("s6", "sys", &msg, None, None, false, None, true, None).unwrap().text, "CTX_CAP_OK");
+    assert_eq!(c6.complete_with_controls("s6", "sys", &msg, None, None, false, None, true, None).unwrap().text, "CTX_CAP_OK");
+    assert_eq!(*seen_ctx.lock().unwrap(), vec![Some(24_576), None, Some(24_576)]);
 }

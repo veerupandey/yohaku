@@ -15,6 +15,8 @@ static DETACHED_DRAINERS: AtomicUsize = AtomicUsize::new(0);
 const MAX_DETACHED_DRAINERS: usize = 16;
 
 const MAX_OUTPUT_BYTES: usize = 32 * 1024;
+const DEFAULT_YIELD_MS: u64 = 60_000;
+const MAX_LIVE_JOBS: usize = 16;
 const STREAM_HEAD_CAP: usize = 16 * 1024;
 const STREAM_TAIL_CAP: usize = 24 * 1024;
 const DEFAULT_MAX_RUN_LOG_BYTES: usize = 10 * 1024 * 1024;
@@ -77,7 +79,7 @@ impl BashResult {
         }) { return false; }
         !output.lines().any(|l| {
             let t = l.trim_start().as_bytes();
-            [b"[meter]".as_slice(), b"[harness", b"[observation]"]
+            [b"[meter]".as_slice(), b"[harness", b"[observation]", b"[jobs]"]
                 .iter().any(|p| t.len() >= p.len() && t[..p.len()].eq_ignore_ascii_case(p))
         })
     }
@@ -155,13 +157,70 @@ impl CappedLog {
     }
 }
 
-struct StreamOut { log: CappedLog, head: Vec<u8>, tail: VecDeque<u8>, total_bytes: usize, diag: Option<diag::DiagBasis> }
+struct LiveTail { buf: VecDeque<u8>, total: u64, seen: u64, last_rx: Instant, pid: u32 }
+impl LiveTail {
+    fn new() -> Self { Self { buf: VecDeque::new(), total: 0, seen: 0, last_rx: Instant::now(), pid: 0 } }
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() { return; }
+        self.total = self.total.saturating_add(bytes.len() as u64);
+        self.last_rx = Instant::now();
+        let keep = &bytes[bytes.len().saturating_sub(MAX_OUTPUT_BYTES)..];
+        let over = (self.buf.len() + keep.len()).saturating_sub(MAX_OUTPUT_BYTES);
+        if over > 0 { self.buf.drain(..over); }
+        self.buf.extend(keep);
+    }
+    fn unseen(&self) -> (u64, Vec<u8>) {
+        let fresh = self.total.saturating_sub(self.seen);
+        let take = (fresh as usize).min(self.buf.len());
+        (fresh.saturating_sub(take as u64), self.buf.iter().skip(self.buf.len() - take).copied().collect())
+    }
+    fn take_unseen(&mut self) -> (u64, Vec<u8>, Instant, u32) {
+        let (dropped, bytes) = self.unseen();
+        self.seen = self.total;
+        (dropped, bytes, self.last_rx, self.pid)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_pgrp_cpu(raw: &[u8]) -> Option<(u32, u64)> {
+    let rp = raw.iter().rposition(|&b| b == b')')?;
+    let tail = std::str::from_utf8(raw.get(rp + 1..)?).ok()?;
+    let mut f = tail.split_whitespace();
+    let pgrp = f.nth(2)?.parse::<u32>().ok()?;
+    let utime = f.nth(8)?.parse::<u64>().ok()?;
+    let stime = f.next()?.parse::<u64>().ok()?;
+    let cutime = f.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let cstime = f.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    Some((pgrp, utime.saturating_add(stime).saturating_add(cutime).saturating_add(cstime)))
+}
+
+#[cfg(target_os = "linux")]
+fn pgid_cpu_ms(pgid: u32) -> Option<u64> {
+    if pgid == 0 { return None; }
+    let ticks_per_s = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if ticks_per_s <= 0 { return None; }
+    let mut total_ticks = 0u64;
+    let mut found = false;
+    for entry in fs::read_dir("/proc").ok()?.flatten() {
+        if !entry.file_name().to_str().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) { continue; }
+        let Ok(raw) = fs::read(entry.path().join("stat")) else { continue };
+        if let Some((pgrp, ticks)) = parse_proc_stat_pgrp_cpu(&raw) {
+            if pgrp == pgid { found = true; total_ticks = total_ticks.saturating_add(ticks); }
+        }
+    }
+    found.then(|| total_ticks.saturating_mul(1000) / (ticks_per_s as u64))
+}
+#[cfg(not(target_os = "linux"))]
+fn pgid_cpu_ms(_pgid: u32) -> Option<u64> { None }
+
+struct StreamOut { log: CappedLog, head: Vec<u8>, tail: VecDeque<u8>, total_bytes: usize, diag: Option<diag::DiagBasis>, tap: Option<Arc<Mutex<LiveTail>>> }
 
 impl StreamOut {
     fn emit(&mut self, bytes: &[u8]) {
         if bytes.is_empty() { return; }
         self.total_bytes += bytes.len();
         self.log.write(bytes);
+        if let Some(t) = &self.tap { t.lock().unwrap_or_else(|e| e.into_inner()).push(bytes); }
         if self.head.len() < STREAM_HEAD_CAP { self.head.extend_from_slice(&bytes[..(STREAM_HEAD_CAP - self.head.len()).min(bytes.len())]); }
         if bytes.len() >= STREAM_TAIL_CAP {
             self.tail.clear(); self.tail.extend(&bytes[bytes.len() - STREAM_TAIL_CAP..]);
@@ -191,8 +250,8 @@ impl StreamOut {
 struct StreamSink { out: StreamOut, closed: bool, redactor: secrets::RedactorStream }
 
 impl StreamSink {
-    fn new(path: &Path, redactor: Arc<secrets::Redactor>, file_cap: usize) -> Self {
-        Self { out: StreamOut { log: CappedLog::open(path, file_cap), head: Vec::new(), tail: VecDeque::new(), total_bytes: 0, diag: None }, closed: false, redactor: secrets::RedactorStream::new(redactor) }
+    fn new(path: &Path, redactor: Arc<secrets::Redactor>, file_cap: usize, tap: Option<Arc<Mutex<LiveTail>>>) -> Self {
+        Self { out: StreamOut { log: CappedLog::open(path, file_cap), head: Vec::new(), tail: VecDeque::new(), total_bytes: 0, diag: None, tap }, closed: false, redactor: secrets::RedactorStream::new(redactor) }
     }
 
     fn push(&mut self, chunk: &[u8]) {
@@ -305,17 +364,17 @@ pub fn run_dir_for_turn(paths: &SessionPaths, turn_id: Option<&str>, call_id: &s
 }
 
 pub fn run(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, command: &str, timeout_s: u64, cancelled: &Arc<AtomicBool>) -> Result<BashResult> {
-    run_call_inner(paths, chrome, None, &format!("run-{}-{}", now_ms(), &uuid::Uuid::new_v4().simple().to_string()[..8]), command, timeout_s, None, false, cancelled, true)
+    run_call_inner(paths, chrome, None, &format!("run-{}-{}", now_ms(), &uuid::Uuid::new_v4().simple().to_string()[..8]), command, timeout_s, None, false, cancelled, None, true, None)
 }
 
 #[cfg(test)]
 pub fn run_call(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, call_id: &str, command: &str, timeout_s: u64, cancelled: &Arc<AtomicBool>) -> Result<BashResult> {
-    run_call_inner(paths, chrome, None, call_id, command, timeout_s, None, false, cancelled, true)
+    run_call_inner(paths, chrome, None, call_id, command, timeout_s, None, false, cancelled, None, true, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn run_call_in_turn(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, turn_id: Option<&str>, call_id: &str, command: &str, timeout_s: u64, max_output_bytes: Option<usize>, pipefail: bool, cancelled: &Arc<AtomicBool>) -> Result<BashResult> {
-    run_call_inner(paths, chrome, turn_id, call_id, command, timeout_s, max_output_bytes, pipefail, cancelled, false)
+    run_call_inner(paths, chrome, turn_id, call_id, command, timeout_s, max_output_bytes, pipefail, cancelled, None, false, None)
 }
 
 pub fn prune_old_runs_in(runs_dir: &Path) {
@@ -351,10 +410,11 @@ fn configure_child_env(cmd: &mut Command, paths: &SessionPaths, chrome: Option<&
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_call_inner(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, turn_id: Option<&str>, call_id: &str, command: &str, timeout_s: u64, max_output_bytes: Option<usize>, pipefail: bool, cancelled: &Arc<AtomicBool>, prune_now: bool) -> Result<BashResult> {
-    if cancelled.load(Ordering::Relaxed) { return Ok(BashResult::cancelled(0)); }
+fn run_call_inner(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, turn_id: Option<&str>, call_id: &str, command: &str, timeout_s: u64, max_output_bytes: Option<usize>, pipefail: bool, cancelled: &Arc<AtomicBool>, turn_cancel: Option<&AtomicBool>, prune_now: bool, tap: Option<Arc<Mutex<LiveTail>>>) -> Result<BashResult> {
+    let is_cancelled = || cancelled.load(Ordering::Relaxed) || turn_cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() { return Ok(BashResult::cancelled(0)); }
     let (timeout, start) = (Duration::from_secs(timeout_s.clamp(1, 3600)), Instant::now());
-    let out_budget = max_output_bytes.unwrap_or_else(|| env_parse("YOHAKU_MAX_OUTPUT_BYTES", MAX_OUTPUT_BYTES)).clamp(1024, 65_536);
+    let out_budget = resolve_output_budget(max_output_bytes);
     let run_dir = run_dir_for_turn(paths, turn_id, call_id);
     let safe_id = run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("run").to_owned();
     create_private_dir(&run_dir)?;
@@ -366,12 +426,13 @@ fn run_call_inner(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, turn_i
     let redactor = configure_child_env(&mut cmd, paths, chrome, &safe_id, &run_dir);
 
     let file_cap = env_parse("YOHAKU_MAX_RUN_LOG_BYTES", DEFAULT_MAX_RUN_LOG_BYTES);
-    if cancelled.load(Ordering::Relaxed) { return Ok(BashResult::cancelled(start.elapsed().as_millis() as u64)); }
+    if is_cancelled() { return Ok(BashResult::cancelled(start.elapsed().as_millis() as u64)); }
     #[cfg(unix)]
     let (out_wake, err_wake) = (make_cloexec_pipe().context("create stdout wake pipe")?, make_cloexec_pipe().context("create stderr wake pipe")?);
     let mut child = cmd.spawn().context("spawn shell")?;
     let pid = child.id();
-    let (out_sink, err_sink) = (Arc::new(Mutex::new(StreamSink::new(&stdout_file, redactor.clone(), file_cap))), Arc::new(Mutex::new(StreamSink::new(&stderr_file, redactor, file_cap))));
+    if let Some(t) = &tap { t.lock().unwrap_or_else(|e| e.into_inner()).pid = pid; }
+    let (out_sink, err_sink) = (Arc::new(Mutex::new(StreamSink::new(&stdout_file, redactor.clone(), file_cap, tap.clone()))), Arc::new(Mutex::new(StreamSink::new(&stderr_file, redactor, file_cap, tap))));
     #[cfg(unix)]
     let (out_r, err_r) = (spawn_reader(child.stdout.take(), out_wake, out_sink.clone()), spawn_reader(child.stderr.take(), err_wake, err_sink.clone()));
     #[cfg(not(unix))]
@@ -384,8 +445,8 @@ fn run_call_inner(paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, turn_i
             #[cfg(not(unix))]
             break (st.code().unwrap_or(-1), None);
         }
-        if cancelled.load(Ordering::Relaxed) || start.elapsed() >= timeout {
-            if cancelled.load(Ordering::Relaxed) { was_cancelled = true; } else { timed_out = true; }
+        if is_cancelled() || start.elapsed() >= timeout {
+            if is_cancelled() { was_cancelled = true; } else { timed_out = true; }
             kill_tree(pid); let _ = child.wait(); break (-1, None);
         }
         thread::sleep(Duration::from_millis(if start.elapsed() < Duration::from_millis(50) { 2 } else { 15 }));
@@ -480,19 +541,192 @@ impl PersistentSession {
     }
 }
 
+fn resolve_output_budget(max_output_bytes: Option<usize>) -> usize {
+    max_output_bytes.unwrap_or_else(|| env_parse("YOHAKU_MAX_OUTPUT_BYTES", MAX_OUTPUT_BYTES)).clamp(1024, 65_536)
+}
+
 #[derive(Default)]
-pub struct SessionPool { sessions: Mutex<HashMap<String, Arc<PersistentSession>>> }
+struct JobState { result: Option<std::result::Result<BashResult, String>>, announced: bool }
+
+struct ManagedJob {
+    state: Mutex<JobState>, cv: Condvar, cancel: Arc<AtomicBool>, tail: Arc<Mutex<LiveTail>>,
+    run_dir: PathBuf, started: Instant, timeout_s: u64, worker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl ManagedJob {
+    fn wait(&self, deadline: Option<Instant>, mut wake: impl FnMut() -> bool) -> bool {
+        let slice = Duration::from_millis(50);
+        loop {
+            let done = self.state.lock().unwrap_or_else(|e| e.into_inner()).result.is_some();
+            if done { return true; }
+            if wake() || deadline.is_some_and(|d| Instant::now() >= d) { return false; }
+            let left = deadline.map_or(slice, |d| d.saturating_duration_since(Instant::now()).min(slice));
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (st, _) = self.cv.wait_timeout_while(st, left, |s| s.result.is_none()).unwrap_or_else(|e| e.into_inner());
+            if st.result.is_some() { return true; }
+        }
+    }
+
+    fn join_worker(&self) {
+        if let Some(h) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() { let _ = h.join(); }
+    }
+
+    fn match_until(&self, until: &[String]) -> Option<String> {
+        if until.is_empty() { return None; }
+        let (_, bytes) = self.tail.lock().unwrap_or_else(|e| e.into_inner()).unseen();
+        if bytes.is_empty() { return None; }
+        let txt = String::from_utf8_lossy(&bytes);
+        until.iter().take(16).find(|p| !p.is_empty() && txt.contains(p.as_str())).cloned()
+    }
+
+    fn report(&self, name: &str, out_budget: usize, matched: Option<&str>, initial_yield: bool, kill_requested: bool) -> Result<BashResult> {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(res) = st.result.clone() {
+                st.announced = true;
+                drop(st);
+                self.join_worker();
+                let mut r = res.map_err(anyhow::Error::msg)?;
+                if r.output.len() > out_budget {
+                    r.output = format_raw_head_tail_bounded(r.output.as_bytes(), r.output.as_bytes(), r.output.len(), out_budget, 25, &format!("logs in {}", self.run_dir.display()));
+                }
+                let was_killed = kill_requested && r.cancelled;
+                r.session_tag = Some(if was_killed { format!("{name} alive=false killed=true") } else { format!("{name} alive=false") });
+                return Ok(r);
+            }
+        }
+        let (dropped, raw, last_rx, pid) = self.tail.lock().unwrap_or_else(|e| e.into_inner()).take_unseen();
+        let elapsed_s = self.started.elapsed().as_secs();
+        let silent_s = last_rx.elapsed().as_secs();
+        let cpu_tag = pgid_cpu_ms(pid).map_or_else(String::new, |ms| format!(" cpu={:.1}s", ms as f64 / 1000.0));
+        let mut tag = format!("{name} alive=true elapsed={elapsed_s}s silent={silent_s}s{cpu_tag}");
+        if initial_yield { tag.push_str(" yielded=true"); }
+        if let Some(pat) = matched { tag.push_str(&format!(" matched={}", pat.replace(['\n', '\r'], " "))); }
+        let note = format!("logs in {}", self.run_dir.display());
+        let hint = initial_yield.then(|| format!("[still running as {name}: await with session=\"{name}\" command=\"\" wait_ms=60000 (or until=[...]), or kill=true; hard timeout {}s]", self.timeout_s));
+        let body_budget = out_budget.saturating_sub(hint.as_ref().map_or(0, |h| h.len() + 1));
+        let prefix = if dropped > 0 { format!("[dropped {dropped} earlier unread bytes; {note}]\n") } else { String::new() };
+        let s = String::from_utf8_lossy(&raw);
+        let (mut out, trunc) = if prefix.len() + s.len() <= body_budget { (format!("{prefix}{s}"), false) } else {
+            (format!("{prefix}{}", format_raw_head_tail_bounded(&raw, &raw, raw.len(), body_budget.saturating_sub(prefix.len()), 25, &note)), true)
+        };
+        if let Some(h) = hint {
+            if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
+            out.push_str(&h);
+        }
+        Ok(BashResult {
+            exit_code: 0, duration_ms: self.started.elapsed().as_millis() as u64, output: out,
+            truncated_log: (trunc || dropped > 0).then(|| self.run_dir.display().to_string()),
+            stdout_bytes: raw.len(), bg_process_alive: true, session_tag: Some(tag), ..BashResult::default()
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct SessionPool {
+    sessions: Mutex<HashMap<String, Arc<PersistentSession>>>,
+    jobs: Mutex<Vec<Arc<ManagedJob>>>,
+}
 impl SessionPool {
     pub fn active_run_dirs(&self) -> Vec<PathBuf> {
-        self.sessions.lock().map(|m| m.values().map(|s| s.run_dir.clone()).collect()).unwrap_or_default()
+        let mut dirs: Vec<PathBuf> = self.sessions.lock().map(|m| m.values().map(|s| s.run_dir.clone()).collect()).unwrap_or_default();
+        if let Ok(jobs) = self.jobs.lock() {
+            for j in jobs.iter() {
+                if j.state.lock().unwrap_or_else(|e| e.into_inner()).result.is_none() { dirs.push(j.run_dir.clone()); }
+            }
+        }
+        dirs
+    }
+
+    fn promote_job(&self, job: &Arc<ManagedJob>) -> Option<String> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let live = jobs.iter().filter(|j| j.state.lock().unwrap_or_else(|e| e.into_inner()).result.is_none()).count();
+        if live >= MAX_LIVE_JOBS || job.state.lock().unwrap_or_else(|e| e.into_inner()).result.is_some() { return None; }
+        jobs.push(job.clone());
+        Some(format!("job-{}", jobs.len()))
+    }
+
+    fn has_other_job_news(&self, exclude: &Arc<ManagedJob>) -> bool {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|j| {
+            !Arc::ptr_eq(j, exclude) && { let st = j.state.lock().unwrap_or_else(|e| e.into_inner()); st.result.is_some() && !st.announced }
+        })
+    }
+
+    pub fn take_job_notices(&self) -> Option<String> {
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut notices = Vec::new();
+        for (i, j) in jobs.iter().enumerate() {
+            let mut st = j.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.announced { continue; }
+            let status = match &st.result {
+                None => continue,
+                Some(Ok(r)) if r.timed_out => format!("timed_out({}s)", r.duration_ms / 1000),
+                Some(Ok(r)) if r.cancelled => "cancelled".into(),
+                Some(Ok(r)) => format!("exit={}({}s)", r.exit_code, r.duration_ms / 1000),
+                Some(Err(_)) => "error".into(),
+            };
+            st.announced = true;
+            drop(st);
+            j.join_worker();
+            notices.push(format!("job-{}:{status}", i + 1));
+        }
+        (!notices.is_empty()).then(|| format!("[jobs] {}", notices.join(" ")))
     }
 }
 impl Drop for SessionPool {
     fn drop(&mut self) {
-        if let Ok(mut m) = self.sessions.lock() {
-            for (_, s) in m.drain() { s.terminate_and_drain(Duration::from_millis(150)); }
-        }
+        let jobs = self.jobs.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+        for j in &jobs { j.cancel.store(true, Ordering::Relaxed); }
+        let end = Instant::now() + Duration::from_secs(5);
+        for j in &jobs { if j.wait(Some(end), || false) { j.join_worker(); } }
+        let sessions = self.sessions.lock().map(|mut m| m.drain().map(|(_, s)| s).collect::<Vec<_>>()).unwrap_or_default();
+        for s in sessions { s.terminate_and_drain(Duration::from_millis(150)); }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_managed_call_in_turn(
+    pool: &SessionPool, paths: &SessionPaths, chrome: Option<&ChromeEndpoints>, turn_id: Option<&str>, call_id: &str,
+    command: &str, timeout_s: u64, wait_ms: Option<u64>, max_output_bytes: Option<usize>, pipefail: bool, cancelled: &Arc<AtomicBool>,
+) -> Result<BashResult> {
+    if cancelled.load(Ordering::Relaxed) { return Ok(BashResult::cancelled(0)); }
+    let timeout_clamped = timeout_s.clamp(1, 3600);
+    let yield_ms = wait_ms.filter(|&ms| ms > 0).unwrap_or(DEFAULT_YIELD_MS).min(3_600_000);
+    let out_budget = resolve_output_budget(max_output_bytes);
+    let run_dir = run_dir_for_turn(paths, turn_id, call_id);
+    let job = Arc::new(ManagedJob {
+        state: Mutex::new(JobState::default()), cv: Condvar::new(), cancel: Arc::new(AtomicBool::new(false)),
+        tail: Arc::new(Mutex::new(LiveTail::new())), run_dir, started: Instant::now(), timeout_s: timeout_clamped,
+        worker: Mutex::new(None),
+    });
+    let (j2, p2, c2, tc2, tid2, cid2, cmd2) = (job.clone(), paths.clone(), chrome.cloned(), cancelled.clone(), turn_id.map(str::to_owned), call_id.to_owned(), command.to_owned());
+    let Ok(handle) = thread::Builder::new().name("bash-job".into()).spawn(move || {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_call_inner(&p2, c2.as_ref(), tid2.as_deref(), &cid2, &cmd2, timeout_clamped, max_output_bytes, pipefail, &j2.cancel, Some(&tc2), false, Some(j2.tail.clone()))
+        }));
+        let stored = match res { Ok(r) => r.map_err(|e| format!("{e:#}")), Err(_) => Err("bash worker panicked".into()) };
+        j2.state.lock().unwrap_or_else(|e| e.into_inner()).result = Some(stored);
+        j2.cv.notify_all();
+        j2.tail.lock().unwrap_or_else(|e| e.into_inner()).buf.clear();
+    }) else {
+        return run_call_in_turn(paths, chrome, turn_id, call_id, command, timeout_clamped, max_output_bytes, pipefail, cancelled);
+    };
+    *job.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    let mut deadline = (Duration::from_millis(yield_ms) < Duration::from_secs(timeout_clamped)).then(|| job.started + Duration::from_millis(yield_ms));
+    while !job.wait(deadline, || cancelled.load(Ordering::Relaxed)) {
+        if cancelled.load(Ordering::Relaxed) {
+            job.cancel.store(true, Ordering::Relaxed);
+            if job.wait(Some(Instant::now() + Duration::from_secs(5)), || false) { break; }
+            return Ok(BashResult::cancelled(job.started.elapsed().as_millis() as u64));
+        }
+        if let Some(name) = pool.promote_job(&job) {
+            return job.report(&name, out_budget, None, true, false);
+        }
+        deadline = None;
+    }
+    job.join_worker();
+    let res = job.state.lock().unwrap_or_else(|e| e.into_inner()).result.take().unwrap_or_else(|| Err("job ended without result".into()));
+    res.map_err(anyhow::Error::msg)
 }
 
 fn validate_session_name(raw: &str) -> Result<String> {
@@ -620,7 +854,31 @@ pub fn run_session_call(
     let start = Instant::now();
     if cancelled.load(Ordering::Relaxed) { return Ok(BashResult::cancelled(0)); }
     let key = validate_session_name(session_name)?;
-    let out_budget = max_output_bytes.unwrap_or_else(|| env_parse("YOHAKU_MAX_OUTPUT_BYTES", MAX_OUTPUT_BYTES)).clamp(1024, 65_536);
+    let out_budget = resolve_output_budget(max_output_bytes);
+
+    if let Some(n) = key.strip_prefix("job-").and_then(|s| s.parse::<usize>().ok()) {
+        let job = n.checked_sub(1).and_then(|i| pool.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(i).cloned())
+            .with_context(|| format!("no such job '{key}' (job-N names are reserved for yielded commands)"))?;
+        if !command.trim().is_empty() || stdin_text.is_some_and(|s| !s.is_empty()) {
+            bail!("job '{key}' has no stdin; pass command=\"\" to await it, kill=true to terminate, or run a separate call");
+        }
+        if kill {
+            job.cancel.store(true, Ordering::Relaxed);
+            job.wait(Some(Instant::now() + Duration::from_secs(5)), || false);
+            return job.report(&key, out_budget, None, false, true);
+        }
+        let wait_dur = Duration::from_millis(wait_ms.unwrap_or(if until.is_empty() { DEFAULT_YIELD_MS } else { 30_000 }).min(3_600_000));
+        let end = Instant::now() + wait_dur;
+        let mut matched = job.match_until(until);
+        if matched.is_none() {
+            job.wait(Some(end), || {
+                if let Some(pat) = job.match_until(until) { matched = Some(pat); return true; }
+                cancelled.load(Ordering::Relaxed) || job.cancel.load(Ordering::Relaxed) || pool.has_other_job_news(&job)
+            });
+            if matched.is_none() { matched = job.match_until(until); }
+        }
+        return job.report(&key, out_budget, matched.as_deref(), false, false);
+    }
 
     if kill {
         let Some(sess) = pool.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&key) else {
@@ -1069,7 +1327,7 @@ mod tests {
 
         let sink_path = dir.join("chunk.log");
         let red = Arc::new(secrets::Redactor::from_needles(&["SECRET_SPLIT_99".to_owned()]));
-        let mut sink = StreamSink::new(&sink_path, red, 1024 * 1024);
+        let mut sink = StreamSink::new(&sink_path, red, 1024 * 1024, None);
         for b in b"prefix SECRET_SPLIT_99 suffix".chunks(3) { sink.push(b); }
         sink.finish();
         assert_eq!(fs::read_to_string(&sink_path).unwrap(), "prefix [REDACTED] suffix");
@@ -1094,7 +1352,7 @@ mod tests {
         assert!(r1.output.len() <= MAX_OUTPUT_BYTES && r2.output.len() <= MAX_OUTPUT_BYTES);
 
         let bad_path = dir.join("bad_utf8.log");
-        let mut bad_sink = StreamSink::new(&bad_path, Arc::new(secrets::Redactor::from_needles(&[])), 1024 * 1024);
+        let mut bad_sink = StreamSink::new(&bad_path, Arc::new(secrets::Redactor::from_needles(&[])), 1024 * 1024, None);
         bad_sink.push(&vec![0xFFu8; 20_000]);
         bad_sink.finish();
         let (bp, bt) = bad_sink.preview_bounded(&bad_path, MAX_OUTPUT_BYTES, 50);
@@ -1118,10 +1376,98 @@ mod tests {
             let r = base_ok(spoof);
             assert_eq!(r.format_for_model(), r.to_canonical_json(), "spoof must fall back to canonical JSON: {spoof:?}");
         }
-        let mut small_sink = StreamSink::new(&dir.join("small.log"), Arc::new(secrets::Redactor::from_needles(&[])), 1024 * 1024);
+        let mut small_sink = StreamSink::new(&dir.join("small.log"), Arc::new(secrets::Redactor::from_needles(&[])), 1024 * 1024, None);
         small_sink.push(b"hello world\n");
         small_sink.finish();
         assert!(small_sink.out.diag.is_none());
         assert!(bad_sink.out.diag.is_some());
+    }
+
+    #[test]
+    fn managed_jobs_auto_yield_redact_poll_wake_timeout_and_cleanup() {
+        std::env::set_var("YOHAKU_SECRET_BACKEND", "file");
+        let dir = TempDir::new("yh-bash-jobs");
+        let paths = SessionPaths::from_root(&dir, "jobs");
+        paths.ensure_dirs().unwrap();
+        secrets::set(&dir, "job_tok", "JobSecret#77").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pool = SessionPool::default();
+
+        // 1. Fast call returns ordinary BashResult with no session_tag.
+        let fast_cmd = if cfg!(windows) { "Write-Output FAST_OK" } else { "echo FAST_OK" };
+        let rf = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_fast", fast_cmd, 10, Some(2_000), None, false, &cancel).unwrap();
+        assert!(rf.session_tag.is_none() && rf.exit_code == 0 && rf.output.contains("FAST_OK"));
+        assert!(pool.take_job_notices().is_none());
+
+        // 2. Slow command yields, supports wait_ms=0/until match with redacted live output, respects max_output_bytes, and never mislabels natural exit as killed.
+        let slow_cmd = if cfg!(windows) {
+            "Write-Output ('PART1 ' + $env:YOHAKU_SECRET_JOB_TOK); Start-Sleep -Milliseconds 900; Write-Output PART2"
+        } else {
+            "echo \"PART1 $YOHAKU_SECRET_JOB_TOK\"; sleep 0.9; echo PART2"
+        };
+        let ry = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_slow", slow_cmd, 10, Some(200), Some(1024), false, &cancel).unwrap();
+        assert!(ry.session_tag.as_deref().is_some_and(|t| t.starts_with("job-1 alive=true") && t.contains("yielded=true")), "tag={:?}", ry.session_tag);
+        assert!(ry.output.len() <= 1024 && !ry.output.contains("JobSecret#77") && ry.output.contains("still running as job-1"), "out={}", ry.output);
+        // Reserved job-N rejects stdin/command and unknown job-99 fails without spawning a shell.
+        assert!(run_session_call(&pool, &paths, None, Some("t1"), "c_bad1", "job-1", "echo nope", None, Some(500), &[], false, None, &cancel).is_err());
+        assert!(run_session_call(&pool, &paths, None, Some("t1"), "c_bad2", "job-99", "", None, Some(500), &[], false, None, &cancel).is_err());
+        let rd = run_session_call(&pool, &paths, None, Some("t1"), "c_wait", "job-1", "", None, Some(5_000), &[], false, None, &cancel).unwrap();
+        assert!(rd.session_tag.as_deref() == Some("job-1 alive=false") && rd.exit_code == 0 && rd.output.contains("PART2") && !rd.output.contains("JobSecret#77"));
+        assert!(pool.take_job_notices().is_none(), "polled terminal job must not emit a duplicate [jobs] notice");
+        // kill=true on an already-completed job must NOT mislabel it killed=true!
+        let rk_done = run_session_call(&pool, &paths, None, Some("t1"), "c_kdone", "job-1", "", None, None, &[], true, None, &cancel).unwrap();
+        assert_eq!(rk_done.session_tag.as_deref(), Some("job-1 alive=false"));
+
+        // 3. Hard timeout < yield wins without yielding (preserves short timeout_s contract).
+        let to_cmd = if cfg!(windows) { "Start-Sleep -Seconds 5" } else { "sleep 5" };
+        let rto = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_to", to_cmd, 1, Some(5_000), None, false, &cancel).unwrap();
+        assert!(rto.timed_out && rto.session_tag.is_none());
+
+        // 4. Unpolled yielded job hits hard timeout in background -> emits once; early-wake triggers when another job exits; concurrent kill wakes long poll immediately!
+        let unpolled = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_bg_to", to_cmd, 1, Some(150), None, false, &cancel).unwrap();
+        assert!(unpolled.session_tag.as_deref().is_some_and(|t| t.starts_with("job-2 alive=true")));
+        let long_waiter = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_long", to_cmd, 30, Some(150), None, false, &cancel).unwrap();
+        assert!(long_waiter.session_tag.as_deref().is_some_and(|t| t.starts_with("job-3 alive=true")));
+        let t0 = Instant::now();
+        let rw = run_session_call(&pool, &paths, None, Some("t1"), "c_wake", "job-3", "", None, Some(8_000), &[], false, None, &cancel).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(4), "waiting on job-3 must wake early when job-2 finishes");
+        assert!(rw.session_tag.as_deref().is_some_and(|t| t.starts_with("job-3 alive=true")));
+        let n1 = pool.take_job_notices().expect("expected job-2 timed_out notice");
+        assert!(n1.contains("job-2:timed_out"), "notice={n1}");
+        assert!(pool.take_job_notices().is_none(), "notice must be emitted once");
+        // Concurrent long poll (30s) vs immediate wait_ms=0 poll (must return in <500ms!) AND kill=true (must wake & cancel in <4s!).
+        let tk = Instant::now();
+        let (poll_r, zero_dur, kill_r) = thread::scope(|s| {
+            let p = s.spawn(|| run_session_call(&pool, &paths, None, Some("t1"), "c_lpoll", "job-3", "", None, Some(30_000), &[], false, None, &cancel).unwrap());
+            thread::sleep(Duration::from_millis(80));
+            let tz = Instant::now();
+            let rz = run_session_call(&pool, &paths, None, Some("t1"), "c_zpoll", "job-3", "", None, Some(0), &[], false, None, &cancel).unwrap();
+            let zd = tz.elapsed();
+            assert!(rz.session_tag.as_deref().is_some_and(|t| t.starts_with("job-3 alive=true")));
+            let k = run_session_call(&pool, &paths, None, Some("t1"), "c_kill", "job-3", "", None, None, &[], true, None, &cancel).unwrap();
+            (p.join().unwrap(), zd, k)
+        });
+        assert!(zero_dur < Duration::from_millis(500), "wait_ms=0 poll blocked behind concurrent 30s poll: {zero_dur:?}");
+        assert!(tk.elapsed() < Duration::from_secs(4), "concurrent kill starved behind long poll: {:?}", tk.elapsed());
+        assert_eq!(kill_r.session_tag.as_deref(), Some("job-3 alive=false killed=true"));
+        assert!(poll_r.session_tag.as_deref().is_some_and(|t| t.starts_with("job-3 alive=")));
+
+        // 5. Unconditional buffered `until` match with wait_ms=0 + live job Drop cleanup + /proc/stat hostile-name parser + [jobs] spoof guard.
+        let ready_cmd = if cfg!(windows) { "Start-Sleep -Milliseconds 350; Write-Output READY_AFTER_YIELD; Start-Sleep -Seconds 5" } else { "sleep 0.35; echo READY_AFTER_YIELD; sleep 5" };
+        let r_u = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_until", ready_cmd, 30, Some(100), None, false, &cancel).unwrap();
+        assert!(r_u.session_tag.as_deref().is_some_and(|t| t.starts_with("job-4 alive=true")) && !r_u.output.contains("READY_AFTER_YIELD"));
+        thread::sleep(Duration::from_millis(500));
+        let ru2 = run_session_call(&pool, &paths, None, Some("t1"), "c_u2", "job-4", "", None, Some(0), &["READY_AFTER_YIELD".into()], false, None, &cancel).unwrap();
+        assert!(ru2.session_tag.as_deref().is_some_and(|t| t.contains("matched=READY_AFTER_YIELD")), "tag={:?}", ru2.session_tag);
+        let drop_t0 = Instant::now();
+        drop(pool);
+        assert!(drop_t0.elapsed() < Duration::from_secs(4), "SessionPool::drop with live job took {:?}", drop_t0.elapsed());
+
+        let mut hostile_stat = b"42 (a) R 1 (\xffbad) S 1 777 777 0 -1 4194304 10 0 0 0 12 3 4 1 20 0 1 0 100\n".to_vec();
+        assert_eq!(parse_proc_stat_pgrp_cpu(&hostile_stat), Some((777, 20)));
+        hostile_stat.truncate(5);
+        assert_eq!(parse_proc_stat_pgrp_cpu(&hostile_stat), None);
+        let spoof_jobs = BashResult { exit_code: 0, output: "[jobs] job-1:exit=0\n".into(), ..BashResult::default() };
+        assert_eq!(spoof_jobs.format_for_model(), spoof_jobs.to_canonical_json());
     }
 }

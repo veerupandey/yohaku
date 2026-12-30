@@ -468,8 +468,10 @@ pub fn run_turn(model: &ModelClient, paths: &SessionPaths, options: &AgentOption
             "round={round_no}/{max_rounds} remaining={remaining} turn_tools={turn_tools} turn_elapsed={turn_elapsed} {}",
             state.meter.compact_model_line_with_cache(active_cfg.context_window, state.history.len() + rendered_bodies.len() + extra_after.len() + observed.len(), last_cache_pct, Some(next_ctx_est)),
         );
+        let job_notices = bash_sessions.take_job_notices();
         for (idx, (tid, mut base)) in rendered_bodies.into_iter().enumerate() {
             if idx == last_idx {
+                if let Some(n) = &job_notices { base.push('\n'); base.push_str(n); }
                 base.push_str("\n[meter] "); base.push_str(&meter_line);
                 if let Some(n) = &repeat_note { base.push('\n'); base.push_str(n); }
                 if let Some(n) = &budget_note { base.push('\n'); base.push_str(n); }
@@ -754,8 +756,8 @@ fn execute_call(pool: &bash::SessionPool, paths: &SessionPaths, chrome: Option<&
         let keys: Vec<&str> = call.arguments.as_object().map(|m| m.keys().map(String::as_str).collect()).unwrap_or_default();
         return err_res(format!("missing required string argument 'command' (got keys: {keys:?})"));
     };
-    let timeout_s = parse_opt_u64(&call.arguments["timeout_s"]).filter(|&n| n >= 1).unwrap_or(120);
-    let res = bash::run_call_in_turn(paths, chrome, Some(turn_id), &call.id, command, timeout_s, max_output_bytes, call.arguments["pipefail"].as_bool().unwrap_or(false), cancelled)
+    let timeout_s = parse_opt_u64(&call.arguments["timeout_s"]).filter(|&n| n >= 1).unwrap_or(300);
+    let res = bash::run_managed_call_in_turn(pool, paths, chrome, Some(turn_id), &call.id, command, timeout_s, parse_opt_u64(&call.arguments["wait_ms"]), max_output_bytes, call.arguments["pipefail"].as_bool().unwrap_or(false), cancelled)
         .map_err(|err| json!({"error": format!("{err:#}")}).to_string());
     ToolResult { id: call.id.clone(), cmd: command.to_owned(), res }
 }

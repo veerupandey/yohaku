@@ -257,19 +257,34 @@ pub(super) fn assemble_responses_sse<R: BufRead>(reader: R) -> Result<Value> {
     result.context("incomplete responses SSE stream")
 }
 
+pub(super) const DEFAULT_COMPAT_MAX_OUTPUT_TOKENS: u64 = 24_576;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputCap { Unset, Explicit(u64), Default(u64) }
+impl OutputCap {
+    pub(super) fn tokens(self) -> Option<u64> { match self { Self::Unset => None, Self::Explicit(n) | Self::Default(n) => Some(n) } }
+    pub(super) fn is_default(self) -> bool { matches!(self, Self::Default(_)) }
+}
 pub(super) fn parse_max_output_tokens(raw: Option<&str>) -> Option<u64> { raw.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0) }
 pub(super) fn max_output_tokens() -> Option<u64> { parse_max_output_tokens(env_str("YOHAKU_MAX_OUTPUT_TOKENS").as_deref()) }
+pub(super) fn resolve_output_cap(no_default: bool) -> OutputCap {
+    match env_str("YOHAKU_MAX_OUTPUT_TOKENS").and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => OutputCap::Unset,
+        Some(n) => OutputCap::Explicit(n),
+        None if !no_default => OutputCap::Default(DEFAULT_COMPAT_MAX_OUTPUT_TOKENS),
+        None => OutputCap::Unset,
+    }
+}
 pub(super) fn bash_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "command": {"type": "string", "description": "Shell command to run in YOHAKU_WORKSPACE (empty string \"\" to read/wait/kill an existing session)"},
-            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Optional timeout in seconds for ordinary calls (default 120)"},
-            "session": {"type": "string", "description": "Optional persistent shell session name for stateful cwd/env, REPLs, or async servers"},
+            "command": {"type": "string", "description": "Shell command to run in YOHAKU_WORKSPACE (empty string \"\" to await/kill an existing session or yielded job-N)"},
+            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Optional hard-kill timeout in seconds for ordinary calls (default 300)"},
+            "session": {"type": "string", "description": "Optional persistent shell session name, or yielded job-N to await or kill"},
             "stdin": {"type": "string", "description": "Optional verbatim text written to an active session's stdin"},
-            "wait_ms": {"type": "integer", "minimum": 0, "maximum": 3600000, "description": "Optional wait duration in ms when using session (default 30000 with until, else 2000)"},
-            "until": {"description": "Optional substring or array of up to 16 substrings to wake immediately on session output"},
-            "kill": {"type": "boolean", "description": "Optional: terminate the named persistent session and return remaining output"},
+            "wait_ms": {"type": "integer", "minimum": 0, "maximum": 3600000, "description": "Optional wait duration in ms (session: default 30000 with until else 2000; ordinary call: default 60000 before yielding, 0 uses default; job-N: default 30000 with until else 60000, 0 polls immediately)"},
+            "until": {"description": "Optional substring or array of up to 16 substrings to wake on matching session or job output"},
+            "kill": {"type": "boolean", "description": "Optional: terminate the named persistent session or yielded job-N and return remaining output"},
             "max_output_bytes": {"type": "integer", "minimum": 1024, "maximum": 65536, "description": "Optional preview size cap in bytes (default 32768)"},
             "pipefail": {"type": "boolean", "description": "Optional: enable bash pipefail so pipeline exit status reflects failing commands"}
         },
