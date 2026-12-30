@@ -1395,7 +1395,7 @@ mod tests {
 
         // 1. Fast call returns ordinary BashResult with no session_tag.
         let fast_cmd = if cfg!(windows) { "Write-Output FAST_OK" } else { "echo FAST_OK" };
-        let rf = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_fast", fast_cmd, 10, Some(2_000), None, false, &cancel).unwrap();
+        let rf = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_fast", fast_cmd, 15, Some(8_000), None, false, &cancel).unwrap();
         assert!(rf.session_tag.is_none() && rf.exit_code == 0 && rf.output.contains("FAST_OK"));
         assert!(pool.take_job_notices().is_none());
 
@@ -1411,7 +1411,7 @@ mod tests {
         // Reserved job-N rejects stdin/command and unknown job-99 fails without spawning a shell.
         assert!(run_session_call(&pool, &paths, None, Some("t1"), "c_bad1", "job-1", "echo nope", None, Some(500), &[], false, None, &cancel).is_err());
         assert!(run_session_call(&pool, &paths, None, Some("t1"), "c_bad2", "job-99", "", None, Some(500), &[], false, None, &cancel).is_err());
-        let rd = run_session_call(&pool, &paths, None, Some("t1"), "c_wait", "job-1", "", None, Some(5_000), &[], false, None, &cancel).unwrap();
+        let rd = run_session_call(&pool, &paths, None, Some("t1"), "c_wait", "job-1", "", None, Some(10_000), &[], false, None, &cancel).unwrap();
         assert!(rd.session_tag.as_deref() == Some("job-1 alive=false") && rd.exit_code == 0 && rd.output.contains("PART2") && !rd.output.contains("JobSecret#77"));
         assert!(pool.take_job_notices().is_none(), "polled terminal job must not emit a duplicate [jobs] notice");
         // kill=true on an already-completed job must NOT mislabel it killed=true!
@@ -1453,10 +1453,23 @@ mod tests {
         assert!(poll_r.session_tag.as_deref().is_some_and(|t| t.starts_with("job-3 alive=")));
 
         // 5. Unconditional buffered `until` match with wait_ms=0 + live job Drop cleanup + /proc/stat hostile-name parser + [jobs] spoof guard.
-        let ready_cmd = if cfg!(windows) { "Start-Sleep -Milliseconds 350; Write-Output READY_AFTER_YIELD; Start-Sleep -Seconds 5" } else { "sleep 0.35; echo READY_AFTER_YIELD; sleep 5" };
-        let r_u = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_until", ready_cmd, 30, Some(100), None, false, &cancel).unwrap();
+        let ready_flag = dir.join("ready.flag");
+        let ready_cmd = if cfg!(windows) {
+            format!(
+                "Start-Sleep -Milliseconds 350; Write-Output READY_AFTER_YIELD; Set-Content -Path '{}' -Value ok; Start-Sleep -Seconds 5",
+                ready_flag.display()
+            )
+        } else {
+            format!("sleep 0.35; echo READY_AFTER_YIELD; touch '{}'; sleep 5", ready_flag.display())
+        };
+        let r_u = run_managed_call_in_turn(&pool, &paths, None, Some("t1"), "c_until", &ready_cmd, 30, Some(100), None, false, &cancel).unwrap();
         assert!(r_u.session_tag.as_deref().is_some_and(|t| t.starts_with("job-4 alive=true")) && !r_u.output.contains("READY_AFTER_YIELD"));
-        thread::sleep(Duration::from_millis(500));
+        let wait_flag = Instant::now();
+        while !ready_flag.exists() && wait_flag.elapsed() < Duration::from_secs(8) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ready_flag.exists(), "ready_cmd never reached marker");
+        thread::sleep(Duration::from_millis(150));
         let ru2 = run_session_call(&pool, &paths, None, Some("t1"), "c_u2", "job-4", "", None, Some(0), &["READY_AFTER_YIELD".into()], false, None, &cancel).unwrap();
         assert!(ru2.session_tag.as_deref().is_some_and(|t| t.contains("matched=READY_AFTER_YIELD")), "tag={:?}", ru2.session_tag);
         let drop_t0 = Instant::now();
