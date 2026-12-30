@@ -1,8 +1,10 @@
+mod agy;
 mod profiles;
 mod wire;
 #[cfg(test)]
 mod tests;
 
+pub use agy::{agy_state_path, run_agy_turn};
 pub use profiles::{active_profile_in, build_profile_env_lines, codex_auth_path, has_saved_profile, normalize_model_switch_in, providers_dir, remove_provider_profile, save_provider_profile, split_model_spec, summarize_provider_profiles, switch_model_override, validate_base_url, validate_profile_name, OLLAMA_URL, OPENROUTER_URL};
 #[cfg(test)]
 pub use profiles::normalize_model_switch;
@@ -64,11 +66,11 @@ impl ModelApiError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Protocol { OpenAiResponses, OpenAiCompat, Anthropic }
+pub enum Protocol { OpenAiResponses, OpenAiCompat, Anthropic, Agy }
 #[derive(Debug, Clone)]
 pub struct ProviderConfig {
     pub protocol: Protocol, pub url: String, pub api_key: String, pub model: String, pub effort: Option<String>,
-    pub context_window: Option<u64>, pub pricing: Pricing,
+    pub context_window: Option<u64>, pub pricing: Pricing, pub agy_skip_permissions: bool,
 }
 
 impl ProviderConfig {
@@ -85,6 +87,7 @@ impl ProviderConfig {
             Some("openai_responses" | "codex") => Protocol::OpenAiResponses,
             Some("openai_compat" | "gemini") => Protocol::OpenAiCompat,
             Some("anthropic_compat" | "anthropic") => Protocol::Anthropic,
+            Some("agy") => Protocol::Agy,
             Some(o) => bail!("Unsupported YOHAKU_MODEL_PROTOCOL: {o}"),
             None if is_gemini || explicit_url.is_some() || openai_base.is_some() => Protocol::OpenAiCompat,
             None if openai_key.is_some() => Protocol::OpenAiResponses,
@@ -126,11 +129,13 @@ impl ProviderConfig {
                 ensure!(!key.is_empty() || !url_has_host(&url, "api.anthropic.com"), "Set ANTHROPIC_API_KEY");
                 (url, key, need_model("ANTHROPIC_MODEL", None)?)
             }
+            Protocol::Agy => (env("YOHAKU_AGY_BIN").unwrap_or_else(|| "agy".into()), String::new(), need_model("AGY_MODEL", None)?),
         };
+        let agy_skip_permissions = env("YOHAKU_AGY_PERMISSIONS").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "skip" | "dangerously-skip-permissions" | "1" | "true"));
         let effort = env("YOHAKU_REASONING_EFFORT").as_deref().map(validate_effort).transpose()?.flatten().map(str::to_owned);
         let parse_u64 = |k: &str| env(k).and_then(|s| s.trim().parse::<u64>().ok());
         let pricing = Pricing::from_lookup(&env);
-        Ok(Self { protocol, url, api_key, model, effort, context_window: parse_u64("YOHAKU_CONTEXT_WINDOW").filter(|&n| n >= 4_000), pricing })
+        Ok(Self { protocol, url, api_key, model, effort, context_window: parse_u64("YOHAKU_CONTEXT_WINDOW").filter(|&n| n >= 4_000), pricing, agy_skip_permissions })
     }
 
     pub fn profile_key(&self) -> String { format!("{:?}|{}|{}", self.protocol, self.url, self.model) }
@@ -278,6 +283,7 @@ impl ModelClient {
             Protocol::OpenAiResponses => self.call_responses(session_id, system, history, effort, fast_failover, tools_enabled, cancelled),
             Protocol::OpenAiCompat => self.call_compat(session_id, system, history, effort, fast_failover, tools_enabled, cancelled),
             Protocol::Anthropic => self.call_anthropic(session_id, system, history, effort, fast_failover, tools_enabled, cancelled),
+            Protocol::Agy => bail!("agy protocol must run through agent::run_turn"),
         }
     }
 

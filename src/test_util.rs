@@ -21,7 +21,7 @@ impl Drop for TempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0)
 pub(crate) fn mock_provider(url: impl Into<String>, model: &str) -> crate::model::ProviderConfig {
     crate::model::ProviderConfig {
         protocol: crate::model::Protocol::OpenAiCompat, url: url.into(), api_key: String::new(),
-        model: model.into(), effort: None, context_window: None, pricing: crate::session::Pricing::default(),
+        model: model.into(), effort: None, context_window: None, pricing: crate::session::Pricing::default(), agy_skip_permissions: false,
     }
 }
 

@@ -67,11 +67,12 @@ enum ModelAction {
     #[command(visible_alias = "ls", about = "Show active model and saved provider profiles")] List,
     #[command(about = "Save or update a provider profile (interactive without --protocol)")] Add {
         #[arg(help = "Profile name (defaults to protocol name)")] name: Option<String>,
-        #[arg(long, help = "Protocol: openai, anthropic, gemini, openrouter, openai_compat, ollama, codex")] protocol: Option<String>,
+        #[arg(long, help = "Protocol: openai, anthropic, gemini, openrouter, openai_compat, ollama, codex, agy")] protocol: Option<String>,
         #[arg(long, help = "Default model name for this profile")] model: Option<String>,
         #[arg(long, help = "API base URL (http:// or https://)")] url: Option<String>,
         #[arg(long, help = "Reasoning effort: none, minimal, low, medium, high, xhigh, max, default")] effort: Option<String>,
         #[arg(long, help = "Read API key from stdin")] api_key_stdin: bool,
+        #[arg(long, help = "Opt into `agy --dangerously-skip-permissions` for unattended daemon/Telegram use")] agy_skip_permissions: bool,
     },
     #[command(visible_aliases = ["remove", "delete"], about = "Remove a saved provider profile")] Rm { #[arg(help = "Profile name to remove")] name: String },
     #[command(about = "Show or reset provider credit/quota cooldowns")] Health {
@@ -143,7 +144,7 @@ fn main() -> Result<()> {
         Some(Command::Doctor) => setup::run_doctor(&state_dir),
         Some(Command::Model { action }) => match action.unwrap_or(ModelAction::List) {
             ModelAction::List => { let dm = daemon_ping(&state_dir); println!("{}", setup::format_model_overview_with_health(&state_dir, ProviderConfig::from_env().ok().as_ref(), dm.as_ref().and_then(|v| v["model"].as_str()))); Ok(()) }
-            ModelAction::Add { name, protocol, model, url, effort, api_key_stdin } => setup::run_model_add(name.as_deref(), protocol.as_deref(), model.as_deref(), url.as_deref(), effort.as_deref(), api_key_stdin),
+            ModelAction::Add { name, protocol, model, url, effort, api_key_stdin, agy_skip_permissions } => setup::run_model_add(name.as_deref(), protocol.as_deref(), model.as_deref(), url.as_deref(), effort.as_deref(), api_key_stdin, agy_skip_permissions),
             ModelAction::Rm { name } => setup::run_model_remove(&name),
             ModelAction::Health { reset, name } => {
                 if reset { println!("Cleared {} provider cooldown(s).", control::clear_provider_health(&state_dir, name.as_deref())?); }

@@ -166,6 +166,7 @@ fn preserves_in_turn_reasoning_without_polluting_history_json() {
         effort: None,
         context_window: None,
         pricing: session::Pricing::default(),
+        agy_skip_permissions: false,
     }).unwrap();
     let out = run_turn(&model, &paths, &AgentOptions::default(), "think and run", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
     assert_eq!(out.reply, "REASONING_KEPT");
@@ -1209,4 +1210,26 @@ fn v066_shell_timing_and_execute_call_validation() {
     // Omitted command with session=job-99 reaches job lookup (never fails on missing command).
     let r_poll = execute_call(&pool, &paths, None, "t1", &call(json!({"session": "job-99", "wait_ms": 0})), &cancel);
     assert!(r_poll.res.as_ref().unwrap_err().contains("no such job 'job-99'"));
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_integrates_with_run_turn_reset_outbox_and_http_402_failover() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("yh-agy-e2e");
+    let (pdir, bin) = (dir.join("providers"), dir.join("fake-agy.sh"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&bin, "#!/bin/sh\necho ok > \"$YOHAKU_OUTBOX/report.txt\"\nprintf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"fo-1\",\"status\":\"SUCCESS\",\"response\":\"AGY_FO_OK\\n\",\"usage\":{\"input_tokens\":120,\"cache_read_tokens\":30,\"output_tokens\":20}}}'\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    model::save_provider_profile(&pdir, "agy", &["YOHAKU_MODEL_PROTOCOL=agy".into(), "YOHAKU_MODEL_NAME=test-agy".into(), format!("YOHAKU_AGY_BIN={}", bin.display()), "YOHAKU_AGY_PERMISSIONS=skip".into()]).unwrap();
+    let base = ModelClient::new(mock_provider(spawn_mock_http(|_, _| (402, json!({"error":{"message":"insufficient credit"}}))), "p1")).unwrap();
+    let paths = SessionPaths::from_root(&dir, "agy-fo");
+    paths.ensure_dirs().unwrap();
+    let mut opts = AgentOptions { active_spec: Some("primary".into()), failover_specs: vec![(crate::control::Tier::Frontier, "agy".into())], providers_dir: Some(pdir), ..Default::default() };
+    opts.route_policy.mode = crate::control::RouteMode::Auto;
+    let out = run_turn(&base, &paths, &opts, "make report", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+    assert_eq!((out.reply.as_str(), out.files.len(), out.meter.input_tokens, out.meter.cached_tokens, out.meter.output_tokens), ("AGY_FO_OK", 1, 120, 30, 20));
+    assert!(out.files[0].ends_with("report.txt") && model::agy_state_path(&paths.session_dir).is_file() && paths.load_history().unwrap().iter().any(|m| m["content"] == "AGY_FO_OK"));
+    paths.reset().unwrap();
+    assert!(!model::agy_state_path(&paths.session_dir).exists());
 }

@@ -633,7 +633,12 @@ fn call_with_recovery(
         let cid = state.outbound_conv_id.clone();
         let res = {
             let client = state.failover_client.as_ref().unwrap_or(base_model);
-            client.complete_with_controls(&cid, sys, outbound.as_deref().unwrap_or(&state.history), Some(&paths.workspace), Some(&mut state.image_cache), fast_failover, effort_override, tools_enabled, Some(cancelled))
+            if client.config().protocol == Protocol::Agy {
+                let eff = effort_override.unwrap_or(client.config().effort.as_deref());
+                model::run_agy_turn(client.config(), paths, outbound.as_deref().unwrap_or(&state.history), eff, cancelled, on_event)
+            } else {
+                client.complete_with_controls(&cid, sys, outbound.as_deref().unwrap_or(&state.history), Some(&paths.workspace), Some(&mut state.image_cache), fast_failover, effort_override, tools_enabled, Some(cancelled))
+            }
         };
         match res {
             Ok(r) => {

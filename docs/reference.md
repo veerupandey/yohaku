@@ -37,6 +37,7 @@ cp target/release/yohaku ~/.local/bin/yohaku
 | --- | --- |
 | `openai_responses` | `OPENAI_API_KEY`, `OPENAI_MODEL` (or `YOHAKU_MODEL_NAME`) |
 | `codex` | `OPENAI_MODEL` (or `YOHAKU_MODEL_NAME`) + `codex login` (`~/.codex/auth.json`) |
+| `agy` | `YOHAKU_MODEL_NAME` (or `AGY_MODEL`) + `agy login` (`agy` on `PATH`; optional `YOHAKU_AGY_PERMISSIONS=skip`, `YOHAKU_AGY_BIN`) |
 | `anthropic_compat` | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` (or `YOHAKU_MODEL_NAME`) |
 | `gemini` | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), `GEMINI_MODEL` (or `YOHAKU_MODEL_NAME`) |
 | `openai_compat` | `OPENAI_BASE_URL`, `OPENAI_MODEL` (or `YOHAKU_MODEL_NAME`), optional `OPENAI_API_KEY` |
@@ -50,7 +51,8 @@ Optional model env vars: `YOHAKU_REASONING_EFFORT` (`none`, `minimal`, `low`, `m
 ```sh
 yohaku model [list|ls]                                   # Show active model, saved profiles & any active cooldowns
 yohaku model health [--reset] [name]                     # Inspect or clear provider credit/quota/rate-limit cooldowns
-yohaku model add [name]                                  # Interactive wizard (OpenAI, Anthropic, Gemini, Ollama/vLLM, Codex, OpenRouter)
+yohaku model add [name]                                  # Interactive wizard (OpenAI, Anthropic, Gemini, Ollama/vLLM, Codex, OpenRouter, agy)
+yohaku model add agy --protocol agy --model gemini-4-neon-high --agy-skip-permissions
 yohaku model add ollama --protocol ollama --model llama3 # Scripted creation (--protocol, --model, --url, --effort, --api-key-stdin)
 yohaku model rm <name>                                   # Remove a saved provider profile (aliases: remove, delete)
 yohaku chat --model <model[@effort]>                     # Override model / reasoning effort for a run

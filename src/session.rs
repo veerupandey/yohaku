@@ -84,7 +84,7 @@ impl SessionPaths {
         let _lock = crate::control::acquire_session_lock(self, 2_000)?;
         write_atomic(&self.history, b"[]\n", false)?;
         write_atomic(&self.memory, b"", false)?;
-        for p in [self.turn_state_path(), self.last_turn_path(), self.control_path(), self.rewind_journal_path()] { let _ = fs::remove_file(p); }
+        for p in [self.turn_state_path(), self.last_turn_path(), self.control_path(), self.rewind_journal_path(), crate::model::agy_state_path(&self.session_dir)] { let _ = fs::remove_file(p); }
         self.rotate_conversation_id();
         crate::memory::clear_session_cursor(&self.root, &self.session_id);
         self.save_meter(&Meter::default())

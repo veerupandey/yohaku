@@ -8,10 +8,11 @@ fn fmt_provider(c: &ProviderConfig) -> String { format!("{} ({:?}, effort: {})",
 fn ensure_private_dir(dir: &Path) -> Result<()> { fs::create_dir_all(dir)?; #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)); } Ok(()) }
 
 fn prompt_provider_env(req_m: bool) -> Result<(Vec<String>, &'static str)> {
-    println!("  1) OpenAI (Responses API)\n  2) Anthropic (Claude)\n  3) Google Gemini\n  4) Local / OpenAI-compatible (Ollama, vLLM, llama.cpp, LiteLLM)\n  5) OpenAI Codex (uses `codex login`)\n  6) OpenRouter");
+    println!("  1) OpenAI (Responses API)\n  2) Anthropic (Claude)\n  3) Google Gemini\n  4) Local / OpenAI-compatible (Ollama, vLLM, llama.cpp, LiteLLM)\n  5) OpenAI Codex (uses `codex login`)\n  6) OpenRouter\n  7) Antigravity CLI (uses `agy login`)");
     let (kh, mp) = if req_m { ("", "Model name: ") } else { (" (Enter to reuse env)", "Default model name (Enter to skip): ") };
     let ask_key = |label| read_hidden(&format!("{label} API key{kh}: ")).map(Some);
-    let Some(choice) = prompt_raw("Provider [1/2/3/4/5/6] (default 1): ")? else { bail!("interactive setup aborted (EOF); pass --protocol for non-interactive use"); };
+    let Some(choice) = prompt_raw("Provider [1/2/3/4/5/6/7] (default 1): ")? else { bail!("interactive setup aborted (EOF); pass --protocol for non-interactive use"); };
+    let mut agy_skip = false;
     let (proto, sug, url, key) = match choice.as_str() {
         "" | "1" | "2" | "3" | "6" => {
             let (p, lbl) = match choice.as_str() { "2" => ("anthropic", "Anthropic"), "3" => ("gemini", "Gemini"), "6" => ("openrouter", "OpenRouter"), _ => ("openai", "OpenAI") };
@@ -27,11 +28,19 @@ fn prompt_provider_env(req_m: bool) -> Result<(Vec<String>, &'static str)> {
             if !auth.is_file() { println!("  Note: {} not found — run `codex login` before chatting.", auth.display()); }
             ("codex", "codex", None, None)
         }
-        other => bail!("invalid provider choice '{other}' (enter 1-6)"),
+        "7" => {
+            let which = if cfg!(windows) { "where" } else { "which" };
+            if !run_quiet(which, &["agy"]) { println!("  Note: `agy` not found on PATH — install Antigravity CLI and run `agy login` before chatting."); }
+            agy_skip = matches!(prompt_line("Skip agy permission prompts for unattended Telegram/daemon use? [y/N]: ")?.to_ascii_lowercase().as_str(), "y" | "yes");
+            ("agy", "agy", None, None)
+        }
+        other => bail!("invalid provider choice '{other}' (enter 1-7)"),
     };
     let m = if req_m { Some(prompt_required(mp)?) } else { Some(prompt_line(mp)?).filter(|s| !s.is_empty()) };
     let eff = prompt_line("Reasoning effort [none/minimal/low/medium/high/xhigh/max] (Enter for default): ")?;
-    Ok((model::build_profile_env_lines(proto, m.as_deref(), key.as_deref(), url.as_deref(), Some(&eff))?, sug))
+    let mut lines = model::build_profile_env_lines(proto, m.as_deref(), key.as_deref(), url.as_deref(), Some(&eff))?;
+    if agy_skip { lines.push("YOHAKU_AGY_PERMISSIONS=skip".into()); }
+    Ok((lines, sug))
 }
 
 pub fn run_setup(state_dir: &Path) -> Result<()> {
@@ -81,14 +90,18 @@ pub fn format_model_overview_in(dir: &Path, active: Option<&ProviderConfig>, fal
     out
 }
 
-pub fn run_model_add(name: Option<&str>, protocol: Option<&str>, model_name: Option<&str>, base_url: Option<&str>, effort: Option<&str>, api_key_stdin: bool) -> Result<()> { run_model_add_in(&model::providers_dir(), name, protocol, model_name, base_url, effort, api_key_stdin)?; ensure_private_dir(&session::default_config_dir()) }
-pub fn run_model_add_in(dir: &Path, name: Option<&str>, protocol: Option<&str>, model_name: Option<&str>, base_url: Option<&str>, effort: Option<&str>, api_key_stdin: bool) -> Result<()> {
+pub fn run_model_add(name: Option<&str>, protocol: Option<&str>, model_name: Option<&str>, base_url: Option<&str>, effort: Option<&str>, api_key_stdin: bool, agy_skip_permissions: bool) -> Result<()> { run_model_add_in(&model::providers_dir(), name, protocol, model_name, base_url, effort, api_key_stdin, agy_skip_permissions)?; ensure_private_dir(&session::default_config_dir()) }
+#[allow(clippy::too_many_arguments)]
+pub fn run_model_add_in(dir: &Path, name: Option<&str>, protocol: Option<&str>, model_name: Option<&str>, base_url: Option<&str>, effort: Option<&str>, api_key_stdin: bool, agy_skip_permissions: bool) -> Result<()> {
     let explicit_name = name.map(|n| model::validate_profile_name(n).map(str::to_owned)).transpose()?;
     let (env_lines, sug, interactive) = if let Some(proto) = protocol {
         let key = api_key_stdin.then(|| -> Result<String> { let mut b = String::new(); io::stdin().read_to_string(&mut b)?; let t = b.trim(); ensure!(!t.is_empty(), "--api-key-stdin received empty input"); Ok(t.to_owned()) }).transpose()?;
         let p_low = proto.trim().to_ascii_lowercase();
+        ensure!(!agy_skip_permissions || p_low == "agy", "--agy-skip-permissions is only valid with --protocol agy");
         let def = match p_low.as_str() { "openai_responses" => "openai", "anthropic_compat" => "anthropic", "openai_compat" | "compat" => "local", other => other }.to_owned();
-        (model::build_profile_env_lines(proto, model_name, key.as_deref(), base_url, effort)?, def, false)
+        let mut lines = model::build_profile_env_lines(proto, model_name, key.as_deref(), base_url, effort)?;
+        if agy_skip_permissions { lines.push("YOHAKU_AGY_PERMISSIONS=skip".into()); }
+        (lines, def, false)
     } else { println!("=== Add Provider Profile ==="); let (l, s) = prompt_provider_env(false)?; (l, s.to_owned(), true) };
     let chosen = match explicit_name {
         Some(n) => n,
@@ -125,7 +138,7 @@ pub fn handle_repl_model_cmd_tracked(dir: &Path, arg: &str, base: Option<&Provid
             let cur = if missing.is_some() { None } else { resolved.as_ref().or_else(|| local.as_ref().map(model::ModelClient::config)).or(base) };
             eprintln!("{}\nUse: /model <profile|model> [effort], /model @<effort>, /model add [name], /model rm <name>, /model default", format_model_overview_in(dir, cur, missing.as_deref().or(active.as_deref()).or(daemon_model)));
         }
-        "add" => if let Err(e) = run_model_add_in(dir, (!rest.is_empty()).then_some(rest), None, None, None, None, false) { eprintln!("Model add error: {e:#}"); },
+        "add" => if let Err(e) = run_model_add_in(dir, (!rest.is_empty()).then_some(rest), None, None, None, None, false, false) { eprintln!("Model add error: {e:#}"); },
         "rm" | "remove" | "delete" => if rest.is_empty() { eprintln!("Usage: /model rm <name>"); } else if let Err(e) = run_model_remove_in(dir, rest).map(|()| if active.as_deref().is_some_and(|s| s.split([':', '@']).next() == Some(rest)) {
             *active = None; *active_profile = None;
             match (base, local) {
@@ -206,6 +219,10 @@ pub fn run_doctor(state_dir: &Path) -> Result<()> {
     let pw = pw_cmds.iter().any(|c| run_quiet(c[0], &c[1..]));
     status_line(pw, "Python Playwright", if pw { "installed" } else { "not found" });
     let which = if cfg!(windows) { "where" } else { "which" };
+    if ProviderConfig::from_env().is_ok_and(|p| p.protocol == model::Protocol::Agy) || profiles.iter().any(|(_, d)| d.starts_with("agy")) {
+        let ok = run_quiet(which, &["agy"]);
+        status_line(ok, "Antigravity CLI", if ok { "agy on PATH" } else { "not found on PATH (install `agy` and run `agy login`)" });
+    }
     let (ts, cf) = (run_quiet(which, &["tailscale"]), run_quiet(which, &["cloudflared"]));
     status_line(ts || cf, "Remote handoff", match (ts, cf) { (true, true) => "tailscale + cloudflared", (true, false) => "tailscale", (false, true) => "cloudflared", _ => "localhost only" });
     status_line(true, "Learned skills", &fmt_list(&session::list_skills(state_dir)));
@@ -429,10 +446,10 @@ mod tests {
 
         let dir = TempDir::new("yh-repl-prof");
         let pdir = dir.join("providers");
-        assert!(run_model_add_in(&pdir, Some("   "), Some("ollama"), Some("local-m1"), None, None, false).is_err());
-        run_model_add_in(&pdir, None, Some("ollama"), Some("local-m1"), None, Some("low"), false).unwrap();
+        assert!(run_model_add_in(&pdir, Some("   "), Some("ollama"), Some("local-m1"), None, None, false, false).is_err());
+        run_model_add_in(&pdir, None, Some("ollama"), Some("local-m1"), None, Some("low"), false, false).unwrap();
         // Updating an existing profile succeeds cleanly.
-        run_model_add_in(&pdir, Some("ollama"), Some("ollama"), Some("local-m2"), None, Some("medium"), false).unwrap();
+        run_model_add_in(&pdir, Some("ollama"), Some("ollama"), Some("local-m2"), None, Some("medium"), false, false).unwrap();
         model::save_provider_profile(&pdir, "alt", &model::build_profile_env_lines("anthropic", Some("alt-m1"), Some("sk-secret-alt"), None, Some("low")).unwrap()).unwrap();
 
         let base = mock_provider("http://127.0.0.1:1/v1/chat/completions", "yh-ut-base-m1");

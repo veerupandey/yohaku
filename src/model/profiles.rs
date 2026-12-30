@@ -63,9 +63,10 @@ pub fn build_profile_env_lines(protocol: &str, model: Option<&str>, api_key: Opt
         "anthropic" | "anthropic_compat" => ("anthropic_compat", Some("ANTHROPIC_BASE_URL"), Some("ANTHROPIC_API_KEY"), "ANTHROPIC_MODEL", None),
         "gemini" => ("gemini", None, Some("GEMINI_API_KEY"), "GEMINI_MODEL", None),
         "codex" => ("codex", None, None, "OPENAI_MODEL", None),
+        "agy" => ("agy", None, None, "YOHAKU_MODEL_NAME", None),
         "openrouter" => ("openai_compat", Some("OPENAI_BASE_URL"), Some("OPENAI_API_KEY"), "OPENAI_MODEL", Some(OPENROUTER_URL)),
         "openai_compat" | "compat" | "local" | "ollama" => ("openai_compat", Some("OPENAI_BASE_URL"), Some("OPENAI_API_KEY"), "OPENAI_MODEL", (p == "ollama").then_some(OLLAMA_URL)),
-        other => bail!("Unsupported protocol '{other}' (use: openai, anthropic, gemini, openrouter, openai_compat, ollama, codex)"),
+        other => bail!("Unsupported protocol '{other}' (use: openai, anthropic, gemini, openrouter, openai_compat, ollama, codex, agy)"),
     };
     let mut out = vec![format!("YOHAKU_MODEL_PROTOCOL={pv}")];
     if let Some(uk) = uk {
@@ -199,8 +200,10 @@ impl ProviderConfig {
         ensure!(!target.is_empty(), "routing profile name cannot be empty");
         let mut cfg = load_profile_cfg(target, dir, &fallback)
             .with_context(|| format!("saved routing profile '{target}' not found in {}", dir.display()))??;
-        let parsed_url = url::Url::parse(&cfg.url).with_context(|| format!("invalid endpoint URL in routing profile '{target}'"))?;
-        ensure!(matches!(parsed_url.scheme(), "http" | "https") && parsed_url.host_str().is_some_and(|h| !h.is_empty()), "invalid endpoint URL host in routing profile '{target}'");
+        if cfg.protocol != super::Protocol::Agy {
+            let parsed_url = url::Url::parse(&cfg.url).with_context(|| format!("invalid endpoint URL in routing profile '{target}'"))?;
+            ensure!(matches!(parsed_url.scheme(), "http" | "https") && parsed_url.host_str().is_some_and(|h| !h.is_empty()), "invalid endpoint URL host in routing profile '{target}'");
+        }
         if let Some(e) = effort_ov { cfg.effort = (e != "default").then(|| e.to_owned()); }
         Ok(cfg)
     }
@@ -229,10 +232,10 @@ pub fn summarize_provider_profiles(dir: &Path) -> Vec<(String, String)> {
         let first = |ks: &[&str]| ks.iter().find_map(|k| map.get(k).copied()).filter(|s| !s.is_empty());
         let raw_proto = first(&["YOHAKU_MODEL_PROTOCOL"]).unwrap_or_else(|| if map.contains_key("OPENAI_BASE_URL") || map.contains_key("YOHAKU_MODEL_URL") { "openai_compat" } else if map.contains_key("ANTHROPIC_API_KEY") { "anthropic" } else if map.contains_key("GEMINI_API_KEY") || map.contains_key("GOOGLE_API_KEY") { "gemini" } else { "openai_responses" });
         let proto = if raw_proto == "anthropic_compat" { "anthropic" } else { raw_proto };
-        if !matches!(proto, "openai_responses" | "openai_compat" | "anthropic" | "gemini" | "codex") { return (name, format!("error: unsupported protocol '{proto}'")); }
+        if !matches!(proto, "openai_responses" | "openai_compat" | "anthropic" | "gemini" | "codex" | "agy") { return (name, format!("error: unsupported protocol '{proto}'")); }
         if proto == "openai_compat" && first(&["OPENAI_BASE_URL", "YOHAKU_MODEL_URL"]).is_none() && first(&["OPENAI_API_KEY", "YOHAKU_MODEL_KEY"]).is_none() { return (name, "error: missing OPENAI_BASE_URL".into()); }
         let mut desc = String::from(proto);
-        if let Some(m) = first(&["YOHAKU_MODEL_NAME", "OPENAI_MODEL", "ANTHROPIC_MODEL", "GEMINI_MODEL"]) { desc.push_str(", "); desc.push_str(m); }
+        if let Some(m) = first(&["YOHAKU_MODEL_NAME", "AGY_MODEL", "OPENAI_MODEL", "ANTHROPIC_MODEL", "GEMINI_MODEL"]) { desc.push_str(", "); desc.push_str(m); }
         if let Some(e) = first(&["YOHAKU_REASONING_EFFORT"]) {
             match validate_effort(e) {
                 Ok(Some(v)) => { desc.push_str(", effort: "); desc.push_str(v); }
@@ -240,6 +243,7 @@ pub fn summarize_provider_profiles(dir: &Path) -> Vec<(String, String)> {
                 Err(_) => desc.push_str(", error: invalid effort"),
             }
         }
+        if proto == "agy" && first(&["YOHAKU_AGY_PERMISSIONS"]).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "skip" | "dangerously-skip-permissions" | "1" | "true")) { desc.push_str(", skip-perms"); }
         if let Some(u) = first(&["OPENAI_BASE_URL", "ANTHROPIC_BASE_URL", "YOHAKU_MODEL_URL"]) { desc.push_str(", "); desc.push_str(u); }
         (name, desc)
     }).collect()

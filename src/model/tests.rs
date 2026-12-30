@@ -171,7 +171,7 @@ fn sends_commandcode_session_header_on_every_protocol() {
             let _ = s.write_all(&body);
             tx.send(sid).unwrap();
         });
-        let cfg = ProviderConfig { protocol, url: format!("http://127.0.0.1:{port}{path}"), api_key: "k".into(), model: "m".into(), effort: None, context_window: None, pricing: Default::default() };
+        let cfg = ProviderConfig { protocol, url: format!("http://127.0.0.1:{port}{path}"), api_key: "k".into(), model: "m".into(), effort: None, context_window: None, pricing: Default::default(), agy_skip_permissions: false };
         ModelClient::new(cfg).unwrap().complete_with_workspace("tg_42", "sys", &[json!({"role": "user", "content": "hi"})], None).unwrap();
         assert_eq!(rx.recv().unwrap().as_deref(), Some("yohaku-tg_42"), "{path}");
     }
@@ -557,7 +557,7 @@ fn anthropic_thinking_wire_maps_effort_to_budget_and_max_tokens() {
         (Some("none"), None, base_max),
         (None, None, base_max),
     ] {
-        let cfg = ProviderConfig { protocol: Protocol::Anthropic, url: url.clone(), api_key: "sk-ant-test".into(), model: "test-ant".into(), effort: effort.map(str::to_owned), context_window: None, pricing: Default::default() };
+        let cfg = ProviderConfig { protocol: Protocol::Anthropic, url: url.clone(), api_key: "sk-ant-test".into(), model: "test-ant".into(), effort: effort.map(str::to_owned), context_window: None, pricing: Default::default(), agy_skip_permissions: false };
         ModelClient::new(cfg).unwrap().complete_with_workspace("s-think", "sys", &[json!({"role": "user", "content": "hi"})], None).unwrap();
         let req = seen.lock().unwrap().last().cloned().unwrap();
         match exp_budget {
@@ -659,7 +659,7 @@ fn retries_without_effort_on_reasoning_error_only_when_history_has_no_reasoning(
         if step == 0 { (400, json!({"error": {"message": "thinking is not enabled for this model"}})) }
         else { (200, json!({"content": [{"type": "text", "text": "ANTH_OK"}], "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 2}})) }
     });
-    let anth_cfg = ProviderConfig { protocol: Protocol::Anthropic, url: anth_url, api_key: "sk-a".into(), model: "test-ant".into(), effort: Some("high".into()), context_window: None, pricing: Default::default() };
+    let anth_cfg = ProviderConfig { protocol: Protocol::Anthropic, url: anth_url, api_key: "sk-a".into(), model: "test-ant".into(), effort: Some("high".into()), context_window: None, pricing: Default::default(), agy_skip_permissions: false };
     let r_anth = ModelClient::new(anth_cfg).unwrap().complete_with_cache("s-anth", "sys", &[json!({"role": "user", "content": "hi"})], None, None).unwrap();
     assert_eq!(r_anth.text, "ANTH_OK");
     let areqs = anth_reqs.lock().unwrap();
@@ -674,7 +674,7 @@ fn retries_without_effort_on_reasoning_error_only_when_history_has_no_reasoning(
         if step == 0 { (400, json!({"error": {"message": "Unrecognized request argument: reasoning_effort"}})) }
         else { (200, json!({"choices": [{"message": {"role": "assistant", "content": "COMPAT_OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}})) }
     });
-    let cmp_cfg = ProviderConfig { protocol: Protocol::OpenAiCompat, url: cmp_url, api_key: "sk-c".into(), model: "test-cmp".into(), effort: Some("high".into()), context_window: None, pricing: Default::default() };
+    let cmp_cfg = ProviderConfig { protocol: Protocol::OpenAiCompat, url: cmp_url, api_key: "sk-c".into(), model: "test-cmp".into(), effort: Some("high".into()), context_window: None, pricing: Default::default(), agy_skip_permissions: false };
     let r_cmp = ModelClient::new(cmp_cfg).unwrap().complete_with_cache("s-cmp", "sys", &[json!({"role": "user", "content": "hi"})], None, None).unwrap();
     assert_eq!(r_cmp.text, "COMPAT_OK");
     let creqs = cmp_reqs.lock().unwrap();
@@ -689,7 +689,7 @@ fn retries_without_effort_on_reasoning_error_only_when_history_has_no_reasoning(
         *ph.lock().unwrap() += 1;
         (400, json!({"error": {"message": "invalid thinking signature in history"}}))
     });
-    let prior_cfg = ProviderConfig { protocol: Protocol::Anthropic, url: prior_url, api_key: "sk-a".into(), model: "test-ant".into(), effort: Some("high".into()), context_window: None, pricing: Default::default() };
+    let prior_cfg = ProviderConfig { protocol: Protocol::Anthropic, url: prior_url, api_key: "sk-a".into(), model: "test-ant".into(), effort: Some("high".into()), context_window: None, pricing: Default::default(), agy_skip_permissions: false };
     let hist_with_reasoning = [
         json!({"role": "user", "content": "step 1"}),
         json!({"role": "assistant", "content": "done", "reasoning": [{"type": "thinking", "thinking": "prior", "signature": "sig_1"}]}),
@@ -905,7 +905,7 @@ fn anthropic_accounts_for_cache_creation_input_tokens_and_write_pricing() {
         }))
     });
     let pricing = Pricing { input_per_m: Some(3.0), cache_write_per_m: Some(3.75), cached_per_m: Some(0.30), output_per_m: Some(15.0), long_ctx_threshold: Some(200_000), long_ctx_mult: Some(2.0) };
-    let cfg = ProviderConfig { protocol: Protocol::Anthropic, url, api_key: "sk-ant".into(), model: "claude-test".into(), effort: None, context_window: None, pricing: pricing.clone() };
+    let cfg = ProviderConfig { protocol: Protocol::Anthropic, url, api_key: "sk-ant".into(), model: "claude-test".into(), effort: None, context_window: None, pricing: pricing.clone(), agy_skip_permissions: false };
     let reply = ModelClient::new(cfg).unwrap().complete_with_workspace("s-cw", "sys", &[json!({"role": "user", "content": "hi"})], None).unwrap();
     assert_eq!(reply.usage.input_tokens, 101_000);
     assert_eq!(reply.usage.cache_creation_tokens, 40_000);
@@ -946,7 +946,7 @@ fn responses_cache_write_tokens_and_anthropic_20_block_breakpoint_guard() {
         };
         let _ = st.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
     });
-    let cfg_r = ProviderConfig { protocol: Protocol::OpenAiResponses, url: format!("http://127.0.0.1:{port}/v1/responses"), api_key: "sk-o".into(), model: "gpt-test".into(), effort: None, context_window: None, pricing: Default::default() };
+    let cfg_r = ProviderConfig { protocol: Protocol::OpenAiResponses, url: format!("http://127.0.0.1:{port}/v1/responses"), api_key: "sk-o".into(), model: "gpt-test".into(), effort: None, context_window: None, pricing: Default::default(), agy_skip_permissions: false };
     let rep_r = ModelClient::new(cfg_r).unwrap().complete_with_workspace("s-r", "sys", &[json!({"role": "user", "content": "hi"})], None).unwrap();
     assert_eq!((rep_r.usage.input_tokens, rep_r.usage.cached_tokens, rep_r.usage.cache_creation_tokens), (5000, 3000, 1200));
 
@@ -961,7 +961,7 @@ fn responses_cache_write_tokens_and_anthropic_20_block_breakpoint_guard() {
     let calls: Vec<serde_json::Value> = (0..10).map(|i| json!({"id": format!("c{i}"), "name": "bash", "arguments": {"command": "echo hi"}})).collect();
     hist.push(json!({"role": "assistant", "content": "", "tool_calls": calls}));
     for i in 0..10 { hist.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": "exit=0 1ms stdout=3 stderr=0\nhi\n"})); }
-    let cfg_a = ProviderConfig { protocol: Protocol::Anthropic, url: url_a, api_key: "sk-a".into(), model: "claude-test".into(), effort: None, context_window: None, pricing: Default::default() };
+    let cfg_a = ProviderConfig { protocol: Protocol::Anthropic, url: url_a, api_key: "sk-a".into(), model: "claude-test".into(), effort: None, context_window: None, pricing: Default::default(), agy_skip_permissions: false };
     ModelClient::new(cfg_a).unwrap().complete_with_workspace("s-a", "sys", &hist, None).unwrap();
     let req = captured.lock().unwrap().clone().unwrap();
     let msgs = req["messages"].as_array().unwrap();
@@ -979,7 +979,7 @@ fn responses_cache_write_tokens_and_anthropic_20_block_breakpoint_guard() {
         *cap_tr2.lock().unwrap() = Some(req);
         (200, json!({"content": [{"type": "text", "text": "OK"}], "stop_reason": "end_turn", "usage": {"input_tokens": 100, "output_tokens": 5}}))
     });
-    let cfg_a2 = ProviderConfig { protocol: Protocol::Anthropic, url: url_a2, api_key: "sk-a".into(), model: "claude-test".into(), effort: None, context_window: None, pricing: Default::default() };
+    let cfg_a2 = ProviderConfig { protocol: Protocol::Anthropic, url: url_a2, api_key: "sk-a".into(), model: "claude-test".into(), effort: None, context_window: None, pricing: Default::default(), agy_skip_permissions: false };
     ModelClient::new(cfg_a2).unwrap().complete_with_workspace("s-a2", "sys", &hist, None).unwrap();
     let req2 = captured_tr.lock().unwrap().clone().unwrap();
     let msgs2 = req2["messages"].as_array().unwrap();
@@ -1049,7 +1049,7 @@ fn ajec_sse_parallel_collision_and_prompt_cache_key_fallback() {
             (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}], "usage": {"prompt_tokens": 500, "prompt_cache_hit_tokens": 450, "completion_tokens": 5}}))
         }
     });
-    let cfg = ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: "sk-x".into(), model: "ds-test".into(), effort: None, context_window: None, pricing: Default::default() };
+    let cfg = ProviderConfig { protocol: Protocol::OpenAiCompat, url, api_key: "sk-x".into(), model: "ds-test".into(), effort: None, context_window: None, pricing: Default::default(), agy_skip_permissions: false };
     let client = ModelClient::new(cfg).unwrap();
     let r1 = client.complete_with_workspace("s-ck", "sys", &[json!({"role": "user", "content": "hi"})], None).unwrap();
     assert_eq!((r1.text.as_str(), r1.usage.cached_tokens), ("OK", 450));
@@ -1087,7 +1087,7 @@ fn ajec_sse_parallel_collision_and_prompt_cache_key_fallback() {
             (200, json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "EFF_OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}))
         }
     });
-    let eff_client = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url: eff_url, api_key: "sk".into(), model: "m".into(), effort: Some("max".into()), context_window: None, pricing: Default::default() }).unwrap();
+    let eff_client = ModelClient::new(ProviderConfig { protocol: Protocol::OpenAiCompat, url: eff_url, api_key: "sk".into(), model: "m".into(), effort: Some("max".into()), context_window: None, pricing: Default::default(), agy_skip_permissions: false }).unwrap();
     let h_with_r = vec![json!({"role": "user", "content": "hi"}), json!({"role": "assistant", "content": "", "reasoning": [{"reasoning_content": "prior"}]}), json!({"role": "user", "content": "next"})];
     assert_eq!(eff_client.complete_with_workspace("s-eff", "sys", &h_with_r, None).unwrap().text, "EFF_OK");
     assert_eq!(eff_client.complete_with_workspace("s-eff", "sys", &h_with_r, None).unwrap().text, "EFF_OK");
@@ -1295,4 +1295,73 @@ fn retry_effort_ladder_and_override_safe_fallback() {
     assert_eq!(c6.complete_with_controls("s6", "sys", &msg, None, None, false, None, true, None).unwrap().text, "CTX_CAP_OK");
     assert_eq!(c6.complete_with_controls("s6", "sys", &msg, None, None, false, None, true, None).unwrap().text, "CTX_CAP_OK");
     assert_eq!(*seen_ctx.lock().unwrap(), vec![Some(24_576), None, Some(24_576)]);
+}
+
+#[test]
+fn agy_profile_config_effort_normalization_and_prompt_handoff() {
+    use super::{agy::{agy_model_and_effort, build_agy_prompt}, profiles::{build_profile_env_lines, save_provider_profile, summarize_provider_profiles}};
+    assert!(build_profile_env_lines("agy", Some("test-agy-high"), None, Some("https://example.com"), None).is_err());
+    let mut lines = build_profile_env_lines("agy", Some("test-agy-high"), None, None, Some("xhigh")).unwrap();
+    lines.push("YOHAKU_AGY_PERMISSIONS=skip".into());
+    let dir = TempDir::new("yh-agy-prof");
+    save_provider_profile(&dir, "agy", &lines).unwrap();
+    let s = ProviderConfig::resolve_saved_profile_strict("agy", &dir, |_| None).unwrap();
+    assert_eq!((s.protocol, s.url.as_str(), s.model.as_str(), s.effort.as_deref(), s.agy_skip_permissions), (Protocol::Agy, "agy", "test-agy-high", Some("xhigh"), true));
+    let sum = summarize_provider_profiles(&dir);
+    assert!(sum.len() == 1 && sum[0].1.contains("agy") && sum[0].1.contains("test-agy-high") && sum[0].1.contains("skip-perms"));
+    assert_eq!(agy_model_and_effort("test-m-high", None), ("test-m-high", None));
+    assert_eq!(agy_model_and_effort("test-m-low", Some("high")), ("test-m", Some("high")));
+    assert_eq!(agy_model_and_effort("test-m-xhigh", Some("minimal")), ("test-m", Some("low")));
+    assert_eq!(agy_model_and_effort("test-m", Some("default")), ("test-m", None));
+    let paths = crate::session::SessionPaths::from_root(&dir, "handoff");
+    let hist = vec![json!({"role":"user","content":"u1"}), json!({"role":"assistant","content":"a1"}), json!({"role":"user","content":"u2"}), json!({"role":"assistant","content":"a2"}), json!({"role":"user","content":"u3"})];
+    assert!(build_agy_prompt(&paths, &hist, false, 0).contains("u1") && build_agy_prompt(&paths, &hist, false, 0).ends_with("u3"));
+    assert_eq!(build_agy_prompt(&paths, &hist, true, 4), "u3");
+    let d = build_agy_prompt(&paths, &hist, true, 2);
+    assert!(!d.contains("u1") && d.contains("u2") && d.contains("a2") && d.ends_with("u3"));
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_cli_runner_streams_resumes_computes_usage_delta_strips_env_and_cancels() {
+    use super::agy::{agy_state_path, run_agy_turn};
+    use std::{os::unix::fs::PermissionsExt, sync::{atomic::{AtomicBool, Ordering}, Arc}, time::{Duration, Instant}};
+    let dir = TempDir::new("yh-agy-run");
+    let paths = crate::session::SessionPaths::from_root(&dir, "agy-ut");
+    paths.ensure_dirs().unwrap();
+    let (log, bin) = (dir.join("agy.log"), dir.join("fake-agy.sh"));
+    fs::write(&bin, format!(r#"#!/bin/sh
+printf 'ARGS:%s|ENV:%s:%s:%s\n' "$*" "${{OPENAI_API_KEY:-NONE}}" "${{YOHAKU_SECRET_FOO:-NONE}}" "${{YOHAKU_WORKSPACE:-NONE}}" >> "{}"
+case "$*" in
+  *SLEEP_CANCEL*) sleep 10; exit 0 ;;
+  *QUOTA_ERR*) printf '%s\n' '{{"event":"result","result":{{"conversation_id":"c-err","status":"ERROR","error":"quota exceeded"}}}}'; exit 1 ;;
+  *"--conversation stale-cid"*) printf '%s\n' '{{"event":"result","result":{{"conversation_id":"stale-cid","status":"ERROR","error":"conversation stale-cid not found"}}}}'; exit 1 ;;
+  *"--conversation agy-1"*) printf '%s\n%s\n' '{{"event":"init","conversation_id":"agy-1"}}' '{{"event":"result","result":{{"conversation_id":"agy-1","status":"SUCCESS","response":"T2\n","usage":{{"input_tokens":300,"cache_read_tokens":90,"output_tokens":50}}}}}}' ;;
+  *) printf '%s\n%s\n%s\n' '{{"event":"init","conversation_id":"agy-1"}}' '{{"event":"step_update","step_update":{{"step_type":"tool_call","state":"ACTIVE"}}}}' '{{"event":"result","result":{{"conversation_id":"agy-1","status":"SUCCESS","response":"T1\n","usage":{{"input_tokens":100,"cache_read_tokens":20,"output_tokens":15}}}}}}' ;;
+esac"#, log.display())).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = ProviderConfig { protocol: Protocol::Agy, url: bin.display().to_string(), api_key: String::new(), model: "test-m-low".into(), effort: Some("high".into()), context_window: None, pricing: Default::default(), agy_skip_permissions: true };
+    let (cancel, mut evs, h1) = (AtomicBool::new(false), Vec::new(), vec![json!({"role":"user","content":"hi 1"})]);
+    let r1 = run_agy_turn(&cfg, &paths, &h1, cfg.effort.as_deref(), &cancel, &mut |e| evs.push(e.to_owned())).unwrap();
+    assert_eq!((r1.text.as_str(), r1.usage.input_tokens, r1.usage.cached_tokens, r1.usage.output_tokens), ("T1", 100, 20, 15));
+    assert!(evs.iter().any(|e| e == "agy: tool_call") && agy_state_path(&paths.session_dir).is_file());
+
+    let h2 = vec![json!({"role":"user","content":"hi 1"}), json!({"role":"assistant","content":"T1"}), json!({"role":"user","content":"hi 2"})];
+    let r2 = run_agy_turn(&cfg, &paths, &h2, cfg.effort.as_deref(), &cancel, &mut |_| {}).unwrap();
+    assert_eq!((r2.text.as_str(), r2.usage.input_tokens, r2.usage.cached_tokens, r2.usage.output_tokens), ("T2", 200, 70, 35));
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("--model test-m --effort high") && calls.contains("--dangerously-skip-permissions") && calls.contains("--conversation agy-1") && calls.contains("ENV:NONE:NONE:"));
+
+    fs::write(agy_state_path(&paths.session_dir), r#"{"conversation_id":"stale-cid","synced_history_len":1,"input_tokens":50,"cached_tokens":0,"output_tokens":5}"#).unwrap();
+    assert_eq!(run_agy_turn(&cfg, &paths, &h1, None, &cancel, &mut |_| {}).unwrap().text, "T1");
+    let q = run_agy_turn(&cfg, &paths, &[json!({"role":"user","content":"QUOTA_ERR"})], None, &cancel, &mut |_| {}).unwrap_err();
+    assert!(q.downcast_ref::<super::ModelApiError>().is_some_and(|e| e.status == 402 && e.is_failover_eligible()));
+
+    let c = Arc::new(AtomicBool::new(false));
+    let c2 = c.clone();
+    std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(120)); c2.store(true, Ordering::Relaxed); });
+    let t0 = Instant::now();
+    let ce = run_agy_turn(&cfg, &paths, &[json!({"role":"user","content":"SLEEP_CANCEL"})], None, &c, &mut |_| {}).unwrap_err();
+    assert!(format!("{ce:#}").contains("cancelled") && t0.elapsed().as_secs() < 4);
 }
