@@ -121,7 +121,7 @@ pub fn estimate_msg_tokens(msg: &Value) -> u64 {
 
 pub fn estimate_history_tokens(history: &[Value]) -> u64 { history.iter().map(estimate_msg_tokens).sum() }
 
-fn is_trusted_owner_prompt(msg: &Value) -> bool {
+pub(crate) fn is_trusted_owner_prompt(msg: &Value) -> bool {
     if msg["role"].as_str() != Some("user") { return false; }
     if msg.get("observation").and_then(Value::as_bool) == Some(true) { return false; }
     if msg.get("event_ids").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) { return false; }

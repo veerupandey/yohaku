@@ -1,296 +1,464 @@
 mod api;
+pub mod pairing;
 #[cfg(test)]
 mod tests;
 
-pub use api::{answer_callback_query, deliver_proactive, edit_message_text, markdown_to_telegram_html, png_has_transparency, send_inline_keyboard, send_proactive_text, send_reaction, start_typing, verify_telegram_token};
+pub use api::{
+    answer_callback_query, deliver_proactive, edit_message_text, get_webhook_info,
+    markdown_to_telegram_html, png_has_transparency, send_inline_keyboard, send_proactive_text,
+    send_reaction, set_my_commands, start_typing, telegram_api_base, verify_telegram_token_at,
+    BotIdentity, VerifyError,
+};
+pub use pairing::{PairTicket, TelegramOwner, TelegramPhase, TelegramRuntime, TelegramState, TelegramStatusView};
 
-use crate::{chrome_cdp, daemon::{self, Request, Shared}, handoff, memory, model, schedule, secrets, session::{self, env_str, floor_char_boundary, http_client, now_ms, sanitize_session_id, str_array, write_atomic, write_json, SessionPaths}, setup};
-use anyhow::{bail, Context, Result};
-use api::{send_files_api, send_text_api, tg_json_api};
-use serde::{Deserialize, Serialize};
+use crate::{
+    chrome_cdp, commands::{self, Cmd, ParsedInput, Surface}, config, control::acquire_flock,
+    daemon::{self, Request, SayRequest, Shared}, handoff, memory, model, schedule, secrets,
+    session::{self, env_str, floor_char_boundary, http_client, now_ms, sanitize_session_id, str_array, SessionPaths},
+    setup,
+};
+use anyhow::{bail, Result};
+use api::{send_files_api, send_text_api, tg_json_api, tg_json_api_raw};
+use pairing::{bot_id_from_token, bot_poll_lock_path, load_and_reconcile, save_state, RedeemOutcome};
 use serde_json::{json, Value};
-use std::{collections::{HashMap, HashSet}, fs, path::PathBuf, sync::{atomic::Ordering, mpsc, Arc, Mutex}, thread, time::Duration};
+use std::{collections::{HashMap, HashSet}, fs, io::Read, path::PathBuf, sync::{mpsc, Arc, Mutex}, thread, time::{Duration, Instant}};
 
 const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PersistedTelegram { #[serde(default)] owner_id: Option<String>, #[serde(default)] active_session: Option<String>, #[serde(default)] model_override: Option<String>, #[serde(default)] model_profile: Option<String> }
+enum QueuedTurn { Raw(Value), Prepared { msg: Value, prompt: String, images: Vec<String> } }
 
 pub struct TelegramBot {
-    token: String, api_base: String, state_dir: PathBuf, providers_dir: PathBuf, shared: Arc<Shared>,
-    owner_id: Mutex<Option<String>>, active_session: Mutex<String>,
-    session_queues: Mutex<HashMap<String, mpsc::Sender<Value>>>,
+    token: String, api_base: String, bot_username: Option<String>, gen: u64,
+    shared: Arc<Shared>, session_queues: Mutex<HashMap<String, mpsc::Sender<QueuedTurn>>>,
+}
+
+fn extract_private_sender(msg: &Value) -> Option<(bool, bool, i64, i64)> {
+    Some((msg["chat"]["type"].as_str() == Some("private"), msg["from"]["is_bot"].as_bool() == Some(true), msg["from"]["id"].as_i64()?, msg["chat"]["id"].as_i64()?))
 }
 
 impl TelegramBot {
-    pub fn new(token: String, owner_id: Option<String>, state_dir: PathBuf, shared: Arc<Shared>) -> Result<Self> {
-        let api_base = env_str("TELEGRAM_API_BASE").unwrap_or_else(|| "https://api.telegram.org".into()).trim_end_matches('/').to_owned();
-        let state_path = state_dir.join("telegram.json");
-        let saved: PersistedTelegram = if state_path.exists() {
-            serde_json::from_str(&fs::read_to_string(&state_path).with_context(|| format!("read {} (refusing to start unpaired)", state_path.display()))?)
-                .with_context(|| format!("parse {} (refusing to start unpaired; repair or remove corrupt file)", state_path.display()))?
-        } else { PersistedTelegram::default() };
-        shared.set_telegram_auth(api_base.clone(), token.clone());
-        let providers_dir = shared.providers_dir.clone();
-        let model_profile = saved.model_profile.or_else(|| model::active_profile_in(&providers_dir, saved.model_override.as_deref()));
-        shared.set_telegram_model_state(saved.model_override, model_profile);
-        Ok(Self {
-            token, api_base, state_dir, providers_dir, shared, owner_id: Mutex::new(owner_id.or(saved.owner_id)),
-            active_session: Mutex::new(env_str("YOHAKU_TELEGRAM_SESSION").or(saved.active_session).unwrap_or_else(|| "telegram".into())),
-            session_queues: Mutex::new(HashMap::new()),
-        })
+    #[cfg(test)]
+    pub fn new(token: String, owner_id: Option<String>, shared: Arc<Shared>) -> Result<Self> {
+        Self::new_with_identity(token.clone(), "http://127.0.0.1:1".into(), bot_id_from_token(&token), None, owner_id, shared)
     }
 
-    fn persist_state_with(&self, model_override: Option<String>, model_profile: Option<String>) -> Result<()> {
-        let data = PersistedTelegram { owner_id: self.owner_id.lock().unwrap().clone(), active_session: Some(self.active_session.lock().unwrap().clone()), model_override, model_profile };
-        fs::create_dir_all(&self.state_dir)?;
-        write_json(&self.state_dir.join("telegram.json"), &data, true)
+    pub fn new_with_identity(token: String, api_base: String, bot_id: Option<i64>, bot_username: Option<String>, owner_id: Option<String>, shared: Arc<Shared>) -> Result<Self> {
+        let (gen, uname) = {
+            let mut tg = shared.tg.lock().unwrap();
+            let (mut st, dirty) = load_and_reconcile(&shared.state_dir, bot_id, bot_username.as_deref(), owner_id.as_deref(), env_str("YOHAKU_TELEGRAM_SESSION").as_deref())?;
+            st.model_profile = st.model_profile.or_else(|| model::active_profile_in(&shared.providers_dir, st.model_override.as_deref()));
+            let same_bot = tg.state.bot_id == st.bot_id && tg.state.bot_id.is_some();
+            if !same_bot { tg.pending = None; tg.targets.clear(); tg.gen = tg.gen.wrapping_add(1); }
+            if same_bot && tg.state.epoch > st.epoch { st.epoch = tg.state.epoch; }
+            if dirty && (st.owner.is_some() || pairing::state_path(&shared.state_dir).exists()) { save_state(&shared.state_dir, &st)?; }
+            let uname = st.bot_username.clone().or(bot_username);
+            tg.state = st;
+            tg.loaded = true;
+            tg.auth = Some((api_base.clone(), token.clone()));
+            tg.conflict = None;
+            (tg.gen, uname)
+        };
+        Ok(Self { token, api_base, bot_username: uname, gen, shared, session_queues: Mutex::new(HashMap::new()) })
     }
 
-    fn persist_state(&self) -> Result<()> { self.shared.with_telegram_model_state(|ov, prof| self.persist_state_with(ov.clone(), prof.clone())) }
-
+    fn is_stale(&self) -> bool { self.shared.tg.lock().unwrap().gen != self.gen }
+    fn is_live_epoch(&self, epoch: u64) -> bool { let tg = self.shared.tg.lock().unwrap(); tg.gen == self.gen && tg.state.owner.is_some() && tg.state.epoch == epoch }
+    fn active_session(&self) -> String { self.shared.tg.lock().unwrap().state.active_session.clone() }
+    fn set_active_session(&self, name: String) -> Result<()> {
+        self.shared.tg_mutate(|_, next| { next.active_session = name; Ok((true, ())) })
+    }
+    fn shutdown_workers(&self) { self.session_queues.lock().unwrap().clear(); }
     fn send_text(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> { send_text_api(&self.api_base, &self.token, chat_id, text, reply_to) }
 
-    fn authorize(&self, msg: &Value) -> Option<i64> {
-        if msg["chat"]["type"].as_str() != Some("private") || msg["from"]["is_bot"].as_bool() == Some(true) { return None; }
-        let (from_id, chat_id) = (msg["from"]["id"].as_i64()?.to_string(), msg["chat"]["id"].as_i64()?);
-        let paired_now = {
-            let mut owner = self.owner_id.lock().unwrap();
-            match owner.as_deref() { None => { *owner = Some(from_id.clone()); true } Some(expected) if expected != from_id => return None, _ => false }
-        };
-        if paired_now {
-            if let Err(err) = self.persist_state() { eprintln!("Refusing Telegram pairing (failed to persist telegram.json): {err:#}"); *self.owner_id.lock().unwrap() = None; return None; }
-            eprintln!("Paired with Telegram owner {from_id}");
+    fn authorize(&self, msg: &Value) -> Option<i64> { self.authorize_with_epoch(msg).map(|(c, _)| c) }
+    fn authorize_with_epoch(&self, msg: &Value) -> Option<(i64, u64)> {
+        let (priv_chat, is_bot, uid, cid) = extract_private_sender(msg)?;
+        let tg = self.shared.tg.lock().unwrap();
+        tg.authorize_owner(priv_chat, is_bot, uid, cid).map(|c| (c, tg.state.epoch))
+    }
+
+    #[cfg(test)]
+    fn try_handle_pairing(&self, msg: &Value) -> bool {
+        let raw = msg["text"].as_str().unwrap_or("").trim();
+        match commands::classify(raw, Surface::Telegram { bot_username: self.bot_username.as_deref() }) {
+            ParsedInput::Command { id: Cmd::Start, args } if !args.is_empty() => self.try_handle_pairing_payload(msg, args),
+            _ => false,
         }
-        Some(chat_id)
+    }
+
+    fn try_handle_pairing_payload(&self, msg: &Value, payload: &str) -> bool {
+        let Some((priv_chat, is_bot, from_id, chat_id)) = extract_private_sender(msg) else { return false; };
+        // Transactional redemption under the single `shared.tg` mutex: save to disk BEFORE committing live runtime state!
+        let outcome: Result<Option<std::result::Result<u64, bool>>> = (|| {
+            let mut tg = self.shared.tg.lock().unwrap();
+            if tg.pending.is_none() || tg.gen != self.gen { return Ok(None); }
+            match tg.try_redeem(priv_chat, is_bot, from_id, chat_id, payload, Instant::now()) {
+                RedeemOutcome::Matched { next_state } => {
+                    let ep = next_state.epoch;
+                    save_state(&self.shared.state_dir, &next_state)?;
+                    tg.state = next_state;
+                    tg.loaded = true;
+                    tg.pending = None;
+                    tg.targets.clear();
+                    Ok(Some(Ok(ep)))
+                }
+                RedeemOutcome::Ignored | RedeemOutcome::Expired => Ok(Some(Err(tg.authorize_owner(priv_chat, is_bot, from_id, chat_id).is_none()))),
+            }
+        })();
+        match outcome {
+            Ok(Some(Ok(ep))) => {
+                self.shared.clear_pending_asks();
+                if let Some(ref cfg) = self.shared.config_path { if cfg.is_file() { let _ = config::config_set(cfg, "TELEGRAM_OWNER_ID", None); } }
+                eprintln!("Paired with Telegram owner {from_id} (epoch {ep})");
+                let _ = self.send_text(chat_id, "Connected to Yohaku! You are paired as the sole owner.\nType /help for commands or send any message to start.", None);
+                true
+            }
+            Ok(Some(Err(consumed))) => consumed,
+            Ok(None) => false,
+            Err(e) => { eprintln!("Refusing Telegram pairing (persist failed): {e:#}"); true }
+        }
     }
 
     pub fn dispatch_callback(self: &Arc<Self>, cb: Value) {
-        let Some(from_id) = cb["from"]["id"].as_i64().map(|n| n.to_string()) else { return };
-        if self.owner_id.lock().unwrap().as_deref() != Some(from_id.as_str()) { return; }
+        let Some(from_id) = cb["from"]["id"].as_i64() else { return };
+        let epoch = {
+            let tg = self.shared.tg.lock().unwrap();
+            if tg.gen != self.gen || tg.state.owner.is_none_or(|o| o.user_id != from_id) { return; }
+            tg.state.epoch
+        };
         let (cb_id, cb_chat, cb_msg) = (cb["id"].as_str().unwrap_or("").to_owned(), cb["message"]["chat"]["id"].as_i64(), cb["message"]["message_id"].as_i64());
         let Some((ask_id, idx)) = cb["data"].as_str().and_then(|d| d.strip_prefix("ask:")).and_then(|r| r.rsplit_once(':')).and_then(|(a, i)| Some((a.to_owned(), i.parse::<usize>().ok()?))) else { return };
         let bot = self.clone();
-        thread::spawn(move || match bot.shared.resolve_pending_ask(&ask_id, idx, cb_chat, cb_msg) {
-            Ok((session, question, choice, chat_id, msg_id)) => {
-                let _ = answer_callback_query(&bot.api_base, &bot.token, &cb_id, &format!("Selected: {choice}"));
-                let _ = edit_message_text(&bot.api_base, &bot.token, chat_id, msg_id, &format!("{question}\n\n✓ {choice}"));
-                bot.shared.wake_ask_answer(&session, &ask_id, &question, &choice);
+        thread::spawn(move || {
+            if !bot.is_live_epoch(epoch) { return; }
+            match bot.shared.resolve_pending_ask(&ask_id, idx, cb_chat, cb_msg) {
+                Ok((sess, q, choice, cid, mid)) => {
+                    let _ = answer_callback_query(&bot.api_base, &bot.token, &cb_id, &format!("Selected: {choice}"));
+                    let _ = edit_message_text(&bot.api_base, &bot.token, cid, mid, &format!("{q}\n\n✓ {choice}"));
+                    bot.shared.wake_ask_answer(&sess, &ask_id, &q, &choice);
+                }
+                Err(reason) => { let _ = answer_callback_query(&bot.api_base, &bot.token, &cb_id, &reason); }
             }
-            Err(reason) => { let _ = answer_callback_query(&bot.api_base, &bot.token, &cb_id, &reason); }
+        });
+    }
+
+    fn switch_session_async(self: &Arc<Self>, chat_id: i64, name: String, verb: &'static str, create_dirs: bool) {
+        let res = self.set_active_session(name.clone());
+        let bot = self.clone();
+        thread::spawn(move || match res {
+            Ok(()) => {
+                if create_dirs { let _ = SessionPaths::from_root(&bot.shared.state_dir, &name).ensure_dirs(); }
+                let _ = bot.send_text(chat_id, &format!("{verb} session: `{name}`"), None);
+            }
+            Err(e) => { let _ = bot.send_text(chat_id, &format!("Session error: {e:#}"), None); }
         });
     }
 
     pub fn dispatch_incoming(self: &Arc<Self>, msg: Value) {
-        let Some(chat_id) = self.authorize(&msg) else { return };
+        if self.is_stale() { return; }
         let raw = msg["text"].as_str().unwrap_or("").trim();
-        if extract_attachment(&msg).is_none() && raw.starts_with('/') {
-            let (cmd, arg) = parse_slash(raw);
-            if matches!(cmd, "new" | "use") && (cmd == "new" || !arg.is_empty()) {
-                let name = if arg.is_empty() { format!("tg-{}", now_ms()) } else { arg.to_owned() };
-                *self.active_session.lock().unwrap() = name.clone();
-                let _ = self.persist_state();
-                let (bot, verb) = (self.clone(), if cmd == "new" { "Started" } else { "Switched to" });
-                thread::spawn(move || { let _ = SessionPaths::from_root(&bot.shared.state_dir, &name).ensure_dirs(); let _ = bot.send_text(chat_id, &format!("{verb} session: `{name}`"), None); });
-                return;
-            }
-            if matches!(cmd, "start" | "help" | "model" | "sessions" | "skills" | "memory" | "consolidate" | "schedules" | "secrets" | "handoff" | "reset" | "stop" | "meter" | "cdp") {
-                let (text_owned, bot) = (raw.to_owned(), self.clone());
-                thread::spawn(move || bot.handle_command(chat_id, &text_owned));
-                return;
+        let has_att = extract_attachment(&msg).is_some();
+        let parsed = (!has_att && raw.starts_with('/')).then(|| commands::classify(raw, Surface::Telegram { bot_username: self.bot_username.as_deref() }));
+        if let Some(ParsedInput::Command { id: Cmd::Start, args }) = parsed {
+            if !args.is_empty() && self.try_handle_pairing_payload(&msg, args) { return; }
+        }
+        let Some((chat_id, epoch)) = self.authorize_with_epoch(&msg) else { return };
+        if let Some(p) = parsed {
+            match p {
+                ParsedInput::ForeignBot | ParsedInput::Empty => return,
+                ParsedInput::Command { id: Cmd::New, args } => {
+                    let name = if args.is_empty() { format!("tg-{}", now_ms()) } else { sanitize_session_id(args) };
+                    self.switch_session_async(chat_id, name, "Started", true);
+                    return;
+                }
+                ParsedInput::Command { id: Cmd::Use, args } => {
+                    let clean = sanitize_session_id(args);
+                    if !self.shared.state_dir.join("sessions").join(&clean).is_dir() {
+                        let (bot, raw_a) = (self.clone(), args.to_owned());
+                        thread::spawn(move || { let _ = bot.send_text(chat_id, &format!("No session `{raw_a}`. Use `/new {raw_a}` to create it."), None); });
+                        return;
+                    }
+                    self.switch_session_async(chat_id, clean, "Switched to", false);
+                    return;
+                }
+                ParsedInput::Command { id, args } => {
+                    let (active, a, b) = (self.active_session(), args.to_owned(), self.clone());
+                    thread::spawn(move || if b.is_live_epoch(epoch) { b.handle_command_id(chat_id, active, id, &a); });
+                    return;
+                }
+                ParsedInput::Usage(s) => { let (u, b) = (s.usage, self.clone()); thread::spawn(move || { let _ = b.send_text(chat_id, &format!("Usage: `{u}`"), None); }); return; }
+                ParsedInput::Suggest { original, spec } => { let (o, n, b) = (original.to_owned(), spec.name, self.clone()); thread::spawn(move || { let _ = b.send_text(chat_id, &format!("Unknown command `{o}`. Did you mean `/{n}`? (Prefix with `//` to send as text.)"), None); }); return; }
+                ParsedInput::Literal(lit) => { let mut m = msg.clone(); m["text"] = json!(lit); self.dispatch_text_turn(chat_id, epoch, m); return; }
+                ParsedInput::Prompt(_) => {}
             }
         }
-        let session = self.active_session.lock().unwrap().clone();
-        if self.shared.is_steerable(&session) {
-            let (bot, sess) = (self.clone(), session);
-            thread::spawn(move || bot.handle_steer_or_enqueue(&sess, chat_id, msg));
+        self.dispatch_text_turn(chat_id, epoch, msg);
+    }
+
+    fn dispatch_text_turn(self: &Arc<Self>, chat_id: i64, epoch: u64, msg: Value) {
+        let sess = self.active_session();
+        if self.shared.is_steerable(&sess) {
+            let bot = self.clone();
+            thread::spawn(move || if bot.is_live_epoch(epoch) { bot.handle_steer_or_enqueue(&sess, chat_id, epoch, msg); });
             return;
         }
-        self.enqueue_session_msg(&session, chat_id, msg);
+        self.enqueue_turn(&sess, QueuedTurn::Raw(msg));
     }
 
-    fn enqueue_session_msg(self: &Arc<Self>, session: &str, chat_id: i64, msg: Value) {
+    #[cfg(test)]
+    fn enqueue_session_msg(self: &Arc<Self>, session: &str, _chat_id: i64, msg: Value) { self.enqueue_turn(session, QueuedTurn::Raw(msg)); }
+
+    fn enqueue_turn(self: &Arc<Self>, session: &str, item: QueuedTurn) {
         let tx = self.session_queues.lock().unwrap().entry(sanitize_session_id(session)).or_insert_with(|| {
-            let (tx, rx) = mpsc::channel::<Value>();
-            let (bot, sess) = (self.clone(), session.to_owned());
-            thread::spawn(move || while let Ok(m) = rx.recv() { bot.handle_prompt(&sess, m["chat"]["id"].as_i64().unwrap_or(chat_id), &m); });
+            let (tx, rx) = mpsc::channel::<QueuedTurn>();
+            // Weak<TelegramBot> prevents TelegramBot -> Sender -> worker -> Arc<TelegramBot> reference leaks.
+            let (weak, sess) = (Arc::downgrade(self), session.to_owned());
+            thread::spawn(move || while let Ok(item) = rx.recv() {
+                let Some(bot) = weak.upgrade() else { break; };
+                if bot.is_stale() { break; }
+                match item {
+                    QueuedTurn::Raw(m) => if let Some(cid) = bot.authorize(&m) { bot.handle_prompt_with(&sess, cid, &m, None); },
+                    QueuedTurn::Prepared { msg, prompt, images } => if let Some(cid) = bot.authorize(&msg) { bot.handle_prompt_with(&sess, cid, &msg, Some((prompt, images))); },
+                }
+            });
             tx
         }).clone();
-        let _ = tx.send(msg);
+        let _ = tx.send(item);
     }
 
-    fn handle_steer_or_enqueue(self: &Arc<Self>, session: &str, chat_id: i64, msg: Value) {
-        let msg_id = msg["message_id"].as_i64();
-        if let Some(mid) = msg_id { self.shared.set_telegram_target(session, chat_id, mid); }
-        match self.prepare_prompt(session, msg_id, &msg, extract_attachment(&msg)) {
-            Ok((p, imgs)) if !p.is_empty() => if self.shared.try_steer_with_ack(session, p, imgs).is_none_or(|rx| rx.recv().is_err()) { self.enqueue_session_msg(session, chat_id, msg); },
+    fn handle_steer_or_enqueue(self: &Arc<Self>, session: &str, chat_id: i64, epoch: u64, msg: Value) {
+        let mid = msg["message_id"].as_i64();
+        if let Some(m) = mid { self.shared.set_telegram_target(session, chat_id, m); }
+        match self.prepare_prompt(session, mid, &msg, extract_attachment(&msg)) {
+            Ok((p, imgs)) if !p.is_empty() => {
+                if !self.is_live_epoch(epoch) { return; }
+                if self.shared.try_steer_with_ack(session, p.clone(), imgs.clone()).is_none_or(|rx| rx.recv().is_err()) {
+                    self.enqueue_turn(session, QueuedTurn::Prepared { msg, prompt: p, images: imgs });
+                }
+            }
             Ok(_) => {}
-            Err(_) => self.enqueue_session_msg(session, chat_id, msg),
+            Err(_) => self.enqueue_turn(session, QueuedTurn::Raw(msg)),
         }
     }
 
     fn prepare_prompt(&self, session: &str, msg_id: Option<i64>, msg: &Value, attachment: Option<Attachment>) -> Result<(String, Vec<String>)> {
         let (mut saved, mut images) = (None, Vec::new());
         if let Some(att) = attachment.filter(|a| a.size.is_none_or(|s| s as usize <= MAX_FILE_BYTES)) {
-            if let Some(file_path) = tg_json_api(&self.api_base, &self.token, "getFile", &json!({"file_id": att.id}))?["file_path"].as_str() {
-                let resp = http_client().get(format!("{}/file/bot{}/{file_path}", self.api_base, self.token)).send()
-                    .map_err(|e| anyhow::anyhow!("Telegram file download failed: {}", e.without_url()))?;
+            if let Some(fp) = tg_json_api(&self.api_base, &self.token, "getFile", &json!({"file_id": att.id}))?["file_path"].as_str() {
+                let resp = http_client().get(format!("{}/file/bot{}/{fp}", self.api_base, self.token)).send().map_err(|e| anyhow::anyhow!("Telegram file download failed: {}", e.without_url()))?;
                 if !resp.status().is_success() { bail!("Telegram file download HTTP {}", resp.status()); }
-                let bytes = resp.bytes().map_err(|e| anyhow::anyhow!("Telegram file read failed: {}", e.without_url()))?;
+                let mut bytes = Vec::new();
+                resp.take((MAX_FILE_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|e| anyhow::anyhow!("Telegram file read failed: {e}"))?;
+                if bytes.len() > MAX_FILE_BYTES { bail!("Telegram attachment exceeds 20 MiB limit"); }
                 let paths = SessionPaths::from_root(&self.shared.state_dir, session);
                 paths.ensure_dirs()?;
                 let ext = match att.kind { "photo" => ".jpg", "voice" => ".ogg", _ => "" };
-                let raw_name = if att.filename.is_empty() { format!("{}-{}{ext}", att.kind, msg_id.unwrap_or(0)) } else { att.filename };
-                let safe: String = raw_name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).take(120).collect();
-                let dest = paths.inbox.join(format!("{}-{safe}", now_ms()));
+                let raw = if att.filename.is_empty() { format!("{}-{}{ext}", att.kind, msg_id.unwrap_or(0)) } else { att.filename };
+                let safe: String = raw.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).take(120).collect();
+                let dest = paths.inbox.join(format!("{}-{}-{safe}", now_ms(), &uuid::Uuid::new_v4().simple().to_string()[..6]));
                 fs::write(&dest, &bytes)?;
-                if let Some(url) = model::encode_image_bytes(&bytes, &safe, &att.mime) { images.push(url); }
+                if let Some(u) = model::encode_image_bytes(&bytes, &safe, &att.mime) { images.push(u); }
                 saved = Some(dest.display().to_string());
             }
         }
         Ok((build_user_prompt(msg, saved.as_deref()), images))
     }
 
-    fn handle_prompt(&self, session: &str, chat_id: i64, msg: &Value) {
-        let (msg_id, attachment) = (msg["message_id"].as_i64(), extract_attachment(msg));
-        let _ = write_atomic(&self.state_dir.join("telegram-chat.txt"), format!("{chat_id}\n").as_bytes(), true);
+    #[cfg(test)]
+    fn handle_prompt(&self, session: &str, chat_id: i64, msg: &Value) { self.handle_prompt_with(session, chat_id, msg, None); }
+
+    fn handle_prompt_with(&self, session: &str, chat_id: i64, msg: &Value, prebuilt: Option<(String, Vec<String>)>) {
+        let (msg_id, att) = (msg["message_id"].as_i64(), if prebuilt.is_none() { extract_attachment(msg) } else { None });
         if let Some(mid) = msg_id { self.shared.set_telegram_target(session, chat_id, mid); }
-
-        let stop_typing = start_typing(&self.api_base, &self.token, chat_id);
-
-        let result = (|| -> Result<()> {
-            let (prompt, images) = self.prepare_prompt(session, msg_id, msg, attachment)?;
+        let _typing = start_typing(&self.api_base, &self.token, chat_id);
+        let res = (|| -> Result<()> {
+            let (prompt, images) = match prebuilt { Some(p) => p, None => self.prepare_prompt(session, msg_id, msg, att)? };
             if prompt.is_empty() { return Ok(()); }
             let (model, prof) = self.shared.telegram_model_state();
-            if let Some(p) = setup::missing_profile(&self.providers_dir, prof.as_deref()) {
+            if let Some(p) = setup::missing_profile(&self.shared.providers_dir, prof.as_deref()) {
                 let _ = self.send_text(chat_id, &format!("Profile '{p}' was removed. Use /model default or /model <profile> to switch."), msg_id);
                 return Ok(());
             }
-            let res = daemon::dispatch(Request::Say { session: session.to_owned(), text: prompt, images, parent_session: None, model, max_rounds: None, fresh: false, workspace: None, detach: false, route: None, route_mode: None }, &self.shared)?;
-            if let Some(reply) = res["reply"].as_str().filter(|s| !s.trim().is_empty()) { let _ = self.send_text(chat_id, reply, msg_id); }
-            let files = str_array(&res["files"]);
+            let out = daemon::dispatch(Request::Say(SayRequest { session: session.to_owned(), text: prompt, images, model, ..SayRequest::default() }), &self.shared)?;
+            if let Some(r) = out["reply"].as_str().filter(|s| !s.trim().is_empty()) { let _ = self.send_text(chat_id, r, msg_id); }
+            let files = str_array(&out["files"]);
             if !files.is_empty() { send_files_api(&self.api_base, &self.token, chat_id, &files, msg_id)?; }
             Ok(())
         })();
-        stop_typing.store(true, Ordering::Relaxed);
-        if let Err(err) = result { let _ = self.send_text(chat_id, &format!("Error: {err:#}"), msg_id); }
+        drop(_typing);
+        if let Err(e) = res { let _ = self.send_text(chat_id, &format!("Error: {e:#}"), msg_id); }
     }
 
+    #[cfg(test)]
     fn handle_command(&self, chat_id: i64, raw: &str) {
-        let (cmd, arg) = parse_slash(raw);
-        let active = self.active_session.lock().unwrap().clone();
+        if let ParsedInput::Command { id, args } = commands::classify(raw, Surface::Telegram { bot_username: self.bot_username.as_deref() }) {
+            self.handle_command_id(chat_id, self.active_session(), id, args);
+        }
+    }
+
+    fn handle_command_id(&self, chat_id: i64, active: String, cmd: Cmd, arg: &str) {
         let bullet = |list: Vec<String>| list.iter().map(|s| format!("- `{s}`")).collect::<Vec<_>>().join("\n");
         let reply = match cmd {
-            "start" | "help" => format!("Connected to Yohaku (session: `{active}`).\n\nCommands:\n- /model [profile|model [effort]|@effort|default] · /new [name] · /use <name> · /sessions\n- /memory · /consolidate · /skills\n- /schedules · /secrets · /handoff <secret NAME | browser>\n- /reset · /stop [session|all] · /meter · /cdp"),
-            "model" => {
+            Cmd::Start | Cmd::Help => format!("Connected to Yohaku (session: `{active}`).\n\nCommands:\n{}", commands::help(Surface::Telegram { bot_username: self.bot_username.as_deref() })),
+            Cmd::Model => {
                 let fmt_cfg = |c: &model::ProviderConfig| format!("`{}` (`{:?}`, effort: `{}`)", c.model, c.protocol, c.effort.as_deref().unwrap_or("default"));
                 if arg.is_empty() || arg.eq_ignore_ascii_case("list") || arg.eq_ignore_ascii_case("ls") {
-                    let (cur_ov, cur_prof) = self.shared.telegram_model_state();
-                    let profiles = model::summarize_provider_profiles(&self.providers_dir);
+                    let (ov, prof) = self.shared.telegram_model_state();
+                    let profiles = model::summarize_provider_profiles(&self.shared.providers_dir);
                     let list = if profiles.is_empty() { String::new() } else { format!("\nProviders:\n{}", profiles.iter().map(|(n, d)| format!("- `{n}` ({d})")).collect::<Vec<_>>().join("\n")) };
-                    if let Some(p) = setup::missing_profile(&self.providers_dir, cur_prof.as_deref()) {
+                    if let Some(p) = setup::missing_profile(&self.shared.providers_dir, prof.as_deref()) {
                         format!("Model: profile `{p}` was removed.{list}\nUse `/model default` or `/model <profile>` to switch.")
                     } else {
-                        let resolved = cur_ov.as_deref().and_then(|s| self.shared.provider.resolve_override_in(s, &self.providers_dir, env_str).ok());
+                        let resolved = ov.as_deref().and_then(|s| self.shared.provider.resolve_override_in(s, &self.shared.providers_dir, env_str).ok());
                         format!("Model: {}{list}\nUse `/model <profile|model> [effort]`, `/model @<effort>`, or `/model default`.", fmt_cfg(resolved.as_ref().unwrap_or(&self.shared.provider)))
                     }
                 } else {
-                    self.shared.with_telegram_model_state(|ov, prof| {
-                        if let Some(p) = arg.trim().starts_with('@').then(|| setup::missing_profile(&self.providers_dir, prof.as_deref())).flatten() {
-                            format!("Profile '{p}' was removed. Use /model default or /model <profile> to switch.")
-                        } else {
-                            match model::switch_model_override(&self.shared.provider, ov, arg, &self.providers_dir, env_str) {
-                                Ok(opt) => {
-                                    *prof = opt.as_ref().and_then(|_| model::active_profile_in(&self.providers_dir, ov.as_deref()));
-                                    let _ = self.persist_state_with(ov.clone(), prof.clone());
-                                    opt.map_or_else(|| format!("Reset model to `{}`.", self.shared.provider.model), |c| format!("Switched to {}.", fmt_cfg(&c)))
-                                }
-                                Err(e) => format!("Model error: {e:#}"),
-                            }
+                    // Transactional model switch + disk persist under one lock (fixes C2).
+                    self.shared.tg_mutate(|_, next| {
+                        if let Some(p) = arg.trim().starts_with('@').then(|| setup::missing_profile(&self.shared.providers_dir, next.model_profile.as_deref())).flatten() {
+                            return Ok((false, format!("Profile '{p}' was removed. Use /model default or /model <profile> to switch.")));
                         }
-                    })
+                        match model::switch_model_override(&self.shared.provider, &mut next.model_override, arg, &self.shared.providers_dir, env_str) {
+                            Ok(opt) => {
+                                next.model_profile = opt.as_ref().and_then(|_| model::active_profile_in(&self.shared.providers_dir, next.model_override.as_deref()));
+                                let m = opt.map_or_else(|| format!("Reset model to `{}`.", self.shared.provider.model), |c| format!("Switched to {}.", fmt_cfg(&c)));
+                                Ok((true, m))
+                            }
+                            Err(e) => Ok((false, format!("Model error: {e:#}"))),
+                        }
+                    }).unwrap_or_else(|e| format!("Model save error: {e:#}"))
                 }
             }
-            "sessions" => session::list_sessions(&self.shared.state_dir).map_or_else(|e| format!("Error: {e:#}"), |sessions| {
-                let (cur, running) = (sanitize_session_id(&active), self.shared.active_sessions().into_iter().collect::<HashSet<_>>());
-                let list: Vec<String> = sessions.into_iter().map(|s| {
-                    let tags: Vec<&str> = [(s == cur, "active"), (running.contains(&s), "running")].into_iter().filter(|(b, _)| *b).map(|(_, l)| l).collect();
+            Cmd::Sessions => session::list_sessions_filtered(&self.shared.state_dir, (!arg.trim().is_empty()).then_some(arg)).map_or_else(|e| format!("Error: {e:#}"), |ss| {
+                let (cur, run) = (sanitize_session_id(&active), self.shared.active_sessions().into_iter().collect::<HashSet<_>>());
+                let list: Vec<String> = ss.into_iter().take(30).map(|s| {
+                    let tags: Vec<&str> = [(s == cur, "active"), (run.contains(&s), "running")].into_iter().filter(|(b, _)| *b).map(|(_, l)| l).collect();
                     if tags.is_empty() { format!("- `{s}`") } else { format!("- `{s}` ({})", tags.join(", ")) }
                 }).collect();
-                if list.is_empty() { "No sessions yet.".into() } else { list.join("\n") }
+                if list.is_empty() { "No matching sessions.".into() } else { list.join("\n") }
             }),
-            "skills" => {
-                let l = session::list_skills(&self.shared.state_dir);
-                if l.is_empty() { "No skills learned yet.".into() } else { format!("**Learned skills**\n{}", bullet(l)) }
+            Cmd::Skills => { let l = session::list_skills(&self.shared.state_dir); if l.is_empty() { "No skills learned yet.".into() } else { format!("**Learned skills**\n{}", bullet(l)) } }
+            Cmd::Memory => memory::format_memory_overview(&self.shared.state_dir, &active),
+            Cmd::Consolidate => {
+                let t = if arg.eq_ignore_ascii_case("all") { None } else if !arg.is_empty() { Some(arg.to_owned()) } else { Some(active) };
+                daemon::dispatch(Request::Consolidate { session: t }, &self.shared).map_or_else(|e| format!("Consolidate error: {e:#}"), |v| v["summary"].as_str().unwrap_or("Done.").to_owned())
             }
-            "memory" => memory::format_memory_overview(&self.shared.state_dir, &active),
-            "consolidate" => {
-                let target = if arg.eq_ignore_ascii_case("all") { None } else if !arg.is_empty() { Some(arg.to_owned()) } else { Some(active) };
-                daemon::dispatch(Request::Consolidate { session: target }, &self.shared).map_or_else(|e| format!("Consolidate error: {e:#}"), |v| v["summary"].as_str().unwrap_or("Done.").to_owned())
-            }
-            "schedules" => schedule::format_summary(&schedule::load(&self.state_dir)),
-            "secrets" => {
-                let l: Vec<String> = secrets::list_names(&self.shared.state_dir).into_iter().map(|n| secrets::env_var_name(&n)).collect();
-                if l.is_empty() { "No blind secrets stored. Use `/handoff secret <name>`.".into() } else { format!("**Blind secrets** (auto-redacted)\n{}", bullet(l)) }
-            }
-            "handoff" => {
-                let mut parts = arg.split_whitespace();
-                let (mode, target) = (parts.next().unwrap_or(""), parts.next());
+            Cmd::Schedules => schedule::format_summary(&schedule::load(&self.shared.state_dir)),
+            Cmd::Secrets => { let l: Vec<String> = secrets::list_names(&self.shared.state_dir).into_iter().map(|n| secrets::env_var_name(&n)).collect(); if l.is_empty() { "No blind secrets stored. Use `/handoff secret <name>`.".into() } else { format!("**Blind secrets** (auto-redacted)\n{}", bullet(l)) } }
+            Cmd::Handoff => {
+                let mut p = arg.split_whitespace();
+                let (mode, target) = (p.next().unwrap_or(""), p.next());
                 if mode != "browser" && !(mode == "secret" && target.is_some()) { "Usage: `/handoff secret <name>` or `/handoff browser`".into() } else {
-                    let label = match (mode, target) { ("secret", Some(n)) => format!("One-time secret drop for `YOHAKU_SECRET_{}`", n.to_ascii_uppercase()), _ => "One-time live browser login".into() };
+                    let lbl = match (mode, target) { ("secret", Some(n)) => format!("One-time secret drop for `YOHAKU_SECRET_{}`", n.to_ascii_uppercase()), _ => "One-time live browser login".into() };
                     let hook = self.shared.handoff_done_hook(Some(&active), mode, target);
-                    let url_res: Result<String> = (|| match self.shared.handoff_hub.register(mode, target, None, 300, hook.clone())? {
-                        Some((url, _)) => Ok(url),
-                        None => handoff::start(&self.state_dir, mode, target, None, 300, false).map(|s| {
-                            let url = s.url.clone();
-                            thread::spawn(move || { let out = s.wait(); if out != "expired" { if let Some(cb) = hook { cb(&out); } } });
-                            url
-                        }),
+                    let res: Result<String> = (|| match self.shared.handoff_hub.register(mode, target, None, 300, hook.clone())? {
+                        Some((u, _)) => Ok(u),
+                        None => handoff::start(&self.shared.state_dir, mode, target, None, 300, false).map(|s| { let u = s.url.clone(); thread::spawn(move || { let o = s.wait(); if o != "expired" { if let Some(cb) = hook { cb(&o); } } }); u }),
                     })();
-                    url_res.map_or_else(|e| format!("Handoff failed: {e:#}"), |url| format!("{label} (expires in 5 min, burns after 1 use):\n{url}"))
+                    res.map_or_else(|e| format!("Handoff failed: {e:#}"), |u| format!("{lbl} (expires in 5 min, burns after 1 use):\n{u}"))
                 }
             }
-            "reset" => { let _ = daemon::dispatch(Request::Reset { session: active.clone() }, &self.shared); format!("Reset session `{active}`.") }
-            "stop" => {
-                let (session, all) = if arg.eq_ignore_ascii_case("all") { (String::new(), true) } else if !arg.is_empty() { (arg.to_owned(), false) } else { (active, false) };
-                let cancelled = daemon::dispatch(Request::Stop { session, all }, &self.shared).ok().map(|v| str_array(&v["cancelled"])).unwrap_or_default();
-                if cancelled.is_empty() { "Nothing is running.".into() } else { format!("Stopping: {}", cancelled.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ")) }
-            }
-            "meter" => format!("**{active}**\n`{}`", SessionPaths::from_root(&self.shared.state_dir, &active).load_meter().summary_line()),
-            "cdp" => match chrome_cdp::discover(Some(&self.shared.state_dir), self.shared.options.chrome_cdp.as_deref(), self.shared.options.chrome_data_dir.as_deref()) {
-                Some(ep) => format!("Chrome CDP connected:\n`{}`", ep.ws_url),
-                None => "No signed-in Chrome CDP detected. Run `yohaku browser`.".into(),
+            Cmd::Reset => match daemon::dispatch(Request::Reset { session: active.clone() }, &self.shared) {
+                Ok(_) => format!("Reset session `{active}`."),
+                Err(e) => format!("Reset error: {e:#}"),
             },
+            Cmd::Stop => {
+                let (s, all) = if arg.eq_ignore_ascii_case("all") { (String::new(), true) } else if !arg.is_empty() { (arg.to_owned(), false) } else { (active, false) };
+                let c = daemon::dispatch(Request::Stop { session: s, all }, &self.shared).ok().map(|v| str_array(&v["cancelled"])).unwrap_or_default();
+                if c.is_empty() { "Nothing is running.".into() } else { format!("Stopping: {}", c.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ")) }
+            }
+            Cmd::Meter => format!("**{active}**\n`{}`", SessionPaths::from_root(&self.shared.state_dir, &active).load_meter().summary_line()),
+            Cmd::Cdp => chrome_cdp::discover(Some(&self.shared.state_dir), self.shared.options.chrome_cdp.as_deref(), self.shared.options.chrome_data_dir.as_deref()).map_or_else(|| "No signed-in Chrome CDP detected. Run `yohaku browser`.".into(), |e| format!("Chrome CDP connected:\n`{}`", e.ws_url)),
             _ => return,
         };
         let _ = self.send_text(chat_id, &reply, None);
     }
 }
 
-pub fn run_forever(token: String, owner_id: Option<String>, state_dir: &std::path::Path, shared: Arc<Shared>) {
-    let bot = match TelegramBot::new(token, owner_id, state_dir.to_path_buf(), shared).map(Arc::new) {
-        Ok(b) => b,
-        Err(err) => { eprintln!("Telegram disabled: {err:#}"); return; }
-    };
-    eprintln!("Telegram bot polling active");
-    let offset_file = state_dir.join("telegram-offset.txt");
-    let mut offset: i64 = fs::read_to_string(&offset_file).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-    loop {
-        match tg_json_api(&bot.api_base, &bot.token, "getUpdates", &json!({"offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]})) {
-            Ok(updates) => for u in updates.as_array().into_iter().flatten() {
-                if let Some(uid) = u["update_id"].as_i64() { offset = offset.max(uid + 1); let _ = fs::write(&offset_file, format!("{offset}\n")); }
-                if let Some(msg) = u.get("message").filter(|m| m.is_object()) { bot.dispatch_incoming(msg.clone()); }
-                else if let Some(cb) = u.get("callback_query").filter(|c| c.is_object()) { bot.dispatch_callback(cb.clone()); }
-            },
-            Err(err) => { eprintln!("Telegram polling error: {err:#}"); thread::sleep(Duration::from_secs(3)); }
-        }
-    }
+pub fn read_configured_token() -> Option<String> {
+    fs::read_to_string(config::default_config_path()).ok().and_then(|r| config::get_key(&r, "TELEGRAM_BOT_TOKEN").map(str::to_owned)).or_else(|| env_str("TELEGRAM_BOT_TOKEN"))
 }
 
-fn parse_slash(raw: &str) -> (&str, &str) {
-    let mut p = raw.splitn(2, char::is_whitespace);
-    let cmd = p.next().unwrap_or("").trim_start_matches('/');
-    (cmd.split('@').next().unwrap_or(cmd), p.next().unwrap_or("").trim())
+/// Single-poller Telegram supervisor (`Ok(())` = reconfigure, `Disconnected` = shutdown).
+pub fn run_supervisor(_state_dir: PathBuf, shared: Arc<Shared>, rx: mpsc::Receiver<()>) {
+    let pause = |msg: String| -> bool {
+        eprintln!("Telegram paused: {msg}");
+        shared.tg.lock().unwrap().conflict = Some(msg);
+        rx.recv().is_ok()
+    };
+    loop {
+        let Some(token) = read_configured_token() else {
+            shared.clear_telegram_binding();
+            if rx.recv().is_err() { return; }
+            continue;
+        };
+        let base = telegram_api_base();
+        let ident = match verify_telegram_token_at(&base, &token) {
+            Ok(id) => Some(id),
+            Err(VerifyError::Unauthorized(m)) => { if !pause(format!("Invalid Telegram token ({m}). Re-run `yohaku telegram`.")) { return; } continue; }
+            Err(VerifyError::Offline(_)) => bot_id_from_token(&token).map(|id| BotIdentity { id, username: String::new() }),
+        };
+        let (bid, buname) = match ident { Some(id) => (Some(id.id), (!id.username.is_empty()).then_some(id.username)), None => (bot_id_from_token(&token), None) };
+        if let Ok(Some(hook)) = get_webhook_info(&base, &token) {
+            if !pause(format!("Telegram webhook active ({hook}); delete it or use a dedicated bot token.")) { return; }
+            continue;
+        }
+        let _poll_lock = match bid {
+            Some(id) => match acquire_flock(&bot_poll_lock_path(id), 0, "bot poll lock busy") {
+                Ok(g) => Some(g),
+                Err(_) => { if !pause(format!("Another Yohaku instance is already polling bot ID {id}.")) { return; } continue; }
+            },
+            None => None,
+        };
+        let bot = match TelegramBot::new_with_identity(token.clone(), base.clone(), bid, buname, env_str("TELEGRAM_OWNER_ID"), shared.clone()).map(Arc::new) {
+            Ok(b) => b,
+            Err(e) => { if !pause(format!("{e:#}")) { return; } continue; }
+        };
+        let _ = set_my_commands(&base, &token, &commands::telegram_commands());
+        eprintln!("Telegram bot polling active");
+
+        let (mut offset, mut backoff, mut conflicts) = (shared.tg.lock().unwrap().state.next_offset, 3u64, 0u8);
+        'poll: loop {
+            match rx.try_recv() { Ok(()) => break 'poll, Err(mpsc::TryRecvError::Disconnected) => return, Err(mpsc::TryRecvError::Empty) => {} }
+            let timeout = if shared.tg.lock().unwrap().pending.is_some() { 5 } else { 25 };
+            let err_msg = match tg_json_api_raw(&bot.api_base, &bot.token, "getUpdates", &json!({"offset": offset, "timeout": timeout, "allowed_updates": ["message", "callback_query"]})) {
+                Ok(o) if (200..300).contains(&o.status) && o.data["ok"].as_bool() == Some(true) => {
+                    if bot.is_stale() { break 'poll; }
+                    backoff = 3; conflicts = 0;
+                    let mut hi = offset;
+                    for u in o.data["result"].as_array().into_iter().flatten() {
+                        if let Some(m) = u.get("message").filter(|m| m.is_object()) { bot.dispatch_incoming(m.clone()); }
+                        else if let Some(c) = u.get("callback_query").filter(|c| c.is_object()) { bot.dispatch_callback(c.clone()); }
+                        if let Some(uid) = u["update_id"].as_i64() { hi = hi.max(uid + 1); }
+                    }
+                    if hi > offset {
+                        offset = hi;
+                        if let Err(e) = shared.tg_mutate(|tg, next| {
+                            if tg.gen != bot.gen { return Ok((false, ())); }
+                            next.next_offset = offset;
+                            Ok((true, ()))
+                        }) { eprintln!("Telegram offset save failed: {e:#}"); }
+                    }
+                    continue;
+                }
+                Ok(o) if o.status == 409 => {
+                    conflicts = conflicts.saturating_add(1);
+                    if conflicts >= 3 {
+                        bot.shutdown_workers();
+                        if !pause("Telegram 409 Conflict: another host/client is polling this token.".into()) { return; }
+                        break 'poll;
+                    }
+                    format!("HTTP 409 Conflict (retry {conflicts}/3)")
+                }
+                Ok(o) => format!("HTTP {}: {}", o.status, o.data["description"].as_str().unwrap_or("failed")),
+                Err(e) => format!("{e:#}"),
+            };
+            eprintln!("Telegram polling error: {err_msg}");
+            match rx.recv_timeout(Duration::from_secs(backoff)) { Ok(()) => { bot.shutdown_workers(); break 'poll; } Err(mpsc::RecvTimeoutError::Disconnected) => { bot.shutdown_workers(); return; } Err(mpsc::RecvTimeoutError::Timeout) => {} }
+            backoff = (backoff * 2).min(30);
+        }
+        bot.shutdown_workers();
+    }
 }
 
 struct Attachment { kind: &'static str, id: String, size: Option<u64>, filename: String, mime: String }

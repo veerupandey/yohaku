@@ -33,8 +33,8 @@ fn runs_distinct_sessions_concurrently_and_applies_fresh_and_model_override() {
     });
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "default-model"), AgentOptions::default(), "tok".into()));
     let sh1 = shared.clone();
-    let t1 = thread::spawn(move || dispatch(Request::Say { session: "s1".into(), text: "hi 1".into(), images: vec![], parent_session: None, model: Some("fast-model".into()), max_rounds: Some(5), fresh: true, workspace: None, detach: false, route: None, route_mode: None }, &sh1).unwrap());
-    let t2 = thread::spawn(move || dispatch(Request::Say { session: "s2".into(), text: "hi 2".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false, workspace: None, detach: false, route: None, route_mode: None }, &shared).unwrap());
+    let t1 = thread::spawn(move || dispatch(Request::Say(SayRequest { session: "s1".into(), text: "hi 1".into(), model: Some("fast-model".into()), max_rounds: Some(5), fresh: true, ..SayRequest::default() }), &sh1).unwrap());
+    let t2 = thread::spawn(move || dispatch(Request::Say(SayRequest { session: "s2".into(), text: "hi 2".into(), ..SayRequest::default() }), &shared).unwrap());
     assert_eq!(t1.join().unwrap()["reply"], "model=fast-model msgs=2");
     assert_eq!(t2.join().unwrap()["reply"], "model=default-model msgs=2");
 }
@@ -147,7 +147,7 @@ fn mid_turn_steer_is_injected_before_next_model_round() {
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "mock"), AgentOptions::default(), "tok".into()));
     let sh1 = shared.clone();
     let worker = thread::spawn(move || {
-        dispatch(Request::Say { session: "live".into(), text: "audit site".into(), images: vec![], parent_session: None, model: None, max_rounds: None, fresh: false, workspace: None, detach: false, route: None, route_mode: None }, &sh1).unwrap()
+        dispatch(Request::Say(SayRequest { session: "live".into(), text: "audit site".into(), ..SayRequest::default() }), &sh1).unwrap()
     });
 
     for _ in 0..100 { if in_tool.load(Ordering::SeqCst) { break; } thread::sleep(Duration::from_millis(10)); }
@@ -336,7 +336,7 @@ fn detached_turn_survives_eof_propagates_workspace_and_writes_status() {
     assert!(!tail["events"].as_array().unwrap().is_empty());
 
     // Self-targeting --detach must fail cleanly instead of deadlocking.
-    let self_err = spawn_detached_say(&shared, SayArgs { session: "same".into(), text: "hi".into(), parent_session: Some("same".into()), ..SayArgs::default() });
+    let self_err = spawn_detached_say(&shared, SayArgs { req: SayRequest { session: "same".into(), text: "hi".into(), parent_session: Some("same".into()), ..SayRequest::default() }, ..SayArgs::default() });
     assert!(self_err.is_err());
 }
 
@@ -469,8 +469,8 @@ fn concurrent_detached_registration_rejects_duplicate_and_proactive_non_tg_ignor
     let (sh1, sh2) = (shared.clone(), shared.clone());
     let b = Arc::new(std::sync::Barrier::new(2));
     let (b1, b2) = (b.clone(), b.clone());
-    let r1 = thread::spawn(move || { b1.wait(); spawn_detached_say(&sh1, SayArgs { session: "dup".into(), text: "a".into(), ..SayArgs::default() }) });
-    let r2 = thread::spawn(move || { b2.wait(); spawn_detached_say(&sh2, SayArgs { session: "dup".into(), text: "b".into(), ..SayArgs::default() }) });
+    let r1 = thread::spawn(move || { b1.wait(); spawn_detached_say(&sh1, SayArgs { req: SayRequest { session: "dup".into(), text: "a".into(), ..SayRequest::default() }, ..SayArgs::default() }) });
+    let r2 = thread::spawn(move || { b2.wait(); spawn_detached_say(&sh2, SayArgs { req: SayRequest { session: "dup".into(), text: "b".into(), ..SayRequest::default() }, ..SayArgs::default() }) });
     let oks = [r1.join().unwrap().is_ok(), r2.join().unwrap().is_ok()].into_iter().filter(|&x| x).count();
     assert_eq!(oks, 1);
 
@@ -508,7 +508,7 @@ fn late_telegram_steer_during_wrap_up_preserves_first_turn_and_signals_requeue()
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "mock"), AgentOptions::default(), "tok".into()));
     let sh1 = shared.clone();
     let t1 = thread::spawn(move || {
-        dispatch(Request::Say { session: "own".into(), text: "task 1".into(), images: vec![], parent_session: None, model: None, max_rounds: Some(1), fresh: false, workspace: None, detach: false, route: None, route_mode: None }, &sh1).unwrap()
+        dispatch(Request::Say(SayRequest { session: "own".into(), text: "task 1".into(), max_rounds: Some(1), ..SayRequest::default() }), &sh1).unwrap()
     });
     for _ in 0..200 { if wrap_entered.load(Ordering::SeqCst) { break; } thread::sleep(Duration::from_millis(10)); }
     assert!(wrap_entered.load(Ordering::SeqCst));
@@ -549,7 +549,7 @@ fn daemon_hot_reloads_saved_updated_and_removed_provider_profiles() {
     shared.providers_dir = pdir.clone();
 
     let say = |text: &str, model: Option<&str>| {
-        dispatch(Request::Say { session: "hot".into(), text: text.into(), images: vec![], parent_session: None, model: model.map(str::to_owned), max_rounds: Some(2), fresh: false, workspace: None, detach: false, route: None, route_mode: None }, &shared)
+        dispatch(Request::Say(SayRequest { session: "hot".into(), text: text.into(), model: model.map(str::to_owned), max_rounds: Some(2), ..SayRequest::default() }), &shared)
     };
 
     // Turn 1: hits base provider before any profile exists on disk.
@@ -642,7 +642,7 @@ fn daemon_sets_daemon_active_prompt_flag() {
         (200, json!({"choices": [{"message": {"role": "assistant", "content": "DAEMON_OK"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}}))
     });
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "mock"), AgentOptions::default(), "tok".into()));
-    let out = dispatch(Request::Say { session: "dm".into(), text: "hi".into(), images: vec![], parent_session: None, model: None, max_rounds: Some(1), fresh: false, workspace: None, detach: false, route: None, route_mode: None }, &shared).unwrap();
+    let out = dispatch(Request::Say(SayRequest { session: "dm".into(), text: "hi".into(), max_rounds: Some(1), ..SayRequest::default() }), &shared).unwrap();
     assert_eq!(out["reply"], "DAEMON_OK");
     let sys = &seen_sys.lock().unwrap()[0];
     assert!(sys.contains("yohaku react") && sys.contains("yohaku chat -s <w>"), "daemon mode must include host capabilities: {sys}");
@@ -678,9 +678,230 @@ fn daemon_recovers_legacy_rewind_journal_and_serializes_same_session() {
         (200, json!({"choices": [{"message": {"role": "assistant", "content": "RECOVERED"}}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}}))
     });
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "mock"), AgentOptions::default(), "tok".into()));
-    let out = dispatch(Request::Say { session: "rw".into(), text: "after recovery".into(), images: vec![], parent_session: None, model: None, max_rounds: Some(1), fresh: false, workspace: None, detach: false, route: None, route_mode: None }, &shared).unwrap();
+    let out = dispatch(Request::Say(SayRequest { session: "rw".into(), text: "after recovery".into(), max_rounds: Some(1), ..SayRequest::default() }), &shared).unwrap();
     assert_eq!(out["reply"], "RECOVERED");
     assert!(!p.rewind_journal_path().exists(), "legacy rewind journal must be replayed and removed");
     let body = &seen_msgs.lock().unwrap()[0];
     assert!(body.contains("start") && body.contains("after recovery") && !body.contains("stale branch"));
+}
+
+#[test]
+fn d7_d8_queued_disconnect_and_late_eof_never_cancel_unrelated_active_turn_or_children() {
+    let dir = TempDir::new("yh-cancel-fence");
+    fs::create_dir_all(&dir).unwrap();
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1", "m"), AgentOptions::default(), "tok".into()));
+
+    // Turn A is Running on "s1" with non-detached child "c1" and detached child "d1".
+    let (a_flag, c1_flag, d1_flag) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let _ga = Shared::register_turn(&*shared, "req-A".into(), None, "s1", None, a_flag.clone(), false).unwrap();
+    let _gc1 = Shared::register_turn(&*shared, "req-C1".into(), None, "c1", Some("s1"), c1_flag.clone(), false).unwrap();
+    let _gd1 = Shared::register_turn(shared.clone(), "req-D1".into(), None, "d1", Some("s1"), d1_flag.clone(), true).unwrap();
+    // Duplicate direct activation with existing rid must fail cleanly.
+    assert!(Shared::register_turn(&*shared, "req-A".into(), None, "s-other", None, Arc::new(AtomicBool::new(false)), false).is_err());
+
+    // Turn B is Queued behind A on the SAME session "s1"; duplicate rid must fail.
+    let b_flag = Arc::new(AtomicBool::new(false));
+    let b_gen = shared.turns.lock().unwrap().admit_queued("req-B".into(), "s1", b_flag.clone(), false).unwrap();
+    assert!(shared.turns.lock().unwrap().admit_queued("req-B".into(), "s1", b_flag.clone(), false).is_err());
+    // Stale generation finish cannot remove req-B!
+    shared.turns.lock().unwrap().finish("req-B", b_gen.wrapping_add(99));
+    assert!(shared.turns.lock().unwrap().snapshot("req-B").is_some());
+
+    // TurnProgress distinguishes Queued (ahead >= 1) vs Running accurately, including over real TCP Envelope.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let s_tcp = shared.clone();
+    thread::spawn(move || for st in listener.incoming().take(2).flatten() { let _ = handle_connection(st, &s_tcp); });
+    let pb = call_addr(port, "tok", &json!({"action": "turn_progress", "request_id": "req-B"})).unwrap();
+    assert_eq!(pb["phase"], "queued");
+    assert!(pb["ahead"].as_u64().unwrap_or(0) >= 1);
+    let pa = call_addr(port, "tok", &json!({"action": "turn_progress", "request_id": "req-A"})).unwrap();
+    assert_eq!(pa["phase"], "running");
+
+    // D8: Queued Turn B disconnects -> cancels ONLY B; A, C1, and D1 remain untouched!
+    shared.turns.lock().unwrap().cancel_lease("req-B", false);
+    assert!(b_flag.load(Ordering::Acquire));
+    assert!(!a_flag.load(Ordering::Acquire));
+    assert!(!c1_flag.load(Ordering::Acquire));
+    assert!(!d1_flag.load(Ordering::Acquire));
+
+    // Ctrl-C scoped cancel on Running Turn A cancels A + non-detached child C1, but spares detached D1!
+    shared.turns.lock().unwrap().cancel_lease("req-A", false);
+    assert!(a_flag.load(Ordering::Acquire));
+    assert!(c1_flag.load(Ordering::Acquire));
+    assert!(!d1_flag.load(Ordering::Acquire), "Ctrl-C must not cancel detached worker D1");
+
+    // D7: Drop Turn A (finished), start Turn C on "s1"; late cancel_lease("req-A") is a no-op!
+    drop(_ga);
+    drop(_gc1);
+    let c_flag = Arc::new(AtomicBool::new(false));
+    let _gc = Shared::register_turn(&*shared, "req-C".into(), None, "s1", None, c_flag.clone(), false).unwrap();
+    shared.turns.lock().unwrap().cancel_lease("req-A", false);
+    assert!(!c_flag.load(Ordering::Acquire), "late cancel for finished req-A must not touch req-C");
+    assert_eq!(dispatch(Request::TurnProgress { request_id: "req-A".into() }, &shared).unwrap()["phase"], "unknown");
+
+    // C7: cancel_all cancels queued leases as well as running ones!
+    let q2_flag = Arc::new(AtomicBool::new(false));
+    shared.turns.lock().unwrap().admit_queued("req-Q2".into(), "s1", q2_flag.clone(), false).unwrap();
+    let all = shared.cancel_all();
+    assert!(q2_flag.load(Ordering::Acquire) && c_flag.load(Ordering::Acquire) && all.iter().any(|s| s == "s1"));
+}
+
+#[test]
+fn tcp_half_close_cancels_running_daemon_turn_and_returns_cancelled_reply() {
+    let dir = TempDir::new("yh-halfclose");
+    fs::create_dir_all(&dir).unwrap();
+    let sleep_cmd = if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" };
+    let url = spawn_mock_llm(move |_| {
+        json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": json!({"command": sleep_cmd, "timeout_s": 30}).to_string()}}]}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "m"), AgentOptions::default(), "hc-tok".into()));
+    write_json(&daemon_info_path(&dir), &DaemonInfo { port, token: "hc-tok".into(), pid: std::process::id() }, true).unwrap();
+    let s2 = shared.clone();
+    let srv = thread::spawn(move || { if let Ok((st, _)) = listener.accept() { let _ = handle_connection(st, &s2); } });
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c2 = cancel.clone();
+    let sh_poll = shared.clone();
+    thread::spawn(move || {
+        for _ in 0..80 {
+            if sh_poll.active_sessions().iter().any(|s| s == "hc-sess") {
+                thread::sleep(Duration::from_millis(80));
+                c2.store(true, Ordering::Release);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let outcome = call_cancellable_after_connect(
+        &dir,
+        || json!({"action": "say", "request_id": "req-hc-1", "session": "hc-sess", "text": "sleep"}),
+        &cancel,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    match outcome {
+        Some(v) => assert_eq!(v["cancelled"], true, "expected cancelled reply, got: {v}"),
+        None => panic!("expected clean cancelled reply over open read half"),
+    }
+    let _ = srv.join();
+}
+
+#[test]
+fn ping_advertises_v1_capabilities_and_status_marks_stale_running_as_interrupted() {
+    let dir = TempDir::new("yh-caps");
+    let p = SessionPaths::from_root(&dir, "stale-s");
+    p.ensure_dirs().unwrap();
+    write_json(&p.turn_state_path(), &json!({"state": "running", "round": 2}), true).unwrap();
+    let snap = status_snapshot(&dir, Some("stale-s"), &[], None);
+    assert_eq!(snap["turn_state"]["state"], "interrupted");
+
+    let shared = Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1", "m"), AgentOptions::default(), "tok".into());
+    let ping = dispatch(Request::Ping, &shared).unwrap();
+    let caps = session::str_array(&ping["capabilities"]);
+    assert!(caps.iter().any(|c| c == "telegram_control_v1"));
+    assert!(caps.iter().any(|c| c == "scoped_cancel_v1"));
+    assert!(caps.iter().any(|c| c == "turn_progress_v1"));
+}
+
+#[test]
+fn bound_workspace_persists_for_say_without_override_and_rejects_deleted_dir_without_llm_call() {
+    use std::sync::atomic::AtomicUsize;
+
+    let seen_sys = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (s2, h2) = (seen_sys.clone(), hits.clone());
+    let url = spawn_mock_http(move |_, req| {
+        h2.fetch_add(1, Ordering::SeqCst);
+        if let Some(sys) = req["messages"][0]["content"].as_str() { s2.lock().unwrap().push(sys.to_owned()); }
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": "WS_OK"}}], "usage": {"prompt_tokens": 8, "completion_tokens": 2}}))
+    });
+
+    let dir = TempDir::new("yh-bound-ws");
+    let proj = dir.join("kageha_rust");
+    fs::create_dir_all(&proj).unwrap();
+    let canon = session::resolve_workspace(proj.clone()).unwrap();
+    let _ = SessionPaths::open(&dir, "kageha_rust", Some(canon.clone()), true).unwrap();
+
+    let shared = Shared::new(dir.to_path_buf(), mock_provider(url, "ws-m1"), AgentOptions::default(), "tok".into());
+    // Say with workspace=None (like Telegram `/use kageha_rust`) uses stored `workspace.txt`.
+    let out = dispatch(Request::Say(SayRequest { session: "kageha_rust".into(), text: "where".into(), ..SayRequest::default() }), &shared).unwrap();
+    assert_eq!(out["reply"], "WS_OK");
+    assert!(seen_sys.lock().unwrap()[0].contains(&format!("workspace={}", canon.display())));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Deleting the bound directory fails cleanly BEFORE hitting the model and never recreates it.
+    fs::remove_dir_all(&proj).unwrap();
+    let err = format!("{:#}", dispatch(Request::Say(SayRequest { session: "kageha_rust".into(), text: "again".into(), ..SayRequest::default() }), &shared).unwrap_err());
+    assert!(err.contains("is missing") && err.contains("kageha_rust"), "unexpected err: {err}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "must not call LLM when bound workspace is missing");
+    assert!(!proj.exists());
+}
+
+#[test]
+fn redteam_p0_daemon_fresh_validation_busy_reset_quarantine_and_tg_preload() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = TempDir::new("yh-redteam-p0");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h2 = hits.clone();
+    let url = spawn_mock_http(move |_, _| {
+        h2.fetch_add(1, Ordering::SeqCst);
+        (200, json!({"choices": [{"message": {"role": "assistant", "content": "HEALTHY_OK"}}], "usage": {"prompt_tokens": 8, "completion_tokens": 2}}))
+    });
+
+    // P0-8: Shared::new preloads existing telegram.json so TelegramDisconnect preserves unrelated fields & bumps gen.
+    let init_st = telegram::TelegramState {
+        bot_id: Some(777), bot_username: Some("mybot".into()), epoch: 5,
+        owner: Some(telegram::TelegramOwner { user_id: 42, chat_id: 42 }),
+        active_session: "work".into(), ..Default::default()
+    };
+    telegram::pairing::save_state(&dir, &init_st).unwrap();
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(url, "base-m"), AgentOptions::default(), "tok".into()));
+    let gen0 = shared.tg.lock().unwrap().gen;
+    let disc = dispatch(Request::TelegramDisconnect, &shared).unwrap();
+    assert_eq!(disc["disconnected"], true);
+    assert!(shared.tg.lock().unwrap().gen != gen0, "disconnect must bump gen");
+    let after_disc: telegram::TelegramState = read_json(&dir.join("telegram.json")).unwrap();
+    assert_eq!(after_disc.bot_id, Some(777), "disconnect must preserve bot_id from preloaded telegram.json");
+    assert_eq!(after_disc.active_session, "work");
+    assert_eq!(after_disc.owner, None);
+
+    // P0-3: Daemon Say with fresh=true + invalid model fails WITHOUT wiping history or memory.
+    let p_fresh = SessionPaths::from_root(&dir, "keep-me");
+    p_fresh.ensure_dirs().unwrap();
+    p_fresh.save_history(&[json!({"role": "user", "content": "important history"})]).unwrap();
+    fs::write(&p_fresh.memory, "precious memory").unwrap();
+    let bad = dispatch(Request::Say(SayRequest { session: "keep-me".into(), text: "hi".into(), fresh: true, model: Some("bad@turbo".into()), ..SayRequest::default() }), &shared);
+    assert!(bad.is_err());
+    assert_eq!(p_fresh.load_history().unwrap().len(), 1, "history must survive invalid --fresh model");
+    assert_eq!(fs::read_to_string(&p_fresh.memory).unwrap(), "precious memory");
+
+    // P0-4: Request::Reset while session lock is held returns busy error quickly instead of hanging.
+    let lk = shared.session_lock("keep-me");
+    let _held = lk.lock().unwrap();
+    let t0 = Instant::now();
+    let r_busy = dispatch(Request::Reset { session: "keep-me".into() }, &shared);
+    assert!(r_busy.is_err() && format!("{:#}", r_busy.unwrap_err()).contains("currently running"));
+    assert!(t0.elapsed() < Duration::from_secs(3), "busy reset must fail within bounded timeout");
+    drop(_held);
+
+    // P0-6: Spooled event targeting a deleted workspace notifies once, quarantines to events/failed/, and does NOT starve the next healthy batch.
+    let dead_ws = dir.join("deleted-ws");
+    let good_ws = dir.join("healthy-ws");
+    fs::create_dir_all(&good_ws).unwrap();
+    events::enqueue(&dir, "ev-q", &events::Event::new_scheduled("j-dead", 1, 1, "dead task".into(), Some(dead_ws.display().to_string()))).unwrap();
+    events::enqueue(&dir, "ev-q", &events::Event::new_scheduled("j-good", 1, 2, "good task".into(), Some(good_ws.display().to_string()))).unwrap();
+    shared.drain_spooled_events("ev-q", "Sched".into());
+    assert!(events::drain_pending(&dir, "ev-q").is_empty(), "both quarantined and healthy events must leave events/");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "healthy batch must still execute without starvation");
+    let failed_dir = SessionPaths::from_root(&dir, "ev-q").events.join("failed");
+    assert!(failed_dir.is_dir() && fs::read_dir(&failed_dir).unwrap().count() == 1, "dead event should be quarantined in events/failed/");
 }

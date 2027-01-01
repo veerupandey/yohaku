@@ -7,10 +7,8 @@ set -eu
 REPO="${YOHAKU_REPO:-veerupandey/yohaku}"
 INSTALL_DIR="${YOHAKU_INSTALL_DIR:-$HOME/.local/bin}"
 CONFIG_DIR="${YOHAKU_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/yohaku}"
-STATE_DIR="${YOHAKU_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share/yohaku}}"
+STATE_DIR="${YOHAKU_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/yohaku}"
 CONFIG_FILE="${CONFIG_DIR}/config.env"
-TG_API_BASE="${TELEGRAM_API_BASE:-https://api.telegram.org}"
-TG_API_BASE="${TG_API_BASE%/}"
 
 ONLY_SECTIONS=""
 NO_DOWNLOAD=0
@@ -108,7 +106,9 @@ cleanup() {
   fi
   rm -rf "$TMP"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # --- Interactive TTY helpers ---
 
@@ -131,73 +131,26 @@ init_tty() {
   return 1
 }
 
-read_line_raw() {
-  if [ -n "$TTY_IN" ]; then
-    IFS= read -r REPLY <"$TTY_IN" || return 1
-  else
-    IFS= read -r REPLY || return 1
-  fi
-  REPLY=$(printf '%s' "$REPLY" | tr -d '\r')
-}
-
 prompt_line() {
   printf '%s' "$1"
-  if ! read_line_raw; then
-    REPLY=""
-    return 1
-  fi
-  REPLY=$(printf '%s' "$REPLY" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-}
-
-prompt_required() {
-  while :; do
-    if ! prompt_line "$1"; then
-      printf '\nInput cancelled.\n' >&2
-      return 1
-    fi
-    if [ -n "$REPLY" ]; then
-      return 0
-    fi
-  done
-}
-
-prompt_hidden() {
-  printf '%s' "$1"
-  if [ "$TTY_IS_TTY" = "1" ] && [ -n "$TTY_IN" ]; then
-    stty -echo <"$TTY_IN" 2>/dev/null || true
-    if ! read_line_raw; then
-      stty echo <"$TTY_IN" 2>/dev/null || true
-      printf '\n'
-      REPLY=""
-      return 1
-    fi
-    stty echo <"$TTY_IN" 2>/dev/null || true
-    printf '\n'
+  if [ -n "$TTY_IN" ]; then
+    IFS= read -r REPLY <"$TTY_IN" || { REPLY=""; return 1; }
   else
-    if ! read_line_raw; then
-      printf '\n'
-      REPLY=""
-      return 1
-    fi
+    IFS= read -r REPLY || { REPLY=""; return 1; }
   fi
-  REPLY=$(printf '%s' "$REPLY" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  REPLY=$(printf '%s' "$REPLY" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 }
 
-prompt_yes_default() {
-  prompt_line "$1" || return 1
-  case "$(printf '%s' "$REPLY" | tr '[:upper:]' '[:lower:]')" in
-    n|no) return 1 ;;
-    *) return 0 ;;
-  esac
-}
-
-prompt_no_default() {
+prompt_confirm() {
   prompt_line "$1" || return 1
   case "$(printf '%s' "$REPLY" | tr '[:upper:]' '[:lower:]')" in
     y|yes) return 0 ;;
-    *) return 1 ;;
+    n|no)  return 1 ;;
+    *)     [ "$2" = "y" ] ;;
   esac
 }
+prompt_yes_default() { prompt_confirm "$1" y; }
+prompt_no_default() { prompt_confirm "$1" n; }
 
 # --- Non-destructive config.env helpers (chmod 600, atomic) ---
 
@@ -227,29 +180,20 @@ cfg_get() {
 
 cfg_set() {
   mkdir -p "$CONFIG_DIR"
-  _tmp_cfg="${TMP}/config.env.tmp"
+  chmod 700 "$CONFIG_DIR" 2>/dev/null || true
+  _tmp_cfg="${CONFIG_DIR}/.config.env.tmp.$$"
   if [ -f "$CONFIG_FILE" ]; then
     Y_KEY="$1" Y_VAL="$2" awk '
       BEGIN { k = ENVIRON["Y_KEY"]; v = ENVIRON["Y_VAL"]; found = 0 }
       {
-        line = $0
-        pos = index(line, "=")
-        if (pos > 0 && line !~ /^[[:space:]]*#/) {
-          key = substr(line, 1, pos - 1)
-          gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
-          if (key == k) {
-            if (!found) {
-              print k "=" v
-              found = 1
-            }
-            next
-          }
+        pos = index($0, "=")
+        if (pos > 0 && $0 !~ /^[[:space:]]*#/) {
+          key = substr($0, 1, pos - 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+          if (key == k) { if (!found) { print k "=" v; found = 1 }; next }
         }
-        print line
+        print $0
       }
-      END {
-        if (!found) print k "=" v
-      }
+      END { if (!found) print k "=" v }
     ' "$CONFIG_FILE" > "$_tmp_cfg"
   else
     printf '%s=%s\n' "$1" "$2" > "$_tmp_cfg"
@@ -259,63 +203,22 @@ cfg_set() {
   CONFIG_CHANGED=1
 }
 
-cfg_del() {
-  [ -f "$CONFIG_FILE" ] || return 0
-  _tmp_cfg="${TMP}/config.env.tmp"
-  Y_KEY="$1" awk '
-    BEGIN { k = ENVIRON["Y_KEY"] }
-    {
-      line = $0
-      pos = index(line, "=")
-      if (pos > 0 && line !~ /^[[:space:]]*#/) {
-        key = substr(line, 1, pos - 1)
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
-        if (key == k) next
-      }
-      print line
-    }
-  ' "$CONFIG_FILE" > "$_tmp_cfg"
-  chmod 600 "$_tmp_cfg"
-  mv -f "$_tmp_cfg" "$CONFIG_FILE"
-  CONFIG_CHANGED=1
-}
-
-clear_model_keys() {
-  for _k in \
-    YOHAKU_MODEL_PROTOCOL YOHAKU_MODEL_URL YOHAKU_MODEL_KEY YOHAKU_MODEL_NAME \
-    OPENAI_API_KEY OPENAI_BASE_URL OPENAI_MODEL \
-    ANTHROPIC_API_KEY ANTHROPIC_BASE_URL ANTHROPIC_MODEL \
-    GEMINI_API_KEY GOOGLE_API_KEY GEMINI_MODEL \
-    YOHAKU_REASONING_EFFORT
-  do
-    cfg_del "$_k"
-  done
-}
-
 # --- Step 0: Binary detection, latest release download, and PATH ---
+
+find_existing_bin() {
+  if [ -x "$YOHAKU_BIN" ]; then return 0; fi
+  if command -v yohaku >/dev/null 2>&1; then YOHAKU_BIN=$(command -v yohaku); return 0; fi
+  return 1
+}
 
 install_binary() {
   YOHAKU_BIN="${INSTALL_DIR}/yohaku"
-
-  # For targeted --only runs, reuse installed binary unless --force is set
-  if [ -n "$ONLY_SECTIONS" ] && [ "$FORCE_DOWNLOAD" != "1" ]; then
-    if [ -x "$YOHAKU_BIN" ]; then
-      NO_DOWNLOAD=1
-    elif command -v yohaku >/dev/null 2>&1; then
-      YOHAKU_BIN=$(command -v yohaku)
-      NO_DOWNLOAD=1
-    fi
+  if [ -n "$ONLY_SECTIONS" ] && [ "$FORCE_DOWNLOAD" != "1" ] && find_existing_bin && bin_supports_delegated_setup; then
+    NO_DOWNLOAD=1
   fi
 
   if [ "$NO_DOWNLOAD" = "1" ]; then
-    if [ ! -x "$YOHAKU_BIN" ]; then
-      if command -v yohaku >/dev/null 2>&1; then
-        YOHAKU_BIN=$(command -v yohaku)
-      else
-        printf 'Error: --no-download set, but yohaku binary was not found at %s or in PATH.\n' "$YOHAKU_BIN" >&2
-        exit 1
-      fi
-    fi
+    find_existing_bin || { printf 'Error: --no-download set, but yohaku binary was not found at %s or in PATH.\n' "$YOHAKU_BIN" >&2; exit 1; }
     printf 'Using installed Yohaku: %s\n' "$YOHAKU_BIN"
   else
     INSTALLED_VER=""
@@ -338,15 +241,15 @@ install_binary() {
 
       printf 'Downloading %s...\n' "$ASSET"
       curl -fsSL "$URL" -o "${TMP}/${ASSET}"
-      if curl -fsSL "$SHA_URL" -o "${TMP}/${ASSET}.sha256" 2>/dev/null; then
-        EXPECTED=$(awk '{print $1}' "${TMP}/${ASSET}.sha256")
-        if command -v sha256sum >/dev/null 2>&1; then
-          ACTUAL=$(sha256sum "${TMP}/${ASSET}" | awk '{print $1}')
-        else
-          ACTUAL=$(shasum -a 256 "${TMP}/${ASSET}" | awk '{print $1}')
-        fi
-        [ "$EXPECTED" = "$ACTUAL" ] || { printf 'Checksum mismatch!\n' >&2; exit 1; }
+      curl -fsSL "$SHA_URL" -o "${TMP}/${ASSET}.sha256" || { printf 'Error: failed to download SHA-256 checksum (%s)\n' "$SHA_URL" >&2; exit 1; }
+      EXPECTED=$(awk '{print $1}' "${TMP}/${ASSET}.sha256")
+      [ -n "$EXPECTED" ] || { printf 'Error: empty SHA-256 checksum\n' >&2; exit 1; }
+      if command -v sha256sum >/dev/null 2>&1; then
+        ACTUAL=$(sha256sum "${TMP}/${ASSET}" | awk '{print $1}')
+      else
+        ACTUAL=$(shasum -a 256 "${TMP}/${ASSET}" | awk '{print $1}')
       fi
+      [ "$EXPECTED" = "$ACTUAL" ] || { printf 'Checksum mismatch!\n' >&2; exit 1; }
 
       mkdir -p "$INSTALL_DIR"
       tar -xzf "${TMP}/${ASSET}" -C "$TMP"
@@ -379,355 +282,102 @@ install_binary() {
   esac
 }
 
-# --- Step 1: Model Provider ---
+# --- Steps 1 & 2: Model Provider + Telegram Bot (delegated to Rust binary when supported) ---
+
+LEGACY_SETUP_DONE=0
+
+bin_supports_delegated_setup() {
+  "$YOHAKU_BIN" telegram --help >/dev/null 2>&1 && "$YOHAKU_BIN" setup --help 2>&1 | grep -q -- '--only'
+}
+
+run_yohaku_tty() {
+  _rc=0; _before=""
+  [ -f "$CONFIG_FILE" ] && _before=$(cksum "$CONFIG_FILE" 2>/dev/null || true)
+  if [ -n "$TTY_IN" ]; then
+    "$YOHAKU_BIN" "$@" < "$TTY_IN" || _rc=$?
+  else
+    "$YOHAKU_BIN" "$@" || _rc=$?
+  fi
+  _after=""
+  [ -f "$CONFIG_FILE" ] && _after=$(cksum "$CONFIG_FILE" 2>/dev/null || true)
+  [ "$_before" != "$_after" ] && CONFIG_CHANGED=1
+  return "$_rc"
+}
 
 setup_model() {
   printf '\n[1/5] Model Provider\n'
-  _cur_proto=$(cfg_get YOHAKU_MODEL_PROTOCOL)
-  _cur_model=$(cfg_get OPENAI_MODEL)
-  [ -n "$_cur_model" ] || _cur_model=$(cfg_get ANTHROPIC_MODEL)
-  [ -n "$_cur_model" ] || _cur_model=$(cfg_get GEMINI_MODEL)
-  [ -n "$_cur_model" ] || _cur_model=$(cfg_get YOHAKU_MODEL_NAME)
-  _has_key=$(cfg_get OPENAI_API_KEY)$(cfg_get ANTHROPIC_API_KEY)$(cfg_get GEMINI_API_KEY)$(cfg_get GOOGLE_API_KEY)$(cfg_get OPENAI_BASE_URL)
-
-  if [ -n "$_cur_proto" ] || [ -n "$_has_key" ]; then
-    printf '  Current: %s (%s)\n' "${_cur_proto:-auto}" "${_cur_model:-unset}"
-    if prompt_yes_default '  Keep existing model configuration? [Y/n]: '; then
-      return 0
-    fi
-  fi
-
-  printf '  1) OpenAI (Responses API)\n'
-  printf '  2) Anthropic (Claude)\n'
-  printf '  3) Google Gemini\n'
-  printf '  4) OpenAI-compatible (vLLM, Ollama, OpenRouter, etc.)\n'
-  printf '  5) OpenAI Codex (uses `codex login`)\n'
-  prompt_line '  Provider [1/2/3/4/5] (default 1): ' || return 1
-  _choice="$REPLY"
-
-  clear_model_keys
-  case "$_choice" in
-    2)
-      cfg_set YOHAKU_MODEL_PROTOCOL "anthropic_compat"
-      prompt_hidden '  Anthropic API key: ' || return 1
-      [ -n "$REPLY" ] && cfg_set ANTHROPIC_API_KEY "$REPLY"
-      prompt_required '  Model name: ' || return 1
-      cfg_set ANTHROPIC_MODEL "$REPLY"
-      ;;
-    3)
-      cfg_set YOHAKU_MODEL_PROTOCOL "gemini"
-      prompt_hidden '  Gemini API key: ' || return 1
-      [ -n "$REPLY" ] && cfg_set GEMINI_API_KEY "$REPLY"
-      prompt_required '  Model name: ' || return 1
-      cfg_set GEMINI_MODEL "$REPLY"
-      ;;
-    4)
-      cfg_set YOHAKU_MODEL_PROTOCOL "openai_compat"
-      prompt_required '  Base URL: ' || return 1
-      cfg_set OPENAI_BASE_URL "$REPLY"
-      prompt_required '  Model name: ' || return 1
-      cfg_set OPENAI_MODEL "$REPLY"
-      prompt_hidden '  API key (Enter to skip): ' || true
-      [ -n "$REPLY" ] && cfg_set OPENAI_API_KEY "$REPLY"
-      ;;
-    5)
-      cfg_set YOHAKU_MODEL_PROTOCOL "codex"
-      prompt_required '  Model name: ' || return 1
-      cfg_set OPENAI_MODEL "$REPLY"
-      _codex_auth="${CODEX_HOME:-$HOME/.codex}/auth.json"
-      if [ ! -f "$_codex_auth" ]; then
-        printf '  Note: %s not found — run `codex login` before chatting.\n' "$_codex_auth"
-      fi
-      ;;
-    *)
-      cfg_set YOHAKU_MODEL_PROTOCOL "openai_responses"
-      prompt_hidden '  OpenAI API key: ' || return 1
-      [ -n "$REPLY" ] && cfg_set OPENAI_API_KEY "$REPLY"
-      prompt_required '  Model name: ' || return 1
-      cfg_set OPENAI_MODEL "$REPLY"
-      ;;
-  esac
-
-  prompt_line '  Reasoning effort [low/medium/high/max] (Enter for default): ' || true
-  if [ -n "$REPLY" ]; then
-    case "$(printf '%s' "$REPLY" | tr '[:upper:]' '[:lower:]')" in
-      default) ;;
-      *) cfg_set YOHAKU_REASONING_EFFORT "$REPLY" ;;
-    esac
-  fi
-  printf '  Saved model config to %s\n' "$CONFIG_FILE"
-}
-
-# --- Step 2: Telegram Bot + Live Owner Pairing ---
-
-tg_parse_username() {
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["result"].get("username","") if d.get("ok") else "")' 2>/dev/null || true
-  elif command -v node >/dev/null 2>&1; then
-    node -e 'const fs=require("fs");const d=JSON.parse(fs.readFileSync(0,"utf8"));if(d.ok&&d.result&&d.result.username)process.stdout.write(d.result.username);' 2>/dev/null || true
+  if bin_supports_delegated_setup; then
+    run_yohaku_tty setup --only model
   else
-    _raw=$(cat)
-    case "$_raw" in
-      *'"ok":true'*|*'"ok": true'*)
-        printf '%s' "$_raw" | sed -n 's/.*"username"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
-        ;;
-    esac
+    printf '  Installed yohaku predates sectioned setup; running `yohaku setup`...\n'
+    run_yohaku_tty setup
+    LEGACY_SETUP_DONE=1
   fi
-}
-
-tg_parse_pair() {
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c '
-import json, sys
-d = json.load(sys.stdin)
-if not d.get("ok"):
-    sys.exit(0)
-for u in d.get("result", []):
-    m = u.get("message") or {}
-    chat = m.get("chat") or {}
-    frm = m.get("from") or {}
-    if chat.get("type") == "private" and not frm.get("is_bot") and frm.get("id") and chat.get("id"):
-        print(u.get("update_id", 0), frm["id"], chat["id"])
-        sys.exit(0)
-' 2>/dev/null || true
-  elif command -v node >/dev/null 2>&1; then
-    node -e '
-const fs = require("fs");
-const d = JSON.parse(fs.readFileSync(0, "utf8"));
-if (!d.ok || !Array.isArray(d.result)) process.exit(0);
-for (const u of d.result) {
-  const m = u.message || {};
-  const chat = m.chat || {};
-  const frm = m.from || {};
-  if (chat.type === "private" && !frm.is_bot && frm.id && chat.id) {
-    console.log(`${u.update_id || 0} ${frm.id} ${chat.id}`);
-    process.exit(0);
-  }
-}
-' 2>/dev/null || true
-  else
-    # Minimal POSIX fallback for single private message update
-    _raw=$(cat)
-    case "$_raw" in
-      *'"type":"private"'*|*'"type": "private"'*)
-        _uid=$(printf '%s' "$_raw" | sed -n 's/.*"update_id"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p')
-        _fid=$(printf '%s' "$_raw" | sed -n 's/.*"from"[[:space:]]*:[[:space:]]*{[^}]*"id"[[:space:]]*:[[:space:]]*\([0-9-]*\).*/\1/p')
-        _cid=$(printf '%s' "$_raw" | sed -n 's/.*"chat"[[:space:]]*:[[:space:]]*{[^}]*"id"[[:space:]]*:[[:space:]]*\([0-9-]*\).*/\1/p')
-        if [ -n "$_uid" ] && [ -n "$_fid" ] && [ -n "$_cid" ]; then
-          printf '%s %s %s\n' "$_uid" "$_fid" "$_cid"
-        fi
-        ;;
-    esac
-  fi
-}
-
-tg_verify_token() {
-  _resp_file="${TMP}/tg-me.json"
-  _code=$(curl -sS --max-time 8 -o "$_resp_file" -w '%{http_code}' "${TG_API_BASE}/bot${1}/getMe" 2>/dev/null || printf '000')
-  case "$_code" in
-    200)
-      TG_BOT_USER=$(tg_parse_username < "$_resp_file")
-      [ -n "$TG_BOT_USER" ] && return 0
-      return 2
-      ;;
-    400|401|403|404) return 2 ;;
-    *) return 1 ;;
-  esac
-}
-
-tg_live_pair() {
-  _tok="$1"
-  _bot_user="$2"
-  printf '  Open @%s in Telegram and send "Hi" (waiting up to 60s; Ctrl-C to pair later)...\n' "$_bot_user"
-
-  _offset=0
-  if [ -f "${STATE_DIR}/telegram-offset.txt" ]; then
-    _offset=$(tr -dc '0-9' < "${STATE_DIR}/telegram-offset.txt" 2>/dev/null || printf '0')
-    [ -n "$_offset" ] || _offset=0
-  fi
-
-  _attempt=0
-  while [ "$_attempt" -lt 12 ]; do
-    _upd_file="${TMP}/tg-upd.json"
-    if curl -fsS --max-time 10 "${TG_API_BASE}/bot${_tok}/getUpdates?offset=${_offset}&timeout=5&allowed_updates=%5B%22message%22%5D" -o "$_upd_file" 2>/dev/null; then
-      _pair=$(tg_parse_pair < "$_upd_file")
-      if [ -n "$_pair" ]; then
-        _uid=$(printf '%s' "$_pair" | awk '{print $1}')
-        _owner=$(printf '%s' "$_pair" | awk '{print $2}')
-        _chat=$(printf '%s' "$_pair" | awk '{print $3}')
-        cfg_set TELEGRAM_OWNER_ID "$_owner"
-        mkdir -p "$STATE_DIR"
-        printf '%s\n' "$_chat" > "${STATE_DIR}/telegram-chat.txt"
-        printf '%s\n' "$((_uid + 1))" > "${STATE_DIR}/telegram-offset.txt"
-        curl -fsS --max-time 8 -X POST \
-          -H 'Content-Type: application/json' \
-          -d "{\"chat_id\":${_chat},\"text\":\"Paired with Yohaku! You are locked in as the sole owner.\"}" \
-          "${TG_API_BASE}/bot${_tok}/sendMessage" >/dev/null 2>&1 || true
-        printf '  Paired with Telegram owner ID %s (confirmation sent).\n' "$_owner"
-        return 0
-      fi
-    fi
-    _attempt=$((_attempt + 1))
-  done
-
-  printf '  Timed out waiting for message — send "Hi" to @%s anytime after setup to pair.\n' "$_bot_user"
-  return 0
 }
 
 setup_telegram() {
   printf '\n[2/5] Telegram Bot (optional)\n'
-  _cur_tok=$(cfg_get TELEGRAM_BOT_TOKEN)
-  _need_token=1
-  TG_BOT_USER=""
-  _verified=0
-
-  if [ -n "$_cur_tok" ]; then
-    if tg_verify_token "$_cur_tok"; then
-      printf '  Current bot: @%s\n' "$TG_BOT_USER"
-      _verified=1
-    else
-      printf '  Current bot token: saved (offline or unverified)\n'
-    fi
-    if prompt_yes_default '  Keep existing Telegram bot? [Y/n]: '; then
-      _need_token=0
-    fi
-  fi
-
-  if [ "$_need_token" = "1" ]; then
-    printf '  To create a private bot: open @BotFather in Telegram -> send /newbot -> paste token below.\n'
-    while :; do
-      prompt_hidden '  Telegram BotFather token (Enter to skip): ' || return 0
-      if [ -z "$REPLY" ]; then
-        printf '  Skipped Telegram (you can add it anytime with: install.sh --only telegram)\n'
-        return 0
-      fi
-      _cand="$REPLY"
-      _rc=0
-      tg_verify_token "$_cand" || _rc=$?
-      if [ "$_rc" = "0" ]; then
-        if [ -n "$_cur_tok" ] && [ "$_cur_tok" != "$_cand" ]; then
-          cfg_del TELEGRAM_OWNER_ID
-          rm -f "${STATE_DIR}/telegram-offset.txt"
-        fi
-        cfg_set TELEGRAM_BOT_TOKEN "$_cand"
-        _cur_tok="$_cand"
-        _verified=1
-        printf '  Verified Telegram bot: @%s\n' "$TG_BOT_USER"
-        break
-      elif [ "$_rc" = "2" ]; then
-        printf '  Token was rejected by Telegram. Please check and try again (or press Enter to skip).\n'
-      else
-        if prompt_no_default '  Could not reach Telegram API (offline). Save token anyway? [y/N]: '; then
-          if [ -n "$_cur_tok" ] && [ "$_cur_tok" != "$_cand" ]; then
-            cfg_del TELEGRAM_OWNER_ID
-            rm -f "${STATE_DIR}/telegram-offset.txt"
-          fi
-          cfg_set TELEGRAM_BOT_TOKEN "$_cand"
-          _cur_tok="$_cand"
-          printf '  Saved Telegram token (offline).\n'
-          break
-        fi
-      fi
-    done
-  fi
-
-  _cur_owner=$(cfg_get TELEGRAM_OWNER_ID)
-  if [ -n "$_cur_owner" ]; then
-    printf '  Telegram owner already paired (ID: %s).\n' "$_cur_owner"
-  elif [ "$_verified" = "1" ] && [ -n "$_cur_tok" ] && [ -n "$TG_BOT_USER" ]; then
-    if prompt_yes_default '  Pair your Telegram account now? [Y/n]: '; then
-      tg_live_pair "$_cur_tok" "$TG_BOT_USER"
-    else
-      printf '  Tip: open @%s in Telegram and send "Hi" after setup to pair.\n' "$TG_BOT_USER"
-    fi
+  if bin_supports_delegated_setup; then
+    run_yohaku_tty telegram || printf '  Note: Telegram setup did not complete (retry anytime with `yohaku telegram`).\n' >&2
+  elif [ "$LEGACY_SETUP_DONE" = "1" ]; then
+    printf '  Telegram configuration already offered during `yohaku setup`.\n'
+  else
+    printf '  Installed yohaku predates `yohaku telegram`; upgrade or run `yohaku setup` to configure Telegram.\n' >&2
   fi
 }
 
 # --- Step 3: Signed-In Browser (Chrome / Chromium CDP) ---
 
 find_chrome_bin() {
+  CHROME_NEEDS_SAVE=0
   _cand=$(cfg_get YOHAKU_CHROME_BIN)
   [ -n "$_cand" ] || _cand="${YOHAKU_CHROME_BIN:-}"
   if [ -n "$_cand" ] && [ -x "$_cand" ]; then
-    printf '%s' "$_cand"
-    return 0
+    printf '%s' "$_cand"; return 0
   fi
-
   if [ "$OS" = "macos" ]; then
-    for _p in \
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+    for _p in "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
       "/Applications/Chromium.app/Contents/MacOS/Chromium" \
-      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
-    do
+      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"; do
       [ -x "$_p" ] && { printf '%s' "$_p"; return 0; }
     done
     for _p in "$HOME"/Library/Caches/ms-playwright/chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium; do
-      [ -x "$_p" ] && { printf '%s' "$_p"; return 0; }
+      [ -x "$_p" ] && { CHROME_NEEDS_SAVE=1; printf '%s' "$_p"; return 0; }
     done
   else
-    for _p in \
-      /usr/bin/google-chrome \
-      /usr/bin/google-chrome-stable \
-      /usr/bin/chromium \
-      /usr/bin/chromium-browser \
-      /snap/bin/chromium \
-      /usr/bin/brave-browser
-    do
+    for _p in /usr/bin/google-chrome /usr/bin/google-chrome-stable /usr/bin/chromium /usr/bin/chromium-browser /snap/bin/chromium /usr/bin/brave-browser; do
       [ -x "$_p" ] && { printf '%s' "$_p"; return 0; }
-    done
-    for _b in google-chrome google-chrome-stable chromium chromium-browser brave-browser; do
-      if command -v "$_b" >/dev/null 2>&1; then
-        command -v "$_b"
-        return 0
-      fi
     done
     for _p in "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux/chrome; do
-      [ -x "$_p" ] && { printf '%s' "$_p"; return 0; }
+      [ -x "$_p" ] && { CHROME_NEEDS_SAVE=1; printf '%s' "$_p"; return 0; }
+    done
+    for _b in google-chrome google-chrome-stable chromium chromium-browser brave-browser; do
+      command -v "$_b" >/dev/null 2>&1 && { CHROME_NEEDS_SAVE=1; command -v "$_b"; return 0; }
     done
   fi
   return 1
 }
 
-is_default_chrome_path() {
-  case "$1" in
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"|\
-    "/Applications/Chromium.app/Contents/MacOS/Chromium"|\
-    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"|\
-    /usr/bin/google-chrome|/usr/bin/google-chrome-stable|/usr/bin/chromium|\
-    /usr/bin/chromium-browser|/snap/bin/chromium|/usr/bin/brave-browser)
-      return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
 offer_install_chrome() {
   _sudo=""
-  if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then
-    _sudo="sudo"
-  fi
-
-  if [ "$OS" = "macos" ] && command -v brew >/dev/null 2>&1; then
-    if prompt_yes_default '  Chrome/Chromium not found. Install Google Chrome via Homebrew? [Y/n]: '; then
-      brew install --cask google-chrome && return 0
-    fi
+  [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1 && _sudo="sudo"
+  _mgr=""
+  if [ "$OS" = "macos" ] && command -v brew >/dev/null 2>&1; then _mgr="Homebrew"
   elif [ "$OS" = "linux" ]; then
-    if command -v apt-get >/dev/null 2>&1; then
-      if prompt_yes_default '  Chrome/Chromium not found. Install Chromium via apt-get? [Y/n]: '; then
-        $_sudo apt-get update && ($_sudo apt-get install -y chromium || $_sudo apt-get install -y chromium-browser) && return 0
-      fi
-    elif command -v dnf >/dev/null 2>&1; then
-      if prompt_yes_default '  Chrome/Chromium not found. Install Chromium via dnf? [Y/n]: '; then
-        $_sudo dnf install -y chromium && return 0
-      fi
-    elif command -v pacman >/dev/null 2>&1; then
-      if prompt_yes_default '  Chrome/Chromium not found. Install Chromium via pacman? [Y/n]: '; then
-        $_sudo pacman -S --noconfirm chromium && return 0
-      fi
-    elif command -v python3 >/dev/null 2>&1 && python3 -c 'import playwright' >/dev/null 2>&1; then
-      if prompt_yes_default '  Chrome/Chromium not found. Install Chromium via Playwright? [Y/n]: '; then
-        python3 -m playwright install chromium && return 0
-      fi
+    if command -v apt-get >/dev/null 2>&1; then _mgr="apt-get"
+    elif command -v dnf >/dev/null 2>&1; then _mgr="dnf"
+    elif command -v pacman >/dev/null 2>&1; then _mgr="pacman"
+    elif command -v python3 >/dev/null 2>&1 && python3 -c 'import playwright' >/dev/null 2>&1; then _mgr="Playwright"
     fi
+  fi
+  if [ -n "$_mgr" ] && prompt_yes_default "  Chrome/Chromium not found. Install via ${_mgr}? [Y/n]: "; then
+    case "$_mgr" in
+      Homebrew)   brew install --cask google-chrome && return 0 ;;
+      apt-get)    $_sudo apt-get update && ($_sudo apt-get install -y chromium || $_sudo apt-get install -y chromium-browser) && return 0 ;;
+      dnf)        $_sudo dnf install -y chromium && return 0 ;;
+      pacman)     $_sudo pacman -S --noconfirm chromium && return 0 ;;
+      Playwright) python3 -m playwright install chromium && return 0 ;;
+    esac
   fi
 
   prompt_line '  Custom Chrome/Chromium binary path (Enter to skip): ' || return 1
@@ -753,9 +403,11 @@ setup_browser() {
   fi
 
   printf '  Found browser: %s\n' "$_chrome"
-  if ! is_default_chrome_path "$_chrome"; then
-    cfg_set YOHAKU_CHROME_BIN "$_chrome"
-  fi
+  case "$_chrome" in
+    *"ms-playwright"*|*"/Applications/"*|/usr/bin/*|/snap/bin/*)
+      case "$_chrome" in *"ms-playwright"*) cfg_set YOHAKU_CHROME_BIN "$_chrome" ;; esac ;;
+    *) cfg_set YOHAKU_CHROME_BIN "$_chrome" ;;
+  esac
 
   if YOHAKU_CONFIG_DIR="$CONFIG_DIR" YOHAKU_STATE_DIR="$STATE_DIR" "$YOHAKU_BIN" cdp 2>/dev/null | grep -q 'ws:'; then
     printf '  Chrome CDP is already active.\n'
@@ -777,65 +429,54 @@ setup_browser() {
 
 setup_handoff() {
   printf '\n[4/5] Remote Handoff (1-time mobile links)\n'
-  _has_ts=0
-  _has_cf=0
+  _has_ts=0; _has_cf=0
   command -v tailscale >/dev/null 2>&1 && _has_ts=1
-  if command -v cloudflared >/dev/null 2>&1 || [ -x "${INSTALL_DIR}/cloudflared" ]; then
-    _has_cf=1
-  fi
-
-  if [ "$_has_ts" = "1" ] && [ "$_has_cf" = "1" ]; then
-    printf '  Remote handoff ready (tailscale + cloudflared).\n'
-    return 0
-  elif [ "$_has_ts" = "1" ]; then
-    printf '  Remote handoff ready (tailscale).\n'
-    return 0
-  elif [ "$_has_cf" = "1" ]; then
-    printf '  Remote handoff ready (cloudflared).\n'
-    return 0
-  fi
-
+  (command -v cloudflared >/dev/null 2>&1 || [ -x "${INSTALL_DIR}/cloudflared" ]) && _has_cf=1
+  case "${_has_ts}${_has_cf}" in
+    11) printf '  Remote handoff ready (tailscale + cloudflared).\n'; return 0 ;;
+    10) printf '  Remote handoff ready (tailscale).\n'; return 0 ;;
+    01) printf '  Remote handoff ready (cloudflared).\n'; return 0 ;;
+  esac
   printf '  Neither tailscale nor cloudflared found (needed for 1-time mobile /handoff links).\n'
-  if ! prompt_yes_default "  Install cloudflared into ${INSTALL_DIR}? [Y/n]: "; then
-    printf '  Skipped remote handoff (handoff links will be localhost-only until cloudflared/tailscale is installed).\n'
-    return 0
-  fi
+  prompt_yes_default "  Install cloudflared into ${INSTALL_DIR}? [Y/n]: " || { printf '  Skipped remote handoff (localhost-only until cloudflared/tailscale is installed).\n'; return 0; }
 
   mkdir -p "$INSTALL_DIR"
   if [ "$OS" = "linux" ]; then
     _cf_url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}"
     printf '  Downloading cloudflared-linux-%s...\n' "$CF_ARCH"
-    if curl -fsSL "$_cf_url" -o "${TMP}/cloudflared"; then
-      install -m 755 "${TMP}/cloudflared" "${INSTALL_DIR}/cloudflared.new"
-      mv -f "${INSTALL_DIR}/cloudflared.new" "${INSTALL_DIR}/cloudflared"
-      printf '  Installed cloudflared to %s/cloudflared\n' "$INSTALL_DIR"
-    else
-      printf '  Warning: failed to download cloudflared (you can install it manually later).\n' >&2
-    fi
+    curl -fsSL "$_cf_url" -o "${TMP}/cloudflared" || { printf '  Warning: failed to download cloudflared.\n' >&2; return 0; }
   else
     _cf_url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-${CF_ARCH}.tgz"
     printf '  Downloading cloudflared-darwin-%s.tgz...\n' "$CF_ARCH"
-    if curl -fsSL "$_cf_url" -o "${TMP}/cloudflared.tgz" && tar -xzf "${TMP}/cloudflared.tgz" -C "$TMP" && [ -f "${TMP}/cloudflared" ]; then
-      install -m 755 "${TMP}/cloudflared" "${INSTALL_DIR}/cloudflared.new"
-      mv -f "${INSTALL_DIR}/cloudflared.new" "${INSTALL_DIR}/cloudflared"
-      printf '  Installed cloudflared to %s/cloudflared\n' "$INSTALL_DIR"
-    else
-      printf '  Warning: failed to download cloudflared (you can install via `brew install cloudflared`).\n' >&2
-    fi
+    (curl -fsSL "$_cf_url" -o "${TMP}/cloudflared.tgz" && tar -xzf "${TMP}/cloudflared.tgz" -C "$TMP" && [ -f "${TMP}/cloudflared" ]) \
+      || { printf '  Warning: failed to download cloudflared (install via `brew install cloudflared`).\n' >&2; return 0; }
   fi
+  install -m 755 "${TMP}/cloudflared" "${INSTALL_DIR}/cloudflared.new"
+  mv -f "${INSTALL_DIR}/cloudflared.new" "${INSTALL_DIR}/cloudflared"
+  printf '  Installed cloudflared to %s/cloudflared\n' "$INSTALL_DIR"
 }
 
 # --- Step 5: Background Service + Non-Systemd Fallback ---
 
 daemon_running() {
-  YOHAKU_CONFIG_DIR="$CONFIG_DIR" YOHAKU_STATE_DIR="$STATE_DIR" "$YOHAKU_BIN" doctor 2>/dev/null | grep -q 'Background daemon[[:space:]]*running'
+  "$YOHAKU_BIN" service ping >/dev/null 2>&1
+}
+
+wait_daemon_ready() {
+  _lim="$1"; _i=0
+  while [ "$_i" -lt "$_lim" ]; do
+    daemon_running && return 0
+    sleep 1
+    _i=$((_i + 1))
+  done
+  return 1
 }
 
 stop_detached_daemon() {
   _djson="${STATE_DIR}/daemon.json"
   [ -f "$_djson" ] || return 0
   _pid=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$_djson" | head -n 1)
-  if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
+  if [ -n "$_pid" ] && daemon_running && ps -p "$_pid" -o comm= 2>/dev/null | grep -qi yohaku; then
     kill "$_pid" 2>/dev/null || true
     _w=0
     while [ "$_w" -lt 5 ] && kill -0 "$_pid" 2>/dev/null; do
@@ -843,76 +484,52 @@ stop_detached_daemon() {
       _w=$((_w + 1))
     done
   fi
-  rm -f "$_djson"
+  daemon_running || rm -f "$_djson"
 }
 
 setup_service() {
   printf '\n[5/5] Background Service\n'
   _was_running=0
-  if daemon_running; then
-    _was_running=1
-  fi
+  daemon_running && _was_running=1
 
   if [ "$_was_running" = "1" ]; then
     if [ "$CONFIG_CHANGED" = "1" ]; then
-      if ! prompt_yes_default '  Restart background service to apply updated config? [Y/n]: '; then
-        return 0
-      fi
+      prompt_yes_default '  Restart background service to apply updated config? [Y/n]: ' || return 0
     else
-      if ! prompt_no_default '  Background service is already running. Restart? [y/N]: '; then
-        return 0
-      fi
+      prompt_no_default '  Background service is already running. Restart? [y/N]: ' || return 0
     fi
   else
-    if ! prompt_yes_default '  Install & start background service? [Y/n]: '; then
-      return 0
-    fi
+    prompt_yes_default '  Install & start background service? [Y/n]: ' || return 0
   fi
 
-  # If custom CONFIG_DIR/STATE_DIR or non-systemd Linux, ensure old daemon restarts cleanly
   _custom_cfg=0
-  if [ "$CONFIG_DIR" != "${XDG_CONFIG_HOME:-$HOME/.config}/yohaku" ]; then
-    _custom_cfg=1
-  fi
+  [ "$CONFIG_DIR" != "${XDG_CONFIG_HOME:-$HOME/.config}/yohaku" ] && _custom_cfg=1
 
   if [ "$_custom_cfg" = "0" ]; then
     if [ "$_was_running" = "1" ]; then
-      YOHAKU_CONFIG_DIR="$CONFIG_DIR" YOHAKU_STATE_DIR="$STATE_DIR" "$YOHAKU_BIN" service stop >/dev/null 2>&1 || true
+      "$YOHAKU_BIN" service stop >/dev/null 2>&1 || true
       stop_detached_daemon
     fi
-    YOHAKU_CONFIG_DIR="$CONFIG_DIR" YOHAKU_STATE_DIR="$STATE_DIR" "$YOHAKU_BIN" service install || true
-
-    # Wait briefly for launchd/systemd startup
-    _i=0
-    while [ "$_i" -lt 3 ]; do
-      if daemon_running; then
+    if "$YOHAKU_BIN" service install; then
+      if wait_daemon_ready 6; then
         printf '  Background service is running.\n'
         return 0
       fi
-      sleep 1
-      _i=$((_i + 1))
-    done
-  else
-    stop_detached_daemon
+      if [ "$OS" = "macos" ] || command -v systemctl >/dev/null 2>&1; then
+        printf '  Warning: service installed but did not report ready within 6s. Check `yohaku service logs`.\n' >&2
+        return 0
+      fi
+    fi
   fi
 
-  # Non-systemd Linux fallback (containers, cloud sandboxes, WSL) or custom config dir
   mkdir -p "$STATE_DIR"
   stop_detached_daemon
   printf '  Starting detached background daemon (logs: %s/yohaku.log)...\n' "$STATE_DIR"
-  YOHAKU_CONFIG_DIR="$CONFIG_DIR" YOHAKU_STATE_DIR="$STATE_DIR" \
-    nohup "$YOHAKU_BIN" serve >> "${STATE_DIR}/yohaku.log" 2>&1 </dev/null &
-
-  _i=0
-  while [ "$_i" -lt 5 ]; do
-    if daemon_running; then
-      printf '  Background daemon started.\n'
-      return 0
-    fi
-    sleep 1
-    _i=$((_i + 1))
-  done
-
+  nohup "$YOHAKU_BIN" serve >> "${STATE_DIR}/yohaku.log" 2>&1 </dev/null &
+  if wait_daemon_ready 5; then
+    printf '  Background daemon started.\n'
+    return 0
+  fi
   printf '  Warning: daemon did not report ready within 5s. Check %s/yohaku.log\n' "$STATE_DIR" >&2
 }
 
@@ -920,15 +537,14 @@ setup_service() {
 
 install_binary
 
-if [ "$NO_SETUP" = "1" ]; then
-  exit 0
-fi
+[ "$NO_SETUP" = "1" ] && exit 0
 
 if ! init_tty; then
   printf '\nNon-interactive shell detected. Run `%s setup` or re-run install.sh interactively.\n' "$YOHAKU_BIN"
   exit 0
 fi
 
+export YOHAKU_CONFIG_DIR="$CONFIG_DIR" YOHAKU_STATE_DIR="$STATE_DIR"
 printf '\n=== Yohaku Setup ===\n'
 mkdir -p "$CONFIG_DIR" "$STATE_DIR"
 
@@ -936,12 +552,10 @@ if want_section model;    then setup_model;    fi
 if want_section telegram; then setup_telegram; fi
 if want_section browser;  then setup_browser;  fi
 if want_section handoff;  then setup_handoff;  fi
-if want_section service; then
-  setup_service
-elif [ "$CONFIG_CHANGED" = "1" ] && daemon_running; then
+if want_section service || { [ "$CONFIG_CHANGED" = "1" ] && daemon_running; }; then
   setup_service
 fi
 
 printf '\n=== Verification ===\n'
-YOHAKU_CONFIG_DIR="$CONFIG_DIR" YOHAKU_STATE_DIR="$STATE_DIR" "$YOHAKU_BIN" doctor || true
+"$YOHAKU_BIN" doctor || true
 printf '\nDone! Chat via Telegram or run `yohaku` in your terminal.\n'

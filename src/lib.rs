@@ -1,6 +1,9 @@
 pub mod agent;
 pub mod bash;
 pub mod chrome_cdp;
+pub mod cli;
+pub mod commands;
+pub mod config;
 pub mod control;
 pub mod daemon;
 pub mod diag;

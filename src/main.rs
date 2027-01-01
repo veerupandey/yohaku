@@ -1,8 +1,24 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::json;
-use std::{fs, io::{self, BufRead, IsTerminal, Read, Write}, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread, time::Duration};
-use yohaku::{agent::{self, AgentOptions}, chrome_cdp, control, daemon, events::{self, Event, Origin}, handoff, memory, model::{self, ModelClient, ProviderConfig}, schedule, secrets, session::{self, SessionPaths}, setup};
+use std::{
+    fs,
+    io::{self, IsTerminal, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use yohaku::{
+    agent::{self, AgentOptions},
+    chrome_cdp,
+    cli::{self as chat_cli, abs_path, read_stdin_all, ChatArgs},
+    config, control, daemon,
+    events::{self, Event, Origin},
+    handoff, memory,
+    model::ProviderConfig,
+    schedule, secrets,
+    session::{self, SessionPaths},
+    setup, telegram,
+};
 
 #[derive(Parser)]
 #[command(version, about = "Yohaku — autonomous host agent")]
@@ -10,19 +26,24 @@ struct Cli {
     #[arg(long, env = "YOHAKU_STATE_DIR", global = true, help_heading = "Global Options")] state_dir: Option<PathBuf>,
     #[arg(long, env = "YOHAKU_CHROME_CDP_URL", global = true, help_heading = "Global Options")] chrome_cdp: Option<String>,
     #[arg(long, env = "YOHAKU_CHROME_DATA_DIR", global = true, help_heading = "Global Options")] chrome_data_dir: Option<PathBuf>,
+    #[arg(short = 'w', long, value_name = "DIR", help_heading = "Chat Options")] workspace: Option<PathBuf>,
     #[command(subcommand)] command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    Chat {
-        #[arg(short, long, default_value = "default")] session: String, #[arg(short, long)] prompt: Option<String>,
-        #[arg(short, long)] image: Vec<PathBuf>, #[arg(long)] fresh: bool, #[arg(long)] model: Option<String>,
-        #[arg(long)] max_rounds: Option<usize>, #[arg(long)] workspace: Option<PathBuf>, #[arg(long)] detach: bool, #[arg(long)] json: bool,
-        #[arg(long, value_name = "fast,frontier")] route: Option<String>,
-        #[arg(long, value_name = "off|shadow|auto")] route_mode: Option<String>,
+    Chat(ChatArgs),
+    #[command(about = "List and resume a recent session interactively")]
+    Resume { #[arg(help = "Optional session name or keyword filter")] query: Option<String> },
+    #[command(about = "Configure provider, Telegram, browser, or background service")]
+    Setup {
+        #[arg(long, value_name = "model|telegram|browser|service", help = "Run only specific setup section(s)")] only: Option<String>,
+        #[arg(long, help = "Show advanced options such as reasoning effort and permission flags")] advanced: bool,
     },
-    Setup, Service { action: String }, Doctor,
+    #[command(about = "Connect, pair, inspect, or unpair your Telegram bot")]
+    Telegram { #[arg(help = "Optional action: status, unpair")] action: Option<String> },
+    Service { action: String },
+    Doctor { #[arg(long, help = "Run explicit zero-token live model & Telegram checks")] live: bool },
     #[command(about = "Show or manage saved model provider profiles")] Model { #[command(subcommand)] action: Option<ModelAction> },
     Serve { #[arg(long, default_value_t = 0)] port: u16, #[arg(long)] no_telegram: bool },
     Browser {
@@ -39,7 +60,8 @@ enum Command {
     Emit { text: Option<String>, #[arg(short, long, env = "YOHAKU_SESSION", default_value = "default")] session: String, #[arg(long, default_value = "shell")] from: String, #[arg(short = 'f', long = "file")] files: Vec<PathBuf> },
     Status { #[arg(short, long)] session: Option<String>, #[arg(long)] json: bool },
     Tail { #[arg(short, long)] session: Option<String>, #[arg(short = 'n', long, default_value_t = 30)] limit: usize },
-    Sessions, Skills, Cdp,
+    Sessions { #[arg(help = "Optional name or keyword filter")] query: Option<String> },
+    Skills, Cdp,
     Memory { #[command(subcommand)] action: Option<MemoryAction> },
     Reset { #[arg(default_value = "default")] session: String },
     Stop { session: Option<String>, #[arg(long)] all: bool },
@@ -74,6 +96,8 @@ enum ModelAction {
         #[arg(long, help = "Read API key from stdin")] api_key_stdin: bool,
         #[arg(long, help = "Opt into `agy --dangerously-skip-permissions` for unattended daemon/Telegram use")] agy_skip_permissions: bool,
     },
+    #[command(about = "Promote a saved profile to the persistent default in config.env")]
+    Default { #[arg(help = "Profile name to set as default")] name: String },
     #[command(visible_aliases = ["remove", "delete"], about = "Remove a saved provider profile")] Rm { #[arg(help = "Profile name to remove")] name: String },
     #[command(about = "Show or reset provider credit/quota cooldowns")] Health {
         #[arg(long, help = "Clear cooldowns after topping up credits")] reset: bool,
@@ -82,47 +106,6 @@ enum ModelAction {
 }
 #[derive(Subcommand)]
 enum MemoryAction { Show { #[arg(short, long, default_value = "default")] session: String }, Consolidate { #[arg(short, long)] session: Option<String> } }
-
-fn abs_path(p: PathBuf) -> Result<PathBuf> { Ok(if p.is_absolute() { p } else { std::env::current_dir()?.join(p) }) }
-fn read_stdin() -> Result<String> { let mut b = String::new(); io::stdin().read_to_string(&mut b)?; Ok(b) }
-fn daemon_ping(state_dir: &Path) -> Option<serde_json::Value> { daemon::call(state_dir, &json!({"action": "ping"})).ok() }
-
-#[cfg(unix)]
-static LOCAL_CHAT_SIGNAL: AtomicBool = AtomicBool::new(false);
-#[cfg(unix)]
-extern "C" fn on_local_chat_signal(sig: libc::c_int) {
-    // 1st signal cancels the active turn cleanly; a 2nd signal restores default handler and exits immediately.
-    if LOCAL_CHAT_SIGNAL.swap(true, Ordering::SeqCst) {
-        unsafe { libc::signal(sig, libc::SIG_DFL); libc::raise(sig); }
-    }
-}
-#[cfg(unix)]
-struct TurnSignalGuard { stop: Arc<AtomicBool>, prev_int: libc::sighandler_t, prev_term: libc::sighandler_t }
-#[cfg(unix)]
-impl Drop for TurnSignalGuard {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        unsafe { libc::signal(libc::SIGINT, self.prev_int); libc::signal(libc::SIGTERM, self.prev_term); }
-    }
-}
-#[cfg(unix)]
-fn attach_turn_signals(cancel: &Arc<AtomicBool>) -> TurnSignalGuard {
-    cancel.store(false, Ordering::SeqCst);
-    LOCAL_CHAT_SIGNAL.store(false, Ordering::SeqCst);
-    let (prev_int, prev_term) = unsafe {
-        (libc::signal(libc::SIGINT, on_local_chat_signal as *const () as libc::sighandler_t),
-         libc::signal(libc::SIGTERM, on_local_chat_signal as *const () as libc::sighandler_t))
-    };
-    let stop = Arc::new(AtomicBool::new(false));
-    let (s2, c2) = (stop.clone(), cancel.clone());
-    thread::spawn(move || {
-        while !s2.load(Ordering::Relaxed) {
-            if LOCAL_CHAT_SIGNAL.load(Ordering::Relaxed) { c2.store(true, Ordering::Relaxed); break; }
-            thread::sleep(Duration::from_millis(25));
-        }
-    });
-    TurnSignalGuard { stop, prev_int, prev_term }
-}
 
 fn resolve_readable_files(files: Vec<PathBuf>) -> Result<Vec<String>> {
     files.into_iter().map(|p| {
@@ -135,16 +118,20 @@ fn resolve_readable_files(files: Vec<PathBuf>) -> Result<Vec<String>> {
 fn main() -> Result<()> {
     session::load_config_env();
     let cli = Cli::parse();
+    anyhow::ensure!(cli.workspace.is_none() || cli.command.is_none(), "-w/--workspace is only valid with bare `yohaku` or `yohaku chat -w <dir>`");
     let state_dir = cli.state_dir.unwrap_or_else(session::default_state_dir);
-    let options = AgentOptions { chrome_cdp: cli.chrome_cdp, chrome_data_dir: cli.chrome_data_dir, ..AgentOptions::default() };
+    let (chrome_cdp_arg, chrome_data_arg) = (cli.chrome_cdp, cli.chrome_data_dir);
+    let make_opts = move || AgentOptions { chrome_cdp: chrome_cdp_arg, chrome_data_dir: chrome_data_arg, ..AgentOptions::default() };
 
     match cli.command {
-        Some(Command::Setup) => setup::run_setup(&state_dir),
+        Some(Command::Setup { only, advanced }) => setup::run_setup_with_options(&state_dir, only.as_deref(), advanced),
+        Some(Command::Telegram { action }) => telegram::pairing::run_cli_telegram(&state_dir, action.as_deref()),
         Some(Command::Service { action }) => setup::service_cmd(&state_dir, &action),
-        Some(Command::Doctor) => setup::run_doctor(&state_dir),
+        Some(Command::Doctor { live }) => setup::run_doctor_with_options(&state_dir, live),
         Some(Command::Model { action }) => match action.unwrap_or(ModelAction::List) {
-            ModelAction::List => { let dm = daemon_ping(&state_dir); println!("{}", setup::format_model_overview_with_health(&state_dir, ProviderConfig::from_env().ok().as_ref(), dm.as_ref().and_then(|v| v["model"].as_str()))); Ok(()) }
+            ModelAction::List => { let dm = daemon::ping(&state_dir, 300); println!("{}", setup::format_model_overview_with_health(&state_dir, ProviderConfig::from_env().ok().as_ref(), dm.as_ref().and_then(|v| v["model"].as_str()))); Ok(()) }
             ModelAction::Add { name, protocol, model, url, effort, api_key_stdin, agy_skip_permissions } => setup::run_model_add(name.as_deref(), protocol.as_deref(), model.as_deref(), url.as_deref(), effort.as_deref(), api_key_stdin, agy_skip_permissions),
+            ModelAction::Default { name } => setup::run_model_default(&name),
             ModelAction::Rm { name } => setup::run_model_remove(&name),
             ModelAction::Health { reset, name } => {
                 if reset { println!("Cleared {} provider cooldown(s).", control::clear_provider_health(&state_dir, name.as_deref())?); }
@@ -160,7 +147,7 @@ fn main() -> Result<()> {
         Some(Command::Browser { port, profile, headless, all, json: as_json, target, extra }) => run_browser(&state_dir, port, profile, headless, all, as_json, target, extra),
         Some(Command::Secret { action }) => match action {
             SecretAction::Set { name, stdin } => {
-                let val = if stdin { read_stdin()? } else { setup::read_hidden(&format!("Secret value for {name}: "))? };
+                let val = if stdin { read_stdin_all()? } else { setup::read_hidden(&format!("Secret value for {name}: "))? };
                 println!("Saved blind secret {}", secrets::env_var_name(&secrets::set(&state_dir, &name, &val)?)); Ok(())
             }
             SecretAction::List => { let n = secrets::list_names(&state_dir); if n.is_empty() { println!("No blind secrets stored."); } else { n.iter().for_each(|s| println!("{}", secrets::env_var_name(s))); } Ok(()) }
@@ -174,7 +161,7 @@ fn main() -> Result<()> {
         Some(Command::Emit { text, session, from, files }) => {
             let (text, resolved) = (text.unwrap_or_default(), resolve_readable_files(files)?);
             anyhow::ensure!(!text.trim().is_empty() || !resolved.is_empty(), "provide event text or at least one --file");
-            if let Ok(res) = daemon::call(&state_dir, &json!({"action": "emit", "session": session, "source": from, "text": text, "files": resolved})) {
+            if let Ok(res) = daemon::call_with_timeout(&state_dir, &json!({"action": "emit", "session": session, "source": from, "text": text, "files": resolved}), Some(Duration::from_secs(3))) {
                 println!("{res}");
             } else {
                 let ev = Event::new(Origin::External, from, text, resolved);
@@ -183,65 +170,86 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Status { session, json: as_json }) => {
-            let res = daemon::call(&state_dir, &json!({"action": "status", "session": session}))
+            let res = daemon::call_with_timeout(&state_dir, &json!({"action": "status", "session": session}), Some(Duration::from_secs(2)))
                 .unwrap_or_else(|_| daemon::status_snapshot(&state_dir, session.as_deref(), &[], None));
             if as_json { println!("{}", serde_json::to_string_pretty(&res)?); }
             else if let Some(sid) = res["session"].as_str() { println!("{sid}: {}", if res["running"].as_bool() == Some(true) { "running" } else { res["turn_state"]["state"].as_str().unwrap_or("idle") }); }
             else { let act = session::str_array(&res["active"]); println!("active: {}", if act.is_empty() { "none".into() } else { act.join(", ") }); }
             Ok(())
         }
-        Some(Command::Tail { session, limit }) => { daemon::call(&state_dir, &json!({"action": "tail", "session": session, "limit": limit}))?["events"].as_array().into_iter().flatten().for_each(|e| println!("[{}] {}: {}", e["ts_ms"], e["session"].as_str().unwrap_or(""), e["message"].as_str().unwrap_or(""))); Ok(()) }
-        Some(Command::Sessions) => { for n in session::list_sessions(&state_dir)? { println!("{n}"); } Ok(()) }
+        Some(Command::Tail { session, limit }) => { daemon::call_with_timeout(&state_dir, &json!({"action": "tail", "session": session, "limit": limit}), Some(Duration::from_secs(2)))?["events"].as_array().into_iter().flatten().for_each(|e| println!("[{}] {}: {}", e["ts_ms"], e["session"].as_str().unwrap_or(""), e["message"].as_str().unwrap_or(""))); Ok(()) }
+        Some(Command::Resume { query }) => chat_cli::run_resume(query, &state_dir, &make_opts()),
+        Some(Command::Sessions { query }) => {
+            if io::stdout().is_terminal() { chat_cli::run_sessions_tty(&state_dir, query.as_deref()) }
+            else {
+                let mut out = io::BufWriter::new(io::stdout().lock());
+                for n in session::list_sessions_filtered(&state_dir, query.as_deref())? { writeln!(out, "{n}")?; }
+                Ok(())
+            }
+        }
         Some(Command::Skills) => { for n in session::list_skills(&state_dir) { println!("{n}"); } Ok(()) }
         Some(Command::Memory { action }) => match action.unwrap_or(MemoryAction::Show { session: "default".into() }) {
             MemoryAction::Show { session } => { println!("{}", memory::format_memory_overview(&state_dir, &session)); Ok(()) }
             MemoryAction::Consolidate { session } => {
-                let out = if daemon_ping(&state_dir).is_some() {
+                let out = if daemon::ping(&state_dir, 300).is_some() {
                     daemon::call(&state_dir, &json!({"action": "consolidate", "session": session}))?["summary"].as_str().unwrap_or("Done.").to_owned()
                 } else {
-                    memory::consolidate(&state_dir, &ProviderConfig::from_env()?, &options, session.as_deref(), &[], "manual", None)?
+                    memory::consolidate(&state_dir, &ProviderConfig::from_env()?, &make_opts(), session.as_deref(), &[], "manual", None)?
                 };
                 println!("{out}"); Ok(())
             }
         },
         Some(Command::Reset { session }) => {
-            if daemon::call(&state_dir, &json!({"action": "reset", "session": session})).is_err() { let p = SessionPaths::from_root(&state_dir, &session); p.ensure_dirs()?; p.reset()?; }
+            if daemon::ping(&state_dir, 300).is_some() {
+                daemon::call_with_timeout(&state_dir, &json!({"action": "reset", "session": session}), Some(Duration::from_secs(5)))?;
+            } else {
+                let p = SessionPaths::from_root(&state_dir, &session); p.ensure_dirs()?; p.reset()?;
+            }
             println!("Reset session '{session}'."); Ok(())
         }
         Some(Command::Stop { session, all }) => {
-            let list = session::str_array(&daemon::call(&state_dir, &json!({"action": "stop", "session": session.unwrap_or_else(|| "default".into()), "all": all}))?["cancelled"]);
+            let list = session::str_array(&daemon::call_with_timeout(&state_dir, &json!({"action": "stop", "session": session.unwrap_or_else(|| "default".into()), "all": all}), Some(Duration::from_secs(2)))?["cancelled"]);
             println!("{}", if list.is_empty() { "Nothing is running.".into() } else { format!("Stopped: {}", list.join(", ")) }); Ok(())
         }
         Some(Command::Meter { session }) => { let p = SessionPaths::from_root(&state_dir, &session); println!("{}: {}", p.session_id, p.load_meter().summary_line()); Ok(()) }
-        Some(Command::Cdp) => { println!("{}", chrome_cdp::discover(Some(&state_dir), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref()).map_or_else(|| "No active Chrome CDP endpoint found.".into(), |ep| format!("ws:   {}\nhttp: {}", ep.ws_url, ep.http_url))); Ok(()) }
-        Some(Command::React { emoji, session }) => { println!("{}", daemon::call(&state_dir, &json!({"action": "react", "session": session, "emoji": emoji}))?); Ok(()) }
+        Some(Command::Cdp) => { let opts = make_opts(); println!("{}", chrome_cdp::discover(Some(&state_dir), opts.chrome_cdp.as_deref(), opts.chrome_data_dir.as_deref()).map_or_else(|| "No active Chrome CDP endpoint found.".into(), |ep| format!("ws:   {}\nhttp: {}", ep.ws_url, ep.http_url))); Ok(()) }
+        Some(Command::React { emoji, session }) => { println!("{}", daemon::call_with_timeout(&state_dir, &json!({"action": "react", "session": session, "emoji": emoji}), Some(Duration::from_secs(5)))?); Ok(()) }
         Some(Command::Notify { text, files, session }) => {
             let text = text.unwrap_or_default();
             anyhow::ensure!(!text.trim().is_empty() || !files.is_empty(), "provide a message or at least one --file");
-            println!("{}", daemon::call(&state_dir, &json!({"action": "notify", "session": session, "text": text, "files": resolve_readable_files(files)?}))?); Ok(())
+            println!("{}", daemon::call_with_timeout(&state_dir, &json!({"action": "notify", "session": session, "text": text, "files": resolve_readable_files(files)?}), Some(Duration::from_secs(15)))?); Ok(())
         }
         Some(Command::Schedule { action }) => match action {
             ScheduleAction::List => { println!("{}", schedule::format_summary(&schedule::load_checked(&state_dir)?)); Ok(()) }
             ScheduleAction::Add { prompt, id, session, in_dur, every, when, workspace } => {
                 let (in_s, every_s) = (in_dur.as_deref().map(schedule::parse_duration_s).transpose()?, every.as_deref().map(schedule::parse_duration_s).transpose()?);
-                let ws = workspace.map(abs_path).transpose()?.map(|p| p.display().to_string()).or_else(|| session::env_str("YOHAKU_WORKSPACE"));
-                let out = daemon::call(&state_dir, &json!({"action": "schedule_add", "session": session, "prompt": prompt, "id": id, "in_s": in_s, "every_s": every_s, "when": when, "workspace": ws}))
+                let ws = workspace.or_else(|| session::env_str("YOHAKU_WORKSPACE").map(PathBuf::from)).map(abs_path).transpose()?.map(|p| p.display().to_string());
+                let out = daemon::call_with_timeout(&state_dir, &json!({"action": "schedule_add", "session": session, "prompt": prompt, "id": id, "in_s": in_s, "every_s": every_s, "when": when, "workspace": ws}), Some(Duration::from_secs(3)))
                     .or_else(|_| serde_json::to_value(schedule::add(&state_dir, id.as_deref(), &session, &prompt, in_s, every_s, when.as_deref(), ws.as_deref())?).map_err(anyhow::Error::from))?;
                 println!("{}", serde_json::to_string_pretty(&out)?); Ok(())
             }
             ScheduleAction::Remove { id } => {
-                let removed = match daemon::call(&state_dir, &json!({"action": "schedule_remove", "id": id})) {
+                let removed = match daemon::call_with_timeout(&state_dir, &json!({"action": "schedule_remove", "id": id}), Some(Duration::from_secs(3))) {
                     Ok(v) => v["removed"].as_bool().unwrap_or(false),
                     Err(_) => schedule::remove(&state_dir, &id)?,
                 };
                 println!("{}", if removed { format!("Removed schedule '{id}'.") } else { format!("Schedule '{id}' not found.") }); Ok(())
             }
         },
-        Some(Command::Serve { port, no_telegram }) => daemon::serve(state_dir, port, ProviderConfig::from_env()?, options, !no_telegram),
-        Some(Command::Chat { session, prompt, image, fresh, model, max_rounds, workspace, detach, json, route, route_mode }) => run_chat(&state_dir, &session, prompt, &image, fresh, model.as_deref(), max_rounds, workspace, detach, json, route.as_deref(), route_mode.as_deref(), &options),
+        Some(Command::Serve { port, no_telegram }) => daemon::serve(state_dir, port, ProviderConfig::from_env()?, make_opts(), !no_telegram),
+        Some(Command::Chat(args)) => chat_cli::run_chat(args, &state_dir, &make_opts(), None),
         None => {
-            if daemon_ping(&state_dir).is_none() && ProviderConfig::from_env().is_err() { setup::run_setup(&state_dir)?; session::load_config_env(); }
-            run_chat(&state_dir, "default", None, &[], false, None, None, None, false, false, None, None, &options)
+            let dm = daemon::ping(&state_dir, 300);
+            if dm.is_none() {
+                if let Err(err) = ProviderConfig::from_env() {
+                    if !io::stdin().is_terminal() {
+                        anyhow::bail!("Yohaku is not configured yet ({err:#}). Run `yohaku setup` interactively or set provider environment variables.");
+                    }
+                    if config::default_config_path().is_file() { eprintln!("  Config note: {err:#}"); }
+                    setup::run_first_run_onboarding(&state_dir)?;
+                }
+            }
+            chat_cli::run_chat(ChatArgs { workspace: cli.workspace, ..ChatArgs::default() }, &state_dir, &make_opts(), Some(dm))
         }
     }
 }
@@ -279,7 +287,7 @@ fn run_browser(state_dir: &Path, port: u16, profile: Option<String>, headless: b
 
 #[allow(clippy::too_many_arguments)]
 fn run_handoff(state_dir: &Path, mode: &str, name: Option<String>, opts: Vec<String>, session: Option<String>, cdp: Option<String>, ttl: u64, local_only: bool) -> Result<()> {
-    let try_daemon = |req: serde_json::Value| (!local_only).then(|| daemon::call(state_dir, &req).ok()).flatten();
+    let try_daemon = |req: serde_json::Value| (!local_only).then(|| daemon::call_with_timeout(state_dir, &req, Some(Duration::from_secs(5))).ok()).flatten();
     let wait_local = |s: handoff::HandoffSession, print_choice: bool| -> Result<()> {
         println!("{}", json!({"url": s.url, "mode": s.mode, "expires_in_s": s.expires_in_s}));
         let _ = io::stdout().flush();
@@ -299,118 +307,4 @@ fn run_handoff(state_dir: &Path, mode: &str, name: Option<String>, opts: Vec<Str
         println!("{}", json!({"url": r["url"], "mode": r["mode"], "expires_in_s": r["expires_in_s"]})); return Ok(());
     }
     wait_local(handoff::start(state_dir, mode, name.as_deref(), cdp.as_deref(), ttl, local_only)?, false)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_chat(
-    state_dir: &Path, session_name: &str, prompt: Option<String>, images: &[PathBuf], fresh: bool,
-    model_ov: Option<&str>, max_rounds: Option<usize>, workspace: Option<PathBuf>, detach: bool, as_json: bool,
-    route_arg: Option<&str>, route_mode_arg: Option<&str>, options: &AgentOptions,
-) -> Result<()> {
-    let image_urls: Vec<String> = images.iter().map(|p| {
-        let b = fs::read(p).with_context(|| format!("read {}", p.display()))?;
-        model::encode_image_bytes(&b, &p.to_string_lossy(), "").with_context(|| format!("unsupported image: {}", p.display()))
-    }).collect::<Result<_>>()?;
-    let daemon_info = daemon_ping(state_dir);
-    anyhow::ensure!(!detach || (daemon_info.is_some() && prompt.is_some()), "--detach requires a running daemon and -p/--prompt");
-    let (base_provider, mut active_model, mut active_profile) = (ProviderConfig::from_env().ok(), model_ov.map(str::to_owned), model::active_profile_in(&model::providers_dir(), model_ov));
-    let mut local_client = daemon_info.is_none().then(|| -> Result<_> { ModelClient::new(ProviderConfig::from_env_with_override(active_model.as_deref())?) }).transpose()?;
-    let mut local_opts = options.clone();
-    if let Some(cap) = max_rounds { local_opts.max_rounds = cap.clamp(1, agent::MAX_ALLOWED_ROUNDS); }
-    let has_client_route = route_arg.is_some() || route_mode_arg.is_some()
-        || ["YOHAKU_ROUTE", "YOHAKU_ROUTE_FAST", "YOHAKU_ROUTE_FRONTIER", "YOHAKU_ROUTE_MODE"].iter().any(|k| session::env_str(k).is_some());
-    if has_client_route { local_opts.route_policy = control::RoutePolicy::from_args(route_arg, route_mode_arg); }
-    let eff_route = has_client_route.then(|| local_opts.route_policy.to_wire_route()).flatten();
-    let eff_route_mode = has_client_route.then_some(local_opts.route_policy.mode.as_str());
-    let ws_override = workspace.map(abs_path).transpose()?.or_else(|| session::env_str("YOHAKU_WORKSPACE").map(PathBuf::from));
-    let ws_str = ws_override.as_ref().map(|p| p.display().to_string());
-    let paths = SessionPaths::from_root_with_workspace(state_dir, session_name, ws_override);
-    paths.ensure_dirs()?;
-    let parent_session = session::env_str("YOHAKU_SESSION").map(|s| session::sanitize_session_id(&s)).filter(|p| p != &paths.session_id);
-    let (cancel, mut pending_fresh, is_tty) = (Arc::new(AtomicBool::new(false)), fresh, io::stderr().is_terminal() && !as_json && !detach);
-
-    let mut send_turn = |text: &str, imgs: Vec<String>, model_spec: Option<&str>, prof: Option<&str>, client: Option<&ModelClient>| -> Result<serde_json::Value> {
-        let do_fresh = std::mem::take(&mut pending_fresh);
-        if daemon_info.is_some() {
-            if let Some(p) = setup::missing_profile(&model::providers_dir(), prof) { anyhow::bail!("profile '{p}' was removed (run /model default or switch with /model <profile>)"); }
-            let done = Arc::new(AtomicBool::new(false));
-            let spin = is_tty.then(|| {
-                let d = done.clone();
-                thread::spawn(move || {
-                    for dots in [".", "..", "..."].iter().cycle() {
-                        if d.load(Ordering::Relaxed) { break; }
-                        eprint!("\r\x1b[2K[thinking{dots}]"); let _ = io::stderr().flush();
-                        thread::sleep(Duration::from_millis(350));
-                    }
-                    eprint!("\r\x1b[2K"); let _ = io::stderr().flush();
-                })
-            });
-            let res = daemon::call(state_dir, &json!({"action": "say", "session": paths.session_id, "text": text, "images": imgs, "parent_session": parent_session, "model": model_spec, "max_rounds": max_rounds, "fresh": do_fresh, "workspace": ws_str, "detach": detach, "route": eff_route, "route_mode": eff_route_mode}));
-            done.store(true, Ordering::Relaxed);
-            if let Some(h) = spin { let _ = h.join(); }
-            res
-        } else {
-            let _session_lock = control::acquire_session_lock(&paths, 2_000)?;
-            if do_fresh { paths.reset()?; }
-            let mut turn_opts = local_opts.clone();
-            let routed_client;
-            let active_client = if model_spec.is_none() && parent_session.is_none() && !text.starts_with("[Scheduled task:") && turn_opts.route_policy.is_active() {
-                let (provider, _) = turn_opts.apply_selected_route(client.context("missing local provider")?.config(), &paths, &model::providers_dir())?;
-                routed_client = ModelClient::new(provider)?;
-                &routed_client
-            } else { client.context("missing local provider")? };
-            #[cfg(unix)]
-            let _turn_sig = attach_turn_signals(&cancel);
-            let res = agent::run_turn(active_client, &paths, &turn_opts, text, &imgs, &cancel, |s| {
-                if is_tty { eprint!("\r\x1b[2K[{s}]"); let _ = io::stderr().flush(); }
-            });
-            if is_tty { eprint!("\r\x1b[2K"); let _ = io::stderr().flush(); }
-            let val = serde_json::to_value(res?)?;
-            let _ = session::write_json(&paths.last_turn_path(), &val, true);
-            Ok(val)
-        }
-    };
-
-    if let Some(raw) = prompt {
-        let text = if raw == "-" { read_stdin()? } else { raw };
-        let out = send_turn(&text, image_urls, active_model.as_deref(), active_profile.as_deref(), local_client.as_ref())?;
-        if as_json || detach { println!("{}", serde_json::to_string_pretty(&out)?); }
-        else { println!("{}", out["reply"].as_str().unwrap_or("")); for f in session::str_array(&out["files"]) { eprintln!("[outbox] {f}"); } }
-        if out["cancelled"].as_bool() == Some(true) { anyhow::bail!("turn cancelled by signal"); }
-        return Ok(());
-    }
-
-    let daemon_model = daemon_info.as_ref().and_then(|d| d["model"].as_str());
-    let resolved_banner = if local_client.is_some() { None } else { active_model.as_deref().and_then(|s| base_provider.as_ref().and_then(|b| b.resolve_override(s).ok()).or_else(|| ProviderConfig::from_env_with_override(Some(s)).ok())) };
-    let label = local_client.as_ref().map(ModelClient::model_name).or_else(|| resolved_banner.as_ref().map(|c| c.model.as_str())).or(active_model.as_deref()).or(daemon_model).unwrap_or("unknown");
-    eprintln!("Yohaku ({label}, {}, session '{}') — {}\nCommands: /model, /reset, /memory, /consolidate, /meter, /sessions, /skills, /cdp, /quit", if daemon_info.is_some() { "daemon" } else { "local" }, paths.session_id, paths.workspace.display());
-    let (stdin, mut stdout, prompt_tty) = (io::stdin(), io::stdout(), io::stdin().is_terminal() && io::stdout().is_terminal());
-    let (mut pending_images, mut line) = (image_urls, String::new());
-    loop {
-        if prompt_tty { print!("> "); stdout.flush()?; }
-        line.clear(); if stdin.lock().read_line(&mut line)? == 0 { break; }
-        let trimmed = line.trim();
-        if trimmed.is_empty() { continue; }
-        if let Some(rest) = trimmed.strip_prefix("/model").filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)) { setup::handle_repl_model_cmd_tracked(&model::providers_dir(), rest.trim(), base_provider.as_ref(), daemon_model, &mut active_model, &mut active_profile, &mut local_client); continue; }
-        match trimmed {
-            "/quit" | "/exit" => break,
-            "/reset" => { if daemon_info.is_some() { let _ = daemon::call(state_dir, &json!({"action": "reset", "session": paths.session_id})); } else { paths.reset()?; } eprintln!("Session '{}' reset.", paths.session_id); continue; }
-            "/meter" => { eprintln!("{}", paths.load_meter().summary_line()); continue; }
-            "/memory" => { eprintln!("{}", memory::format_memory_overview(state_dir, &paths.session_id)); continue; }
-            "/consolidate" => {
-                let msg = if daemon_info.is_some() { daemon::call(state_dir, &json!({"action": "consolidate", "session": paths.session_id})).map(|v| v["summary"].as_str().unwrap_or("Done.").to_owned()) }
-                    else { local_client.as_ref().map(ModelClient::config).context("missing local provider").and_then(|cfg| memory::consolidate(state_dir, cfg, &local_opts, Some(&paths.session_id), &[], "manual", None)) }.unwrap_or_else(|e| format!("Consolidate error: {e:#}"));
-                eprintln!("{msg}"); continue;
-            }
-            "/sessions" => { eprintln!("{}", session::list_sessions(state_dir)?.join(", ")); continue; }
-            "/skills" => { eprintln!("{}", session::list_skills(state_dir).join(", ")); continue; }
-            "/cdp" => { eprintln!("{}", chrome_cdp::discover(Some(state_dir), options.chrome_cdp.as_deref(), options.chrome_data_dir.as_deref()).map_or_else(|| "No active Chrome CDP endpoint.".into(), |e| format!("CDP: {}", e.ws_url))); continue; }
-            _ => {}
-        }
-        let out = match send_turn(trimmed, std::mem::take(&mut pending_images), active_model.as_deref(), active_profile.as_deref(), local_client.as_ref()) { Ok(v) => v, Err(e) => { eprintln!("Error: {e:#}\n"); continue; } };
-        writeln!(stdout, "\n{}\n", out["reply"].as_str().unwrap_or(""))?;
-        for f in session::str_array(&out["files"]) { eprintln!("[outbox] {f}"); }
-        stdout.flush()?;
-    }
-    Ok(())
 }

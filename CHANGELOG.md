@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+Interactive CLI Chat, Project Workspaces, Session Discovery & Resume, Live Telegram v2 Pairing, & Transactional Config (`100%` uncaged parity between interactive CLI, one-shot `-p`, and `--json`).
+
+- **Uncaged Interactive CLI Chat (`src/cli/mod.rs`, `src/cli/term.rs`, `src/commands.rs`, `src/main.rs`)**:
+  - Added zero-config first-run onboarding (detects `codex login`, `agy`, env API keys, and local Ollama), compact single-line banner, TTY word-aware Markdown renderer (ANSI-stripped, glob-safe `**`, atomic inline code spans, verbatim non-TTY output), and optional `rustyline` editor (`--no-default-features` keeps plain stdin fallback) with Tab completion, in-memory secret-filtered history, single-session `"""` multi-line blocks, `/compose`, and `//` literal escapes.
+  - Added shared zero-allocation slash-command registry (`src/commands.rs`) across CLI and Telegram with OSA typo suggestions, prose passthrough (preserving indentation and natural phrases like `/workspace is broken, fix it`), live single-row progress (`ProgressPainter` with round/tool/elapsed display), and async-signal-safe per-turn `TurnInterrupt` (`Ctrl-C` cancels only the active turn).
+- **Per-Project Directory Workspaces & Session Resume (`src/session.rs`, `src/cli/mod.rs`, `src/prompt.rs`)**:
+  - Launching `yohaku` inside any repository/folder automatically infers its `.git` root (stopping before `$HOME` and `state_dir`), allocates a collision-safe `<= 64`-char session under `.projects.lock`, persists `sessions/<id>/workspace.txt` (shared with Telegram `/use <project>`), surfaces `AGENTS.md`/`CLAUDE.md`, and supports `yohaku -w <dir>`, `yohaku chat -w <dir>`, and `/workspace [dir]`.
+  - Added `yohaku resume [query]`, rich TTY `yohaku sessions [query]` (preserving bare piped output), in-chat `/resume [n|query]`, strict `/use`, clean `/new` auto-naming, 2-line resume recaps, and fast borrowed-slice user-only bounded history peeking (`3.6 ms` piped / `6.1 ms` rich TTY / `37.8 ms` keyword search median across 250+ real sessions).
+- **Transactional Config, Telegram v2 Pairing, Daemon TurnRegistry, & Installer (`src/config.rs`, `src/setup.rs`, `src/daemon/`, `src/telegram/`, `install.sh`)**:
+  - Added lossless transactional `.env` lens (`config.rs`) with `.config.lock`, O(L + K) round-trip verification, strict model/pricing promotion guards, non-UTF-8-safe env snapshots, and D1 provenance overlay (per-key overrides, nested-shell key recovery, per-protocol ambient key-leak guards).
+  - Added Telegram v2 single-mutex runtime (`pairing.rs`) with 50-bit Crockford Base32 single-use `/start <code>` pairing, live `/telegram` daemon hot-reload, stage-before-commit persistence, `Weak`-backed worker lifetimes, 20 MiB download cap, interruptible typing indicator, and generation-fenced `TurnRegistry` cancellation (`turns.rs`) with bounded `/reset` locking and quarantine of permanently broken spooled events to `events/failed/`.
+  - Added native Antigravity CLI (`agy`) protocol (`src/model/`), provider presets (`groq`, `deepseek`, `together`, `fireworks`, `mistral`, `xai`), `--only` validation, bounded `service logs` tailing, and delegated `install.sh` setup with required SHA-256 checksum verification.
+
 ## 0.6.3
 
 Beat-#1 Execution, Wire, & Mathematical Upgrade — persistent/async `bash` sessions, runtime-aware lean headless prompt, strict WHATWG incremental SSE & canonical `_order` replay, exact zero-latency AC holdback, middle-first `EC-SDM+`, Anthropic-safe reasoning preservation, scoped signal cleanup, and whole-repo lossless LOC compression (`8,908` total / `8,254` non-blank pure Rust prod LOC across all 26 production modules; `127` Rust tests + Playwright E2E, `0` new dependencies, `100%` uncaged).

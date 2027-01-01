@@ -1,25 +1,77 @@
-use crate::session::{floor_char_boundary, http_client, http_fast};
+use crate::session::{env_str, floor_char_boundary, http_client, http_fast};
 use anyhow::{anyhow, bail, Result};
 use reqwest::blocking::multipart;
 use serde_json::{json, Value};
-use std::{fs, io::Read, path::Path, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread, time::Duration};
+use std::{fmt, fs, io::Read, path::Path, sync::mpsc, thread, time::Duration};
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct BotIdentity {
+    pub id: i64,
+    pub username: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum VerifyError {
+    Unauthorized(String),
+    Offline(String),
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unauthorized(m) => write!(f, "Telegram rejected token: {m}"),
+            Self::Offline(m) => write!(f, "Telegram unreachable: {m}"),
+        }
+    }
+}
+impl std::error::Error for VerifyError {}
+
+pub fn telegram_api_base() -> String {
+    env_str("TELEGRAM_API_BASE")
+        .unwrap_or_else(|| "https://api.telegram.org".into())
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+pub(super) struct TgApiOutcome {
+    pub status: u16,
+    pub data: Value,
+}
+
+pub(super) fn tg_json_api_raw(api_base: &str, token: &str, method: &str, body: &Value) -> Result<TgApiOutcome> {
+    let resp = http_client()
+        .post(format!("{}/bot{token}/{method}", api_base.trim_end_matches('/')))
+        .json(body)
+        .send()
+        .map_err(|e| anyhow!("Telegram {method} failed: {}", e.without_url()))?;
+    let status = resp.status().as_u16();
+    let data = resp.json::<Value>().unwrap_or(Value::Null);
+    Ok(TgApiOutcome { status, data })
+}
 
 pub(super) fn tg_json_api(api_base: &str, token: &str, method: &str, body: &Value) -> Result<Value> {
-    let resp = http_client().post(format!("{}/bot{token}/{method}", api_base.trim_end_matches('/'))).json(body).send()
-        .map_err(|e| anyhow!("Telegram {method} failed: {}", e.without_url()))?;
-    let (status, data) = (resp.status(), resp.json::<Value>().unwrap_or(Value::Null));
-    if !status.is_success() || data["ok"].as_bool() != Some(true) { bail!("Telegram {method} HTTP {status}: {}", data["description"].as_str().unwrap_or("failed")); }
-    Ok(data["result"].clone())
+    let mut out = tg_json_api_raw(api_base, token, method, body)?;
+    if !(200..300).contains(&out.status) || out.data["ok"].as_bool() != Some(true) {
+        bail!(
+            "Telegram {method} HTTP {}: {}",
+            out.status,
+            out.data["description"].as_str().unwrap_or("failed")
+        );
+    }
+    Ok(out.data["result"].take())
 }
 
 fn send_html_or_plain(api_base: &str, token: &str, mut body: Value, plain: &str) -> Result<Value> {
     body["text"] = json!(markdown_to_telegram_html(plain));
     body["parse_mode"] = json!("HTML");
-    tg_json_api(api_base, token, "sendMessage", &body).or_else(|_| {
+    let mut out = tg_json_api_raw(api_base, token, "sendMessage", &body)?;
+    if (200..300).contains(&out.status) && out.data["ok"].as_bool() == Some(true) { return Ok(out.data["result"].take()); }
+    if out.status == 400 {
         body["text"] = json!(plain);
         if let Some(obj) = body.as_object_mut() { obj.remove("parse_mode"); }
-        tg_json_api(api_base, token, "sendMessage", &body)
-    })
+        return tg_json_api(api_base, token, "sendMessage", &body);
+    }
+    bail!("Telegram sendMessage HTTP {}: {}", out.status, out.data["description"].as_str().unwrap_or("failed"))
 }
 
 pub(super) fn send_text_api(api_base: &str, token: &str, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> {
@@ -33,12 +85,38 @@ pub(super) fn send_text_api(api_base: &str, token: &str, chat_id: i64, text: &st
     Ok(())
 }
 
-pub fn verify_telegram_token(token: &str) -> Result<String> {
-    let data: Value = http_fast().get(format!("https://api.telegram.org/bot{token}/getMe")).send()
-        .map_err(|e| anyhow!("Telegram getMe failed: {}", e.without_url()))?.json()
-        .map_err(|e| anyhow!("Telegram getMe decode failed: {}", e.without_url()))?;
-    if data["ok"].as_bool() != Some(true) { bail!("getMe failed"); }
-    Ok(data["result"]["username"].as_str().unwrap_or("bot").to_owned())
+fn tg_get_raw(api_base: &str, token: &str, method: &str) -> std::result::Result<TgApiOutcome, VerifyError> {
+    let resp = http_fast().get(format!("{}/bot{token}/{method}", api_base.trim_end_matches('/'))).send()
+        .map_err(|e| VerifyError::Offline(format!("{method} failed: {}", e.without_url())))?;
+    let status = resp.status().as_u16();
+    let data = resp.json::<Value>().map_err(|e| VerifyError::Offline(format!("{method} decode failed: {}", e.without_url())))?;
+    Ok(TgApiOutcome { status, data })
+}
+
+pub fn verify_telegram_token_at(api_base: &str, token: &str) -> std::result::Result<BotIdentity, VerifyError> {
+    let out = tg_get_raw(api_base, token, "getMe")?;
+    if matches!(out.status, 400 | 401 | 403 | 404) {
+        return Err(VerifyError::Unauthorized(format!("HTTP {}: {}", out.status, out.data["description"].as_str().unwrap_or("invalid token"))));
+    }
+    if !(200..300).contains(&out.status) || out.data["ok"].as_bool() != Some(true) {
+        return Err(VerifyError::Offline(format!("HTTP {}: {}", out.status, out.data["description"].as_str().unwrap_or("getMe failed"))));
+    }
+    let id = out.data["result"]["id"].as_i64().or_else(|| super::pairing::bot_id_from_token(token)).unwrap_or(0);
+    Ok(BotIdentity { id, username: out.data["result"]["username"].as_str().unwrap_or("bot").to_owned() })
+}
+
+pub fn get_webhook_info(api_base: &str, token: &str) -> Result<Option<String>> {
+    let Ok(out) = tg_get_raw(api_base, token, "getWebhookInfo") else { return Ok(None); };
+    Ok(((200..300).contains(&out.status)).then(|| out.data["result"]["url"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)).flatten())
+}
+
+pub fn set_my_commands(api_base: &str, token: &str, commands: &Value) -> Result<()> {
+    let body = json!({
+        "commands": commands,
+        "scope": { "type": "all_private_chats" }
+    });
+    let _ = tg_json_api(api_base, token, "setMyCommands", &body)?;
+    Ok(())
 }
 
 fn post_multipart(base: &str, token: &str, method: &str, mut form: multipart::Form, reply_to: Option<i64>) -> Result<()> {
@@ -48,33 +126,32 @@ fn post_multipart(base: &str, token: &str, method: &str, mut form: multipart::Fo
     Ok(())
 }
 
-pub(super) fn send_files_api(api_base: &str, token: &str, chat_id: i64, paths: &[String], reply_to: Option<i64>) -> Result<()> {
+pub(super) fn send_files_api(api_base: &str, token: &str, chat_id: i64, paths: &[String], mut reply_to: Option<i64>) -> Result<()> {
     let base = api_base.trim_end_matches('/');
-    let (mut photo_batch, mut sent_reply): (Vec<(String, Vec<u8>)>, bool) = (Vec::new(), false);
-    let flush_photos = |batch: &mut Vec<(String, Vec<u8>)>, sent: &mut bool| -> Result<()> {
+    let mut photo_batch: Vec<(String, Vec<u8>)> = Vec::new();
+    let flush_photos = |batch: &mut Vec<(String, Vec<u8>)>, rt: &mut Option<i64>| -> Result<()> {
         if batch.is_empty() { return Ok(()); }
-        let rt = (!std::mem::replace(sent, true)).then_some(reply_to).flatten();
-        if batch.len() == 1 { let (name, bytes) = batch.remove(0); return send_single_file_api(base, token, chat_id, &name, bytes, true, rt); }
+        let target = rt.take();
+        if batch.len() == 1 { let (name, bytes) = batch.remove(0); return send_single_file_api(base, token, chat_id, &name, bytes, true, target); }
         let (mut form, mut media) = (multipart::Form::new().text("chat_id", chat_id.to_string()), Vec::with_capacity(batch.len()));
         for (i, (name, bytes)) in batch.drain(..).enumerate() {
             let f = format!("photo{i}");
             form = form.part(f.clone(), multipart::Part::bytes(bytes).file_name(name));
             media.push(json!({"type": "photo", "media": format!("attach://{f}")}));
         }
-        post_multipart(base, token, "sendMediaGroup", form.text("media", Value::Array(media).to_string()), rt)
+        post_multipart(base, token, "sendMediaGroup", form.text("media", Value::Array(media).to_string()), target)
     };
     for path in paths {
         let bytes = fs::read(path)?;
         if is_sendable_photo_bytes(path, &bytes) {
             photo_batch.push((clean_filename(path), bytes));
-            if photo_batch.len() == 10 { flush_photos(&mut photo_batch, &mut sent_reply)?; }
+            if photo_batch.len() == 10 { flush_photos(&mut photo_batch, &mut reply_to)?; }
         } else {
-            flush_photos(&mut photo_batch, &mut sent_reply)?;
-            let rt = (!std::mem::replace(&mut sent_reply, true)).then_some(reply_to).flatten();
-            send_single_file_api(base, token, chat_id, &clean_filename(path), bytes, false, rt)?;
+            flush_photos(&mut photo_batch, &mut reply_to)?;
+            send_single_file_api(base, token, chat_id, &clean_filename(path), bytes, false, reply_to.take())?;
         }
     }
-    flush_photos(&mut photo_batch, &mut sent_reply)
+    flush_photos(&mut photo_batch, &mut reply_to)
 }
 
 fn send_single_file_api(base: &str, token: &str, chat_id: i64, name: &str, bytes: Vec<u8>, as_photo: bool, reply_to: Option<i64>) -> Result<()> {
@@ -87,14 +164,18 @@ pub fn send_proactive_text(api_base: &str, token: &str, chat_id: i64, text: &str
     if text.trim().is_empty() { Ok(()) } else { send_text_api(api_base, token, chat_id, text, None) }
 }
 
-pub fn start_typing(api_base: &str, token: &str, chat_id: i64) -> Arc<AtomicBool> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let (flag, url) = (stop.clone(), format!("{}/bot{token}/sendChatAction", api_base.trim_end_matches('/')));
-    thread::spawn(move || while !flag.load(Ordering::Relaxed) {
+/// RAII typing-indicator handle using interruptible `recv_timeout(4s)` (zero 10 Hz polling sleeps).
+pub struct TypingGuard(Option<mpsc::Sender<()>>);
+impl Drop for TypingGuard { fn drop(&mut self) { drop(self.0.take()); } }
+
+pub fn start_typing(api_base: &str, token: &str, chat_id: i64) -> TypingGuard {
+    let (tx, rx) = mpsc::channel();
+    let url = format!("{}/bot{token}/sendChatAction", api_base.trim_end_matches('/'));
+    thread::spawn(move || loop {
         let _ = http_fast().post(&url).json(&json!({"chat_id": chat_id, "action": "typing"})).send();
-        for _ in 0..40 { if flag.load(Ordering::Relaxed) { break; } thread::sleep(Duration::from_millis(100)); }
+        if !matches!(rx.recv_timeout(Duration::from_secs(4)), Err(mpsc::RecvTimeoutError::Timeout)) { break; }
     });
-    stop
+    TypingGuard(Some(tx))
 }
 
 pub(super) fn is_silent_reply(reply: &str) -> bool { matches!(reply.trim().to_ascii_lowercase().as_str(), "" | "no_reply" | "[no_reply]" | "[silent]" | "[empty]") }

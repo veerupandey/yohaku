@@ -62,6 +62,29 @@ fn detects_transparent_pngs_without_misclassifying_opaque_rgba() {
     assert!(!is_sendable_photo(&p_tr.display().to_string()));
 }
 
+fn make_paired_test_bot(
+    token: &str,
+    api_base: String,
+    shared: Arc<Shared>,
+    owner_uid: i64,
+    active_session: &str,
+) -> TelegramBot {
+    let gen = {
+        let mut tg = shared.tg.lock().unwrap();
+        tg.state.owner = Some(TelegramOwner { user_id: owner_uid, chat_id: owner_uid });
+        tg.state.active_session = active_session.to_owned();
+        tg.gen
+    };
+    TelegramBot {
+        token: token.into(),
+        api_base,
+        bot_username: None,
+        gen,
+        shared,
+        session_queues: Mutex::new(HashMap::new()),
+    }
+}
+
 #[test]
 fn telegram_dispatches_distinct_sessions_concurrently_without_blocking_commands() {
     use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, sync::Barrier};
@@ -99,7 +122,7 @@ fn telegram_dispatches_distinct_sessions_concurrently_without_blocking_commands(
 
     let dir = TempDir::new("yh-tg-par");
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(llm_url, "mock"), AgentOptions::default(), "tok".into()));
-    let bot = Arc::new(TelegramBot { token: "T".into(), api_base: format!("http://127.0.0.1:{tg_port}"), state_dir: dir.to_path_buf(), providers_dir: dir.join("providers"), shared, owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s1".into()), session_queues: Mutex::new(HashMap::new()) });
+    let bot = Arc::new(make_paired_test_bot("T", format!("http://127.0.0.1:{tg_port}"), shared, 42, "s1"));
     let mk = |id: i64, text: &str| json!({"message_id": id, "from": {"id": 42, "is_bot": false}, "chat": {"id": 42, "type": "private"}, "text": text});
     bot.dispatch_incoming(mk(1, "task one"));
     bot.dispatch_incoming(mk(2, "/new s2"));
@@ -125,21 +148,25 @@ fn deliver_proactive_suppresses_silent_sentinels_only() {
 fn telegram_persists_owner_and_preferences_across_restart() {
     let dir = TempDir::new("yh-tg-persist");
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1", "m"), AgentOptions::default(), "tok".into()));
-    let bot1 = TelegramBot::new("T".into(), None, dir.to_path_buf(), shared.clone()).unwrap();
+    let bot1 = TelegramBot::new("1000:T".into(), None, shared.clone()).unwrap();
+    // D3: Unpaired bot MUST reject ordinary messages from strangers!
+    assert_eq!(bot1.authorize(&json!({"from": {"id": 999, "is_bot": false}, "chat": {"id": 999, "type": "private"}})), None);
+    // Pair explicitly via 50-bit pairing capability.
+    let ticket = bot1.shared.tg.lock().unwrap().begin_pair(Instant::now()).unwrap();
+    assert!(bot1.try_handle_pairing(&json!({"from": {"id": 77, "is_bot": false}, "chat": {"id": 77, "type": "private"}, "text": format!("/start {}", ticket.code)})));
     assert_eq!(bot1.authorize(&json!({"from": {"id": 77, "is_bot": false}, "chat": {"id": 77, "type": "private"}})), Some(77));
-    *bot1.active_session.lock().unwrap() = "work".into();
-    bot1.shared.set_telegram_model_state(Some("fast@low".into()), None);
-    bot1.persist_state().unwrap();
+    bot1.set_active_session("work".into()).unwrap();
+    bot1.shared.tg_mutate(|_, next| { next.model_override = Some("fast@low".into()); Ok((true, ())) }).unwrap();
 
-    let bot2 = TelegramBot::new("T".into(), None, dir.to_path_buf(), shared.clone()).unwrap();
+    let bot2 = TelegramBot::new("1000:T".into(), None, shared.clone()).unwrap();
     assert_eq!(bot2.authorize(&json!({"from": {"id": 999, "is_bot": false}, "chat": {"id": 999, "type": "private"}})), None);
     assert_eq!(bot2.authorize(&json!({"from": {"id": 77, "is_bot": false}, "chat": {"id": 77, "type": "private"}})), Some(77));
-    assert_eq!(bot2.active_session.lock().unwrap().as_str(), "work");
+    assert_eq!(bot2.active_session(), "work");
     assert_eq!(bot2.shared.telegram_model_state().0.as_deref(), Some("fast@low"));
 
     // Corrupt telegram.json must fail closed instead of reverting to unpaired.
     fs::write(dir.join("telegram.json"), "{corrupt json").unwrap();
-    assert!(TelegramBot::new("T".into(), None, dir.to_path_buf(), shared).is_err());
+    assert!(TelegramBot::new("1000:T".into(), None, shared).is_err());
 }
 
 #[test]
@@ -175,11 +202,7 @@ fn telegram_inline_ask_callback_is_owner_gated_and_single_use() {
     shared.set_telegram_auth(format!("http://127.0.0.1:{tg_port}"), "T".into());
     shared.set_telegram_target("s-ask", 42, 1);
 
-    let bot = Arc::new(TelegramBot {
-        token: "T".into(), api_base: format!("http://127.0.0.1:{tg_port}"), state_dir: dir.to_path_buf(), providers_dir: dir.join("providers"),
-        shared: shared.clone(), owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s-ask".into()),
-        session_queues: Mutex::new(HashMap::new()),
-    });
+    let bot = Arc::new(make_paired_test_bot("T", format!("http://127.0.0.1:{tg_port}"), shared.clone(), 42, "s-ask"));
     let res = shared.start_ask("s-ask", "Publish release?".into(), vec!["Ship".into(), "Hold".into()], Some(60)).unwrap();
     assert_eq!(res["status"], "pending");
     assert_eq!(res["channel"], "telegram");
@@ -233,7 +256,7 @@ fn telegram_http_errors_strip_bot_token_url() {
         let _ = std::io::Write::write_all(&mut st, body);
     });
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1", "m"), AgentOptions::default(), "tok".into()));
-    let bot = TelegramBot { token: secret.into(), api_base: format!("http://127.0.0.1:{port}"), state_dir: dir.to_path_buf(), providers_dir: dir.join("providers"), shared, owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("s".into()), session_queues: Mutex::new(HashMap::new()) };
+    let bot = make_paired_test_bot(secret, format!("http://127.0.0.1:{port}"), shared, 42, "s");
     let att = Attachment { kind: "photo", id: "fid".into(), size: Some(10), filename: "x.jpg".into(), mime: "image/jpeg".into() };
     let e_dl = format!("{:#}", bot.prepare_prompt("s", Some(1), &json!({"text": "hi"}), Some(att)).unwrap_err());
     assert!(!e_dl.contains(secret) && e_dl.contains("Telegram file download failed"), "bad download error: {e_dl}");
@@ -282,11 +305,7 @@ fn telegram_model_command_switches_persists_and_syncs_shared_override() {
     let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(llm_url.clone(), "base-m1"), AgentOptions::default(), "tok".into()));
     shared.set_telegram_auth(tg_base.clone(), "T".into());
     shared.set_telegram_target("telegram", 42, 1);
-    let bot = TelegramBot {
-        token: "T".into(), api_base: tg_base.clone(), state_dir: dir.to_path_buf(), providers_dir: dir.join("providers"), shared: shared.clone(),
-        owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("telegram".into()),
-        session_queues: Mutex::new(HashMap::new()),
-    };
+    let bot = make_paired_test_bot("T", tg_base.clone(), shared.clone(), 42, "telegram");
     let last_sent = || sent.lock().unwrap().last().cloned().unwrap_or_default();
     let read_persisted = || -> Value { session::read_json(&dir.join("telegram.json")).unwrap() };
 
@@ -342,7 +361,7 @@ fn telegram_model_command_switches_persists_and_syncs_shared_override() {
     // 6. Restart restores persisted model_override into a fresh Shared instance.
     bot.handle_command(42, "/model yh-fast@low");
     let shared2 = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(llm_url, "base-m1"), AgentOptions::default(), "tok".into()));
-    let bot2 = TelegramBot::new("T".into(), None, dir.to_path_buf(), shared2.clone()).unwrap();
+    let bot2 = TelegramBot::new("T".into(), None, shared2.clone()).unwrap();
     assert_eq!(bot2.shared.telegram_model_state().0.as_deref(), Some("yh-fast@low"));
     shared2.set_telegram_auth(tg_base, "T".into());
     shared2.wake_session("telegram", Event::new(Origin::Internal, "t4", "ping", vec![]), "t4".into());
@@ -384,13 +403,11 @@ fn telegram_model_switches_cross_protocol_profiles_in_isolated_dir() {
     model::save_provider_profile(&pdir, "compat", &model::build_profile_env_lines("openai_compat", Some("alt-cmp-1"), Some("sk-cmp-secret"), Some("http://127.0.0.1:9999/v1"), None).unwrap()).unwrap();
 
     let tg_base = format!("http://127.0.0.1:{tg_port}");
-    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1/v1/chat/completions", "base-m1"), AgentOptions::default(), "tok".into()));
+    let mut sh = Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1/v1/chat/completions", "base-m1"), AgentOptions::default(), "tok".into());
+    sh.providers_dir = pdir;
+    let shared = Arc::new(sh);
     shared.set_telegram_auth(tg_base.clone(), "T".into());
-    let bot = TelegramBot {
-        token: "T".into(), api_base: tg_base, state_dir: dir.to_path_buf(), providers_dir: pdir, shared,
-        owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("telegram".into()),
-        session_queues: Mutex::new(HashMap::new()),
-    };
+    let bot = make_paired_test_bot("T", tg_base, shared, 42, "telegram");
     let last_sent = || sent.lock().unwrap().last().cloned().unwrap_or_default();
     let read_persisted = || -> Value { session::read_json(&dir.join("telegram.json")).unwrap() };
 
@@ -511,11 +528,7 @@ fn telegram_deleted_profile_guard_blocks_prompts_and_effort_until_switched() {
     let shared = Arc::new(shared);
     shared.set_telegram_auth(tg_base.clone(), "T".into());
 
-    let bot = TelegramBot {
-        token: "T".into(), api_base: tg_base.clone(), state_dir: dir.to_path_buf(), providers_dir: pdir.clone(), shared,
-        owner_id: Mutex::new(Some("42".into())), active_session: Mutex::new("telegram".into()),
-        session_queues: Mutex::new(HashMap::new()),
-    };
+    let bot = make_paired_test_bot("T", tg_base.clone(), shared, 42, "telegram");
     let last_sent = || sent.lock().unwrap().last().cloned().unwrap_or_default();
     let read_persisted = || -> Value { session::read_json(&dir.join("telegram.json")).unwrap() };
 
@@ -526,7 +539,7 @@ fn telegram_deleted_profile_guard_blocks_prompts_and_effort_until_switched() {
 
     let mut sh2 = Shared::new(dir.to_path_buf(), mock_provider(llm_url, "base-m1"), AgentOptions::default(), "tok".into());
     sh2.providers_dir = pdir.clone();
-    let bot2 = TelegramBot::new("T".into(), None, dir.to_path_buf(), Arc::new(sh2)).unwrap();
+    let bot2 = TelegramBot::new("T".into(), None, Arc::new(sh2)).unwrap();
     assert_eq!(bot2.shared.telegram_model_state().1.as_deref(), Some("alt"));
 
     // Externally delete `alt.env`: `/model @high` blocked, `/model` reports removed, and `handle_prompt` refuses with ZERO LLM calls.
@@ -551,4 +564,101 @@ fn telegram_deleted_profile_guard_blocks_prompts_and_effort_until_switched() {
     bot.handle_prompt("telegram", 42, &json!({"message_id": 11, "chat": {"id": 42}, "text": "hello base"}));
     assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
     assert_eq!(last_sent(), "BASE_OK");
+}
+
+#[test]
+fn telegram_pairing_redeems_once_ignores_wrong_codes_and_clears_stale_targets_on_disconnect() {
+    let dir = TempDir::new("yh-tg-pair-e2e");
+    fs::create_dir_all(&dir).unwrap();
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1", "m"), AgentOptions::default(), "tok".into()));
+    let _bot_initial = Arc::new(TelegramBot::new("4444:secret".into(), None, shared.clone()).unwrap());
+
+    // Begin pairing via controller; reconfigure on same bot_id MUST preserve live ticket.
+    let ticket = shared.tg.lock().unwrap().begin_pair(Instant::now()).unwrap();
+    let bot = Arc::new(TelegramBot::new("4444:secret".into(), None, shared.clone()).unwrap());
+    assert!(shared.tg.lock().unwrap().pending.is_some(), "same-bot reconfigure must preserve pending ticket");
+
+    // Stranger wrong code is silently dropped and does NOT burn the pending code.
+    let wrong = json!({"from": {"id": 999, "is_bot": false}, "chat": {"id": 999, "type": "private"}, "text": "/start 0000000000"});
+    assert!(bot.try_handle_pairing(&wrong));
+    assert_eq!(bot.authorize(&wrong), None);
+
+    // Owner redeems with valid code -> persisted to telegram.json, authorized, and replay ignored.
+    let good = json!({"from": {"id": 42, "is_bot": false}, "chat": {"id": 42, "type": "private"}, "text": format!("/start {}", ticket.code)});
+    assert!(bot.try_handle_pairing(&good));
+    assert_eq!(bot.authorize(&good), Some(42));
+    assert_eq!(shared.resolve_telegram_chat("telegram").map(|(_, _, c)| c), Some(42));
+
+    // Replay by another user fails.
+    let replay = json!({"from": {"id": 777, "is_bot": false}, "chat": {"id": 777, "type": "private"}, "text": format!("/start {}", ticket.code)});
+    assert!(!bot.try_handle_pairing(&replay));
+    assert_eq!(bot.authorize(&replay), None);
+
+    // Disconnect revokes owner AND clears outbound targets (Outbound Ownership Invariant) without deadlock.
+    let disc = daemon::dispatch(Request::TelegramDisconnect, &shared).unwrap();
+    assert_eq!(disc["disconnected"], true);
+    assert!(shared.resolve_telegram_chat("telegram").is_none());
+    assert_eq!(bot.authorize(&good), None);
+
+    // C2 + Generation fencing: switching bot bumps gen -> old `bot` is stale and cannot resurrect owner or persist!
+    let bot_new = Arc::new(TelegramBot::new("5555:newtok".into(), None, shared.clone()).unwrap());
+    assert!(bot.is_stale() && !bot_new.is_stale());
+    let reloaded: TelegramState = session::read_json(&dir.join("telegram.json")).unwrap();
+    assert_eq!(reloaded.owner, None);
+}
+
+#[test]
+fn telegram_strict_use_and_queued_messages_revoked_on_disconnect() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = TempDir::new("yh-tg-strict-revoke");
+    fs::create_dir_all(&dir).unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h2 = hits.clone();
+    let (entered, release) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let (ef, rf) = (entered.clone(), release.clone());
+    let llm_url = spawn_mock_http(move |_, _| {
+        let n = h2.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            ef.store(true, Ordering::SeqCst);
+            while !rf.load(Ordering::SeqCst) { thread::sleep(Duration::from_millis(10)); }
+        }
+        (200, json!({"choices":[{"message":{"role":"assistant","content":"OK"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}}))
+    });
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(llm_url, "m"), AgentOptions::default(), "tok".into()));
+    let bot = Arc::new(make_paired_test_bot("T", "http://127.0.0.1:1".into(), shared.clone(), 42, "telegram"));
+
+    // P1: /use nonexistent must NOT create session dir or switch active_session.
+    bot.dispatch_incoming(json!({"from": {"id": 42, "is_bot": false}, "chat": {"id": 42, "type": "private"}, "text": "/use nonexistent"}));
+    assert_eq!(bot.active_session(), "telegram");
+    assert!(!dir.join("sessions/nonexistent").exists());
+
+    // P0-5: /reset captures active_session synchronously so an immediate /use sess-b resets sess-a, NOT sess-b!
+    let pa = SessionPaths::from_root(&dir, "sess-a"); pa.ensure_dirs().unwrap();
+    pa.save_history(&[json!({"role": "user", "content": "reset-a"})]).unwrap();
+    let pb = SessionPaths::from_root(&dir, "sess-b"); pb.ensure_dirs().unwrap();
+    pb.save_history(&[json!({"role": "user", "content": "keep-b"})]).unwrap();
+    bot.set_active_session("sess-a".into()).unwrap();
+    let lk_a = shared.session_lock("sess-a");
+    let guard_a = lk_a.lock().unwrap();
+    bot.dispatch_incoming(json!({"from": {"id": 42, "is_bot": false}, "chat": {"id": 42, "type": "private"}, "text": "/reset"}));
+    bot.dispatch_incoming(json!({"from": {"id": 42, "is_bot": false}, "chat": {"id": 42, "type": "private"}, "text": "/use sess-b"}));
+    assert_eq!(bot.active_session(), "sess-b");
+    thread::sleep(Duration::from_millis(50));
+    drop(guard_a);
+    let dl = Instant::now() + Duration::from_secs(2);
+    while !pa.load_history().unwrap().is_empty() && Instant::now() < dl { thread::sleep(Duration::from_millis(15)); }
+    assert!(pa.load_history().unwrap().is_empty(), "sess-a should be reset");
+    assert_eq!(pb.load_history().unwrap().len(), 1, "sess-b must NOT be wiped by earlier /reset");
+    bot.set_active_session("telegram".into()).unwrap();
+
+    // P0-8: Message #1 blocks inside LLM while message #2 is queued; TelegramDisconnect revokes owner so #2 NEVER runs!
+    bot.dispatch_incoming(json!({"message_id": 1, "from": {"id": 42, "is_bot": false}, "chat": {"id": 42, "type": "private"}, "text": "first"}));
+    for _ in 0..100 { if entered.load(Ordering::SeqCst) { break; } thread::sleep(Duration::from_millis(10)); }
+    assert!(entered.load(Ordering::SeqCst));
+    bot.enqueue_session_msg("telegram", 42, json!({"message_id": 2, "from": {"id": 42, "is_bot": false}, "chat": {"id": 42, "type": "private"}, "text": "second after unpair"}));
+    daemon::dispatch(Request::TelegramDisconnect, &shared).unwrap();
+    release.store(true, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "queued message must NOT execute after TelegramDisconnect");
 }
