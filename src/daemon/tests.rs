@@ -292,7 +292,12 @@ fn notify_delivers_text_and_files_and_errors_without_telegram() {
         }
         let _ = r.read_exact(&mut vec![0u8; cl]);
         if let Some(m) = first.split_whitespace().nth(1).and_then(|u| u.rsplit('/').next()) { c2.lock().unwrap().push(m.to_owned()); }
-        let _ = st.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"ok\":true,\"result\":{\"id\":1}}  ");
+        let body = if first.contains("/sendMediaGroup") {
+            r#"{"ok":true,"result":[{"message_id":10},{"message_id":11}]}"#
+        } else {
+            r#"{"ok":true,"result":{"message_id":12}}"#
+        };
+        let _ = st.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
     });
     shared.set_telegram_auth(format!("http://127.0.0.1:{port}"), "T".into());
     shared.set_telegram_target("telegram", 42, 1);

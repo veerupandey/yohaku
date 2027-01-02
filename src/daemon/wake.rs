@@ -36,16 +36,23 @@ fn quarantine_events(ack_items: &[(PathBuf, String)]) {
 }
 
 impl Shared {
-    pub fn deliver_proactive_result(&self, session: &str, tg: Option<(String, String, i64)>, res: Result<Value>, err_label: &str) {
-        let target = tg.or_else(|| self.resolve_telegram_chat(session));
+    pub fn deliver_proactive_result(&self, session: &str, tg: Option<telegram::TelegramSendCtx>, res: Result<Value>, err_label: &str) {
+        let target = tg.or_else(|| self.resolve_telegram_send_ctx(session));
         match res {
-            Ok(res) => if let Some((b, t, c)) = target { let _ = telegram::deliver_proactive(&b, &t, c, res["reply"].as_str().unwrap_or("").trim(), &session::str_array(&res["files"])); }
-            Err(err) => { eprintln!("{err_label} failed: {err:#}"); if let Some((b, t, c)) = target { let _ = telegram::send_proactive_text(&b, &t, c, &format!("{err_label} error: {err:#}")); } }
+            Ok(res) => if let Some(ctx) = target {
+                let _ = telegram::deliver_proactive_tracked(&ctx.api_base, &ctx.token, ctx.chat_id, res["reply"].as_str().unwrap_or("").trim(), &session::str_array(&res["files"]), &mut |ids| self.record_telegram_messages(&ctx, session, ids));
+            }
+            Err(err) => {
+                eprintln!("{err_label} failed: {err:#}");
+                if let Some(ctx) = target {
+                    let _ = telegram::send_proactive_text_tracked(&ctx.api_base, &ctx.token, ctx.chat_id, &format!("{err_label} error: {err:#}"), &mut |ids| self.record_telegram_messages(&ctx, session, ids));
+                }
+            }
         }
     }
 
     fn dispatch_proactive_say(self: &Arc<Self>, sid: &str, text: String, workspace: Option<String>, ack_items: Vec<(PathBuf, String)>, err_label: &str) -> bool {
-        let tg = self.resolve_telegram_chat(sid);
+        let tg = self.resolve_telegram_send_ctx(sid);
         let (model, prof) = if self.is_telegram_session(sid) { self.telegram_model_state() } else { (None, None) };
         if let Some(p) = crate::setup::missing_profile(&self.providers_dir, prof.as_deref()) {
             self.deliver_proactive_result(sid, tg, Err(anyhow::anyhow!("Profile '{p}' was removed. Use /model default or /model <profile> to switch.")), err_label);
@@ -60,7 +67,7 @@ impl Shared {
                 return true;
             }
         }
-        let _typing = tg.as_ref().map(|(base, tok, cid)| telegram::start_typing(base, tok, *cid));
+        let _typing = tg.as_ref().map(|c| telegram::start_typing(&c.api_base, &c.token, c.chat_id));
         let res = run_say_with_acks(self, SayArgs { req: SayRequest { session: sid.to_owned(), text, model, workspace, ..SayRequest::default() }, ack_items, ..SayArgs::default() });
         drop(_typing);
         let ok = res.as_ref().is_ok_and(|v| v["cancelled"].as_bool() != Some(true));
@@ -177,7 +184,9 @@ impl Shared {
         };
         let (sh, src) = (self.clone(), format!("handoff-{mode}"));
         Some(Arc::new(move |_| {
-            if let Some((base, tok, cid)) = sh.resolve_telegram_chat(&sid) { let _ = telegram::send_proactive_text(&base, &tok, cid, ack); }
+            if let Some(ctx) = sh.resolve_telegram_send_ctx(&sid) {
+                let _ = telegram::send_proactive_text_tracked(&ctx.api_base, &ctx.token, ctx.chat_id, ack, &mut |ids| sh.record_telegram_messages(&ctx, &sid, ids));
+            }
             sh.wake_session(&sid, Event::new(Origin::Internal, src.clone(), text.clone(), Vec::new()), format!("Handoff resume ({sid})"));
         }))
     }
@@ -189,11 +198,12 @@ impl Shared {
     pub(crate) fn start_ask(self: &Arc<Self>, session: &str, question: String, options: Vec<String>, ttl: Option<u64>) -> Result<Value> {
         anyhow::ensure!(!question.trim().is_empty() && !options.is_empty(), "ask requires a question and at least one option");
         let (sid, ttl_s, ask_id) = (session::sanitize_session_id(session), ttl.unwrap_or(300).clamp(30, 1800), format!("q-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
-        if let Some((base, tok, cid)) = self.resolve_telegram_chat(&sid) {
-            let msg_id = telegram::send_inline_keyboard(&base, &tok, cid, &question, &ask_id, &options)?;
+        if let Some(ctx) = self.resolve_telegram_send_ctx(&sid) {
+            let msg_id = telegram::send_inline_keyboard(&ctx.api_base, &ctx.token, ctx.chat_id, &question, &ask_id, &options)?;
+            if msg_id > 0 { self.record_telegram_messages(&ctx, &sid, &[msg_id]); }
             let mut map = self.pending_asks.lock().unwrap();
             map.retain(|_, v| v.expires_at > Instant::now());
-            map.insert(ask_id.clone(), PendingAsk { session: sid, question, options, expires_at: Instant::now() + Duration::from_secs(ttl_s), chat_id: cid, message_id: msg_id });
+            map.insert(ask_id.clone(), PendingAsk { session: sid, question, options, expires_at: Instant::now() + Duration::from_secs(ttl_s), chat_id: ctx.chat_id, message_id: msg_id });
             return Ok(json!({"id": ask_id, "status": "pending", "channel": "telegram", "expires_in_s": ttl_s}));
         }
         let (sh, sid2, q2, id2) = (self.clone(), sid.clone(), question.clone(), ask_id.clone());

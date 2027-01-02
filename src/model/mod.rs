@@ -147,7 +147,7 @@ pub struct ToolCall {
     #[serde(skip)] pub parse_error: Option<String>,
 }
 #[derive(Debug, Clone, Default)]
-pub struct Usage { pub input_tokens: u64, pub cache_creation_tokens: u64, pub cached_tokens: u64, pub cache_reported: bool, pub output_tokens: u64, pub duration_ms: u64 }
+pub struct Usage { pub input_tokens: u64, pub cache_creation_tokens: u64, pub cached_tokens: u64, pub cache_reported: bool, pub output_tokens: u64, pub duration_ms: u64, pub context_tokens: Option<u64> }
 #[derive(Debug, Clone)]
 pub struct ModelReply { pub text: String, pub tool_calls: Vec<ToolCall>, pub reasoning: Vec<Value>, pub usage: Usage, pub truncated: bool, pub incomplete: bool }
 pub struct ModelClient {
@@ -448,7 +448,7 @@ impl ModelClient {
         let cached = details_cached.filter(|&n| n > 0).or(hit_cached).or(details_cached).unwrap_or(0);
         Ok(ModelReply {
             text: msg["content"].as_str().unwrap_or("").into(), tool_calls: calls, reasoning,
-            usage: Usage { input_tokens: p["usage"]["prompt_tokens"].as_u64().unwrap_or(0), cache_creation_tokens: 0, cached_tokens: cached, cache_reported, output_tokens: p["usage"]["completion_tokens"].as_u64().unwrap_or(0), duration_ms: 0 },
+            usage: Usage { input_tokens: p["usage"]["prompt_tokens"].as_u64().unwrap_or(0), cache_creation_tokens: 0, cached_tokens: cached, cache_reported, output_tokens: p["usage"]["completion_tokens"].as_u64().unwrap_or(0), duration_ms: 0, context_tokens: None },
             truncated, incomplete,
         })
     }
@@ -519,6 +519,7 @@ impl ModelClient {
                 cache_reported: cached_opt.is_some(),
                 output_tokens: p["usage"]["output_tokens"].as_u64().unwrap_or(0),
                 duration_ms: 0,
+                context_tokens: None,
             },
             truncated, incomplete,
         })
@@ -591,7 +592,7 @@ impl ModelClient {
                 input_tokens: input.saturating_add(cache_create).saturating_add(cached),
                 cache_creation_tokens: cache_create, cached_tokens: cached,
                 cache_reported: cache_read_opt.is_some() || p["usage"]["cache_creation_input_tokens"].as_u64().is_some(),
-                output_tokens: p["usage"]["output_tokens"].as_u64().unwrap_or(0), duration_ms: 0,
+                output_tokens: p["usage"]["output_tokens"].as_u64().unwrap_or(0), duration_ms: 0, context_tokens: None,
             },
             truncated, incomplete,
         })

@@ -121,11 +121,12 @@ fn advance_job(state_dir: &Path, job_id: &str, expected_run: u64, expected_gen: 
     })
 }
 
-pub fn run_when_probe(state_dir: &Path, job: &Job) -> ProbeOutcome {
+pub fn run_when_probe(state_dir: &Path, job: &Job, chrome_cdp: Option<&str>, chrome_data_dir: Option<&Path>) -> ProbeOutcome {
     let Some(cmd) = job.when.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { return ProbeOutcome::Fire(String::new()); };
     let paths = SessionPaths::from_root_with_workspace(state_dir, &job.session, job.workspace.as_ref().map(std::path::PathBuf::from));
     if let Err(err) = paths.ensure_dirs() { return ProbeOutcome::Failed(format!("prepare workspace: {err:#}")); }
-    match bash::run(&paths, None, cmd, 30, &Arc::new(AtomicBool::new(false))) {
+    let chrome = crate::chrome_cdp::discover(Some(state_dir), chrome_cdp, chrome_data_dir);
+    match bash::run(&paths, chrome.as_ref(), cmd, 30, &Arc::new(AtomicBool::new(false))) {
         Ok(res) if res.timed_out => ProbeOutcome::Failed("probe timed out (30s)".into()),
         Ok(res) if res.exit_code == 0 => ProbeOutcome::Fire(res.output.trim().to_owned()),
         Ok(res) if res.exit_code == 1 => ProbeOutcome::Silent,
@@ -168,7 +169,7 @@ pub fn run_ticker(state_dir: &Path, shared: &Arc<Shared>) {
                 impl Drop for Guard { fn drop(&mut self) { self.0.lock().unwrap().remove(&self.1); } }
                 let (_guard, expected, expected_gen) = (Guard(infl, job.id.clone()), job.next_run_unix_s, job.generation);
                 let advance = |retry| if let Err(e) = advance_job(&st, &job.id, expected, expected_gen, now_ms() / 1000, retry) { eprintln!("schedule `{}` advance failed: {e:#}", job.id); };
-                match run_when_probe(&st, &job) {
+                match run_when_probe(&st, &job, sh.options.chrome_cdp.as_deref(), sh.options.chrome_data_dir.as_deref()) {
                     ProbeOutcome::Silent => advance(None),
                     ProbeOutcome::Failed(reason) => { eprintln!("schedule `{}` probe failed: {reason}", job.id); advance(Some(60)); }
                     ProbeOutcome::Fire(probe_out) => {
@@ -234,8 +235,18 @@ mod tests {
         } else {
             ("echo new-mail; exit 0", "exit 1", "exit 2")
         };
-        assert_eq!(run_when_probe(&dir, &mk(ok_cmd)), ProbeOutcome::Fire("new-mail".into()));
-        assert_eq!(run_when_probe(&dir, &mk(silent_cmd)), ProbeOutcome::Silent);
-        assert!(matches!(run_when_probe(&dir, &mk(fail_cmd)), ProbeOutcome::Failed(_)));
+        assert_eq!(run_when_probe(&dir, &mk(ok_cmd), None, None), ProbeOutcome::Fire("new-mail".into()));
+        assert_eq!(run_when_probe(&dir, &mk(silent_cmd), None, None), ProbeOutcome::Silent);
+        assert!(matches!(run_when_probe(&dir, &mk(fail_cmd), None, None), ProbeOutcome::Failed(_)));
+
+        let cdp_cmd = if cfg!(windows) {
+            "Write-Output \"$env:YOHAKU_CHROME_CDP_URL|$env:YOHAKU_CHROME_HTTP_URL\"; exit 0"
+        } else {
+            "printf '%s|%s' \"$YOHAKU_CHROME_CDP_URL\" \"$YOHAKU_CHROME_HTTP_URL\""
+        };
+        assert_eq!(
+            run_when_probe(&dir, &mk(cdp_cmd), Some("ws://127.0.0.1:9222/devtools/browser/test"), None),
+            ProbeOutcome::Fire("ws://127.0.0.1:9222/devtools/browser/test|http://127.0.0.1:9222".into())
+        );
     }
 }

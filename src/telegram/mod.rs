@@ -4,12 +4,16 @@ pub mod pairing;
 mod tests;
 
 pub use api::{
-    answer_callback_query, deliver_proactive, edit_message_text, get_webhook_info,
-    markdown_to_telegram_html, png_has_transparency, send_inline_keyboard, send_proactive_text,
-    send_reaction, set_my_commands, start_typing, telegram_api_base, verify_telegram_token_at,
-    BotIdentity, VerifyError,
+    answer_callback_query, deliver_proactive, deliver_proactive_tracked, edit_message_text,
+    get_webhook_info, is_silent_reply, markdown_to_telegram_html, png_has_transparency,
+    send_inline_keyboard, send_proactive_text, send_proactive_text_tracked, send_reaction,
+    set_my_commands, start_typing, telegram_api_base, verify_telegram_token_at, BotIdentity,
+    VerifyError,
 };
-pub use pairing::{PairTicket, TelegramOwner, TelegramPhase, TelegramRuntime, TelegramState, TelegramStatusView};
+pub use pairing::{
+    PairTicket, TelegramOwner, TelegramPhase, TelegramRuntime, TelegramSendCtx, TelegramState,
+    TelegramStatusView,
+};
 
 use crate::{
     chrome_cdp, commands::{self, Cmd, ParsedInput, Surface}, config, control::acquire_flock,
@@ -18,7 +22,7 @@ use crate::{
     setup,
 };
 use anyhow::{bail, Result};
-use api::{send_files_api, send_text_api, tg_json_api, tg_json_api_raw};
+use api::{send_files_api_tracked, send_text_api, send_text_api_tracked, tg_json_api, tg_json_api_raw};
 use pairing::{bot_id_from_token, bot_poll_lock_path, load_and_reconcile, save_state, RedeemOutcome};
 use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, fs, io::Read, path::PathBuf, sync::{mpsc, Arc, Mutex}, thread, time::{Duration, Instant}};
@@ -68,8 +72,29 @@ impl TelegramBot {
         self.shared.tg_mutate(|_, next| { next.active_session = name; Ok((true, ())) })
     }
     fn shutdown_workers(&self) { self.session_queues.lock().unwrap().clear(); }
+    fn send_ctx(&self, chat_id: i64, epoch: u64) -> TelegramSendCtx {
+        TelegramSendCtx { api_base: self.api_base.clone(), token: self.token.clone(), chat_id, gen: self.gen, epoch }
+    }
     fn send_text(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> { send_text_api(&self.api_base, &self.token, chat_id, text, reply_to) }
+    fn send_text_tracked(&self, chat_id: i64, epoch: u64, session: &str, text: &str, reply_to: Option<i64>) -> Result<()> {
+        let ctx = self.send_ctx(chat_id, epoch);
+        send_text_api_tracked(&self.api_base, &self.token, chat_id, text, reply_to, &mut |ids| self.shared.record_telegram_messages(&ctx, session, ids))
+    }
+    fn send_files_tracked(&self, chat_id: i64, epoch: u64, session: &str, files: &[String], reply_to: Option<i64>) -> Result<()> {
+        let ctx = self.send_ctx(chat_id, epoch);
+        send_files_api_tracked(&self.api_base, &self.token, chat_id, files, reply_to, &mut |ids| self.shared.record_telegram_messages(&ctx, session, ids))
+    }
 
+    fn session_exists(&self, sid: &str) -> bool { self.shared.state_dir.join("sessions").join(sanitize_session_id(sid)).is_dir() }
+
+    fn mapped_reply_session(&self, msg: &Value, chat_id: i64, epoch: u64) -> Option<String> {
+        let reply_mid = msg["reply_to_message"]["message_id"].as_i64().filter(|&id| id > 0)?;
+        let tg = self.shared.tg.lock().unwrap();
+        if tg.gen != self.gen || tg.state.epoch != epoch || tg.state.owner.is_none_or(|o| o.chat_id != chat_id) { return None; }
+        tg.state.session_for_message(reply_mid).map(str::to_owned)
+    }
+
+    #[cfg(test)]
     fn authorize(&self, msg: &Value) -> Option<i64> { self.authorize_with_epoch(msg).map(|(c, _)| c) }
     fn authorize_with_epoch(&self, msg: &Value) -> Option<(i64, u64)> {
         let (priv_chat, is_bot, uid, cid) = extract_private_sender(msg)?;
@@ -94,6 +119,7 @@ impl TelegramBot {
             if tg.pending.is_none() || tg.gen != self.gen { return Ok(None); }
             match tg.try_redeem(priv_chat, is_bot, from_id, chat_id, payload, Instant::now()) {
                 RedeemOutcome::Matched { next_state } => {
+                    let next_state = *next_state;
                     let ep = next_state.epoch;
                     save_state(&self.shared.state_dir, &next_state)?;
                     tg.state = next_state;
@@ -142,13 +168,13 @@ impl TelegramBot {
         });
     }
 
-    fn switch_session_async(self: &Arc<Self>, chat_id: i64, name: String, verb: &'static str, create_dirs: bool) {
+    fn switch_session_async(self: &Arc<Self>, chat_id: i64, epoch: u64, name: String, verb: &'static str, create_dirs: bool) {
         let res = self.set_active_session(name.clone());
         let bot = self.clone();
         thread::spawn(move || match res {
             Ok(()) => {
                 if create_dirs { let _ = SessionPaths::from_root(&bot.shared.state_dir, &name).ensure_dirs(); }
-                let _ = bot.send_text(chat_id, &format!("{verb} session: `{name}`"), None);
+                let _ = bot.send_text_tracked(chat_id, epoch, &name, &format!("{verb} session: `{name}`"), None);
             }
             Err(e) => { let _ = bot.send_text(chat_id, &format!("Session error: {e:#}"), None); }
         });
@@ -168,7 +194,7 @@ impl TelegramBot {
                 ParsedInput::ForeignBot | ParsedInput::Empty => return,
                 ParsedInput::Command { id: Cmd::New, args } => {
                     let name = if args.is_empty() { format!("tg-{}", now_ms()) } else { sanitize_session_id(args) };
-                    self.switch_session_async(chat_id, name, "Started", true);
+                    self.switch_session_async(chat_id, epoch, name, "Started", true);
                     return;
                 }
                 ParsedInput::Command { id: Cmd::Use, args } => {
@@ -178,12 +204,25 @@ impl TelegramBot {
                         thread::spawn(move || { let _ = bot.send_text(chat_id, &format!("No session `{raw_a}`. Use `/new {raw_a}` to create it."), None); });
                         return;
                     }
-                    self.switch_session_async(chat_id, clean, "Switched to", false);
+                    self.switch_session_async(chat_id, epoch, clean, "Switched to", false);
                     return;
                 }
                 ParsedInput::Command { id, args } => {
-                    let (active, a, b) = (self.active_session(), args.to_owned(), self.clone());
-                    thread::spawn(move || if b.is_live_epoch(epoch) { b.handle_command_id(chat_id, active, id, &a); });
+                    let mapped_reply = match id {
+                        Cmd::Reset | Cmd::Meter | Cmd::Memory => self.mapped_reply_session(&msg, chat_id, epoch),
+                        Cmd::Stop | Cmd::Consolidate if args.trim().is_empty() => self.mapped_reply_session(&msg, chat_id, epoch),
+                        _ => None,
+                    };
+                    if let (Cmd::Reset, Some(ref s)) = (id, &mapped_reply) {
+                        if !self.session_exists(s) {
+                            let (bot, missing) = (self.clone(), s.clone());
+                            thread::spawn(move || { let _ = bot.send_text(chat_id, &format!("No session `{missing}`."), None); });
+                            return;
+                        }
+                    }
+                    let target = mapped_reply.filter(|s| self.session_exists(s)).unwrap_or_else(|| self.active_session());
+                    let (a, b) = (args.to_owned(), self.clone());
+                    thread::spawn(move || if b.is_live_epoch(epoch) { b.handle_command_id(chat_id, epoch, target, id, &a); });
                     return;
                 }
                 ParsedInput::Usage(s) => { let (u, b) = (s.usage, self.clone()); thread::spawn(move || { let _ = b.send_text(chat_id, &format!("Usage: `{u}`"), None); }); return; }
@@ -196,7 +235,47 @@ impl TelegramBot {
     }
 
     fn dispatch_text_turn(self: &Arc<Self>, chat_id: i64, epoch: u64, msg: Value) {
-        let sess = self.active_session();
+        let reply_mid = msg["reply_to_message"]["message_id"].as_i64().filter(|&id| id > 0);
+        let in_mid = msg["message_id"].as_i64().filter(|&id| id > 0);
+        let routed = self.shared.tg_mutate(|tg, next| {
+            if tg.gen != self.gen || tg.state.epoch != epoch || next.owner.is_none_or(|o| o.chat_id != chat_id) {
+                return Ok((false, None));
+            }
+            let prev = next.active_session.clone();
+            let mut dirty = false;
+            let mut switched = false;
+            let sess = if let Some(rmid) = reply_mid {
+                if let Some(mapped) = next.session_for_message(rmid).map(str::to_owned) {
+                    if self.session_exists(&mapped) {
+                        if sanitize_session_id(&prev) != sanitize_session_id(&mapped) {
+                            next.active_session = mapped.clone();
+                            dirty = true;
+                            switched = true;
+                        }
+                        mapped
+                    } else {
+                        dirty |= next.forget_message(rmid);
+                        prev.clone()
+                    }
+                } else { prev.clone() }
+            } else { prev.clone() };
+            if let Some(mid) = in_mid { dirty |= next.remember_messages(&[mid], &sess); }
+            Ok((dirty, Some((sess, prev, switched))))
+        });
+        let (sess, prev, switched) = match routed {
+            Ok(Some(v)) => v,
+            Ok(None) => return,
+            Err(e) => {
+                let (bot, err_s) = (self.clone(), format!("{e:#}"));
+                thread::spawn(move || { let _ = bot.send_text(chat_id, &format!("Session routing error: {err_s}"), in_mid); });
+                return;
+            }
+        };
+        if switched {
+            self.shared.log_event(&sess, &format!("telegram reply switched session {prev} -> {sess}"));
+            let (bot, s_notice) = (self.clone(), sess.clone());
+            thread::spawn(move || { let _ = bot.send_text_tracked(chat_id, epoch, &s_notice, &format!("Switched to session: `{s_notice}`"), None); });
+        }
         if self.shared.is_steerable(&sess) {
             let bot = self.clone();
             thread::spawn(move || if bot.is_live_epoch(epoch) { bot.handle_steer_or_enqueue(&sess, chat_id, epoch, msg); });
@@ -217,8 +296,8 @@ impl TelegramBot {
                 let Some(bot) = weak.upgrade() else { break; };
                 if bot.is_stale() { break; }
                 match item {
-                    QueuedTurn::Raw(m) => if let Some(cid) = bot.authorize(&m) { bot.handle_prompt_with(&sess, cid, &m, None); },
-                    QueuedTurn::Prepared { msg, prompt, images } => if let Some(cid) = bot.authorize(&msg) { bot.handle_prompt_with(&sess, cid, &msg, Some((prompt, images))); },
+                    QueuedTurn::Raw(m) => if let Some((cid, ep)) = bot.authorize_with_epoch(&m) { bot.handle_prompt_with(&sess, cid, ep, &m, None); },
+                    QueuedTurn::Prepared { msg, prompt, images } => if let Some((cid, ep)) = bot.authorize_with_epoch(&msg) { bot.handle_prompt_with(&sess, cid, ep, &msg, Some((prompt, images))); },
                 }
             });
             tx
@@ -265,9 +344,12 @@ impl TelegramBot {
     }
 
     #[cfg(test)]
-    fn handle_prompt(&self, session: &str, chat_id: i64, msg: &Value) { self.handle_prompt_with(session, chat_id, msg, None); }
+    fn handle_prompt(&self, session: &str, chat_id: i64, msg: &Value) {
+        let ep = self.shared.tg.lock().unwrap().state.epoch;
+        self.handle_prompt_with(session, chat_id, ep, msg, None);
+    }
 
-    fn handle_prompt_with(&self, session: &str, chat_id: i64, msg: &Value, prebuilt: Option<(String, Vec<String>)>) {
+    fn handle_prompt_with(&self, session: &str, chat_id: i64, epoch: u64, msg: &Value, prebuilt: Option<(String, Vec<String>)>) {
         let (msg_id, att) = (msg["message_id"].as_i64(), if prebuilt.is_none() { extract_attachment(msg) } else { None });
         if let Some(mid) = msg_id { self.shared.set_telegram_target(session, chat_id, mid); }
         let _typing = start_typing(&self.api_base, &self.token, chat_id);
@@ -276,28 +358,35 @@ impl TelegramBot {
             if prompt.is_empty() { return Ok(()); }
             let (model, prof) = self.shared.telegram_model_state();
             if let Some(p) = setup::missing_profile(&self.shared.providers_dir, prof.as_deref()) {
-                let _ = self.send_text(chat_id, &format!("Profile '{p}' was removed. Use /model default or /model <profile> to switch."), msg_id);
+                let _ = self.send_text_tracked(chat_id, epoch, session, &format!("Profile '{p}' was removed. Use /model default or /model <profile> to switch."), msg_id);
                 return Ok(());
             }
             let out = daemon::dispatch(Request::Say(SayRequest { session: session.to_owned(), text: prompt, images, model, ..SayRequest::default() }), &self.shared)?;
-            if let Some(r) = out["reply"].as_str().filter(|s| !s.trim().is_empty()) { let _ = self.send_text(chat_id, r, msg_id); }
+            if let Some(r) = out["reply"].as_str().filter(|s| !s.trim().is_empty()) { let _ = self.send_text_tracked(chat_id, epoch, session, r, msg_id); }
             let files = str_array(&out["files"]);
-            if !files.is_empty() { send_files_api(&self.api_base, &self.token, chat_id, &files, msg_id)?; }
+            if !files.is_empty() { self.send_files_tracked(chat_id, epoch, session, &files, msg_id)?; }
             Ok(())
         })();
         drop(_typing);
-        if let Err(e) = res { let _ = self.send_text(chat_id, &format!("Error: {e:#}"), msg_id); }
+        if let Err(e) = res { let _ = self.send_text_tracked(chat_id, epoch, session, &format!("Error: {e:#}"), msg_id); }
     }
 
     #[cfg(test)]
     fn handle_command(&self, chat_id: i64, raw: &str) {
         if let ParsedInput::Command { id, args } = commands::classify(raw, Surface::Telegram { bot_username: self.bot_username.as_deref() }) {
-            self.handle_command_id(chat_id, self.active_session(), id, args);
+            let ep = self.shared.tg.lock().unwrap().state.epoch;
+            self.handle_command_id(chat_id, ep, self.active_session(), id, args);
         }
     }
 
-    fn handle_command_id(&self, chat_id: i64, active: String, cmd: Cmd, arg: &str) {
+    fn handle_command_id(&self, chat_id: i64, epoch: u64, active: String, cmd: Cmd, arg: &str) {
         let bullet = |list: Vec<String>| list.iter().map(|s| format!("- `{s}`")).collect::<Vec<_>>().join("\n");
+        let track_session: Option<String> = match cmd {
+            Cmd::Reset | Cmd::Meter | Cmd::Memory => Some(active.clone()),
+            Cmd::Stop if !arg.eq_ignore_ascii_case("all") => Some(if arg.is_empty() { active.clone() } else { arg.to_owned() }),
+            Cmd::Consolidate if !arg.eq_ignore_ascii_case("all") => Some(if arg.is_empty() { active.clone() } else { arg.to_owned() }),
+            _ => None,
+        };
         let reply = match cmd {
             Cmd::Start | Cmd::Help => format!("Connected to Yohaku (session: `{active}`).\n\nCommands:\n{}", commands::help(Surface::Telegram { bot_username: self.bot_username.as_deref() })),
             Cmd::Model => {
@@ -371,7 +460,10 @@ impl TelegramBot {
             Cmd::Cdp => chrome_cdp::discover(Some(&self.shared.state_dir), self.shared.options.chrome_cdp.as_deref(), self.shared.options.chrome_data_dir.as_deref()).map_or_else(|| "No signed-in Chrome CDP detected. Run `yohaku browser`.".into(), |e| format!("Chrome CDP connected:\n`{}`", e.ws_url)),
             _ => return,
         };
-        let _ = self.send_text(chat_id, &reply, None);
+        match track_session {
+            Some(ref sess) => { let _ = self.send_text_tracked(chat_id, epoch, sess, &reply, None); }
+            None => { let _ = self.send_text(chat_id, &reply, None); }
+        }
     }
 }
 

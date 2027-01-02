@@ -161,6 +161,20 @@ impl Shared {
     pub fn telegram_model_state(&self) -> (Option<String>, Option<String>) { let tg = self.tg.lock().unwrap(); (tg.state.model_override.clone(), tg.state.model_profile.clone()) }
     pub fn set_telegram_target(&self, session: &str, chat_id: i64, message_id: i64) { self.tg.lock().unwrap().targets.insert(session::sanitize_session_id(session), (chat_id, message_id)); }
     pub fn resolve_telegram_chat(&self, session: &str) -> Option<(String, String, i64)> { self.tg.lock().unwrap().resolve_chat(session) }
+    pub fn resolve_telegram_send_ctx(&self, session: &str) -> Option<telegram::TelegramSendCtx> { self.tg.lock().unwrap().resolve_send_ctx(session) }
+    pub fn record_telegram_messages(&self, ctx: &telegram::TelegramSendCtx, session: &str, ids: &[i64]) {
+        if ids.is_empty() { return; }
+        if let Err(e) = self.tg_mutate(|tg, next| {
+            let live = tg.gen == ctx.gen
+                && tg.state.epoch == ctx.epoch
+                && tg.auth.as_ref().is_some_and(|(_, t)| t == &ctx.token)
+                && next.owner.is_some_and(|o| o.chat_id == ctx.chat_id);
+            if !live { return Ok((false, ())); }
+            Ok((next.remember_messages(ids, session), ()))
+        }) {
+            eprintln!("Telegram message route save failed: {e:#}");
+        }
+    }
 
     pub fn session_lock(&self, session: &str) -> Arc<Mutex<()>> { self.session_locks.lock().unwrap().entry(session::sanitize_session_id(session)).or_default().clone() }
     pub fn active_sessions(&self) -> Vec<String> { self.turns.lock().unwrap().active_sessions() }
@@ -472,8 +486,8 @@ pub fn dispatch(req: Request, shared: &Shared) -> Result<Value> {
             }
         }
         Request::Notify { session, text, files } => {
-            let (base, tok, cid) = shared.resolve_telegram_chat(&session).context("no Telegram chat configured")?;
-            telegram::deliver_proactive(&base, &tok, cid, &text, &files)?;
+            let ctx = shared.resolve_telegram_send_ctx(&session).context("no Telegram chat configured")?;
+            telegram::deliver_proactive_tracked(&ctx.api_base, &ctx.token, ctx.chat_id, &text, &files, &mut |ids| shared.record_telegram_messages(&ctx, &session, ids))?;
             Ok(json!({ "ok": true, "files": files.len() }))
         }
         Request::Handoff { mode, name, cdp, ttl, .. } => shared.register_handoff(&mode, name.as_deref(), cdp.as_deref(), ttl, None),

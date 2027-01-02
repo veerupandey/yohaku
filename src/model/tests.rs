@@ -1344,12 +1344,12 @@ esac"#, log.display())).unwrap();
     let cfg = ProviderConfig { protocol: Protocol::Agy, url: bin.display().to_string(), api_key: String::new(), model: "test-m-low".into(), effort: Some("high".into()), context_window: None, pricing: Default::default(), agy_skip_permissions: true };
     let (cancel, mut evs, h1) = (AtomicBool::new(false), Vec::new(), vec![json!({"role":"user","content":"hi 1"})]);
     let r1 = run_agy_turn(&cfg, &paths, &h1, cfg.effort.as_deref(), &cancel, &mut |e| evs.push(e.to_owned())).unwrap();
-    assert_eq!((r1.text.as_str(), r1.usage.input_tokens, r1.usage.cached_tokens, r1.usage.output_tokens), ("T1", 100, 20, 15));
+    assert_eq!((r1.text.as_str(), r1.usage.input_tokens, r1.usage.cached_tokens, r1.usage.output_tokens), ("T1", 120, 20, 15));
     assert!(evs.iter().any(|e| e == "agy: tool_call") && agy_state_path(&paths.session_dir).is_file());
 
     let h2 = vec![json!({"role":"user","content":"hi 1"}), json!({"role":"assistant","content":"T1"}), json!({"role":"user","content":"hi 2"})];
     let r2 = run_agy_turn(&cfg, &paths, &h2, cfg.effort.as_deref(), &cancel, &mut |_| {}).unwrap();
-    assert_eq!((r2.text.as_str(), r2.usage.input_tokens, r2.usage.cached_tokens, r2.usage.output_tokens), ("T2", 200, 70, 35));
+    assert_eq!((r2.text.as_str(), r2.usage.input_tokens, r2.usage.cached_tokens, r2.usage.output_tokens), ("T2", 270, 70, 35));
     let calls = fs::read_to_string(&log).unwrap();
     assert!(calls.contains("--model test-m --effort high") && calls.contains("--dangerously-skip-permissions") && calls.contains("--conversation agy-1") && calls.contains("ENV:NONE:NONE:"));
 

@@ -74,15 +74,29 @@ fn send_html_or_plain(api_base: &str, token: &str, mut body: Value, plain: &str)
     bail!("Telegram sendMessage HTTP {}: {}", out.status, out.data["description"].as_str().unwrap_or("failed"))
 }
 
-pub(super) fn send_text_api(api_base: &str, token: &str, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> {
+fn extract_message_ids(res: &Value) -> Vec<i64> {
+    if let Some(arr) = res.as_array() {
+        arr.iter().filter_map(|m| m["message_id"].as_i64().filter(|&id| id > 0)).collect()
+    } else {
+        res["message_id"].as_i64().filter(|&id| id > 0).into_iter().collect()
+    }
+}
+
+pub(super) fn send_text_api_tracked(api_base: &str, token: &str, chat_id: i64, text: &str, reply_to: Option<i64>, on_sent: &mut dyn FnMut(&[i64])) -> Result<()> {
     let clean = text.replace('\0', "");
     let clean = if clean.trim().is_empty() { "Done." } else { clean.trim() };
     for (i, chunk) in split_chunks(clean, 3900).iter().enumerate() {
         let mut body = json!({"chat_id": chat_id, "link_preview_options": {"is_disabled": true}});
         if i == 0 { if let Some(mid) = reply_to { body["reply_parameters"] = json!({"message_id": mid, "allow_sending_without_reply": true}); } }
-        send_html_or_plain(api_base, token, body, chunk)?;
+        let res = send_html_or_plain(api_base, token, body, chunk)?;
+        let ids = extract_message_ids(&res);
+        if !ids.is_empty() { on_sent(&ids); }
     }
     Ok(())
+}
+
+pub(super) fn send_text_api(api_base: &str, token: &str, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> {
+    send_text_api_tracked(api_base, token, chat_id, text, reply_to, &mut |_| {})
 }
 
 fn tg_get_raw(api_base: &str, token: &str, method: &str) -> std::result::Result<TgApiOutcome, VerifyError> {
@@ -119,49 +133,71 @@ pub fn set_my_commands(api_base: &str, token: &str, commands: &Value) -> Result<
     Ok(())
 }
 
-fn post_multipart(base: &str, token: &str, method: &str, mut form: multipart::Form, reply_to: Option<i64>) -> Result<()> {
+fn post_multipart(base: &str, token: &str, method: &str, mut form: multipart::Form, reply_to: Option<i64>) -> Result<Vec<i64>> {
     if let Some(mid) = reply_to { form = form.text("reply_parameters", json!({"message_id": mid, "allow_sending_without_reply": true}).to_string()); }
     let resp = http_client().post(format!("{base}/bot{token}/{method}")).multipart(form).send().map_err(|e| anyhow!("Telegram {method} failed: {}", e.without_url()))?;
-    if !resp.status().is_success() { bail!("Telegram {method} HTTP {}: {}", resp.status(), resp.text().unwrap_or_default()); }
-    Ok(())
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() { bail!("Telegram {method} HTTP {status}: {body}"); }
+    let Ok(data) = serde_json::from_str::<Value>(&body) else { return Ok(Vec::new()); };
+    if data["ok"].as_bool() == Some(false) {
+        bail!("Telegram {method} HTTP {status}: {}", data["description"].as_str().unwrap_or("failed"));
+    }
+    Ok(extract_message_ids(&data["result"]))
 }
 
-pub(super) fn send_files_api(api_base: &str, token: &str, chat_id: i64, paths: &[String], mut reply_to: Option<i64>) -> Result<()> {
+pub(super) fn send_files_api_tracked(api_base: &str, token: &str, chat_id: i64, paths: &[String], mut reply_to: Option<i64>, on_sent: &mut dyn FnMut(&[i64])) -> Result<()> {
     let base = api_base.trim_end_matches('/');
     let mut photo_batch: Vec<(String, Vec<u8>)> = Vec::new();
-    let flush_photos = |batch: &mut Vec<(String, Vec<u8>)>, rt: &mut Option<i64>| -> Result<()> {
+    let flush_photos = |batch: &mut Vec<(String, Vec<u8>)>, rt: &mut Option<i64>, cb: &mut dyn FnMut(&[i64])| -> Result<()> {
         if batch.is_empty() { return Ok(()); }
         let target = rt.take();
-        if batch.len() == 1 { let (name, bytes) = batch.remove(0); return send_single_file_api(base, token, chat_id, &name, bytes, true, target); }
-        let (mut form, mut media) = (multipart::Form::new().text("chat_id", chat_id.to_string()), Vec::with_capacity(batch.len()));
-        for (i, (name, bytes)) in batch.drain(..).enumerate() {
-            let f = format!("photo{i}");
-            form = form.part(f.clone(), multipart::Part::bytes(bytes).file_name(name));
-            media.push(json!({"type": "photo", "media": format!("attach://{f}")}));
-        }
-        post_multipart(base, token, "sendMediaGroup", form.text("media", Value::Array(media).to_string()), target)
+        let ids = if batch.len() == 1 {
+            let (name, bytes) = batch.remove(0);
+            send_single_file_api(base, token, chat_id, &name, bytes, true, target)?
+        } else {
+            let (mut form, mut media) = (multipart::Form::new().text("chat_id", chat_id.to_string()), Vec::with_capacity(batch.len()));
+            for (i, (name, bytes)) in batch.drain(..).enumerate() {
+                let f = format!("photo{i}");
+                form = form.part(f.clone(), multipart::Part::bytes(bytes).file_name(name));
+                media.push(json!({"type": "photo", "media": format!("attach://{f}")}));
+            }
+            post_multipart(base, token, "sendMediaGroup", form.text("media", Value::Array(media).to_string()), target)?
+        };
+        if !ids.is_empty() { cb(&ids); }
+        Ok(())
     };
     for path in paths {
         let bytes = fs::read(path)?;
         if is_sendable_photo_bytes(path, &bytes) {
             photo_batch.push((clean_filename(path), bytes));
-            if photo_batch.len() == 10 { flush_photos(&mut photo_batch, &mut reply_to)?; }
+            if photo_batch.len() == 10 { flush_photos(&mut photo_batch, &mut reply_to, on_sent)?; }
         } else {
-            flush_photos(&mut photo_batch, &mut reply_to)?;
-            send_single_file_api(base, token, chat_id, &clean_filename(path), bytes, false, reply_to.take())?;
+            flush_photos(&mut photo_batch, &mut reply_to, on_sent)?;
+            let ids = send_single_file_api(base, token, chat_id, &clean_filename(path), bytes, false, reply_to.take())?;
+            if !ids.is_empty() { on_sent(&ids); }
         }
     }
-    flush_photos(&mut photo_batch, &mut reply_to)
+    flush_photos(&mut photo_batch, &mut reply_to, on_sent)
 }
 
-fn send_single_file_api(base: &str, token: &str, chat_id: i64, name: &str, bytes: Vec<u8>, as_photo: bool, reply_to: Option<i64>) -> Result<()> {
+#[cfg(test)]
+pub(super) fn send_files_api(api_base: &str, token: &str, chat_id: i64, paths: &[String], reply_to: Option<i64>) -> Result<()> {
+    send_files_api_tracked(api_base, token, chat_id, paths, reply_to, &mut |_| {})
+}
+
+fn send_single_file_api(base: &str, token: &str, chat_id: i64, name: &str, bytes: Vec<u8>, as_photo: bool, reply_to: Option<i64>) -> Result<Vec<i64>> {
     let (method, field) = if as_photo { ("sendPhoto", "photo") } else if name.to_ascii_lowercase().ends_with(".mp4") { ("sendVideo", "video") } else { ("sendDocument", "document") };
     let form = multipart::Form::new().text("chat_id", chat_id.to_string()).part(field, multipart::Part::bytes(bytes).file_name(name.to_owned()));
     post_multipart(base, token, method, form, reply_to)
 }
 
+pub fn send_proactive_text_tracked(api_base: &str, token: &str, chat_id: i64, text: &str, on_sent: &mut dyn FnMut(&[i64])) -> Result<()> {
+    if text.trim().is_empty() { Ok(()) } else { send_text_api_tracked(api_base, token, chat_id, text, None, on_sent) }
+}
+
 pub fn send_proactive_text(api_base: &str, token: &str, chat_id: i64, text: &str) -> Result<()> {
-    if text.trim().is_empty() { Ok(()) } else { send_text_api(api_base, token, chat_id, text, None) }
+    send_proactive_text_tracked(api_base, token, chat_id, text, &mut |_| {})
 }
 
 /// RAII typing-indicator handle using interruptible `recv_timeout(4s)` (zero 10 Hz polling sleeps).
@@ -178,12 +214,16 @@ pub fn start_typing(api_base: &str, token: &str, chat_id: i64) -> TypingGuard {
     TypingGuard(Some(tx))
 }
 
-pub(super) fn is_silent_reply(reply: &str) -> bool { matches!(reply.trim().to_ascii_lowercase().as_str(), "" | "no_reply" | "[no_reply]" | "[silent]" | "[empty]") }
+pub fn is_silent_reply(reply: &str) -> bool { matches!(reply.trim().to_ascii_lowercase().as_str(), "" | "no_reply" | "[no_reply]" | "[silent]" | "[empty]") }
+
+pub fn deliver_proactive_tracked(api_base: &str, token: &str, chat_id: i64, reply: &str, files: &[String], on_sent: &mut dyn FnMut(&[i64])) -> Result<()> {
+    if !is_silent_reply(reply) { send_proactive_text_tracked(api_base, token, chat_id, reply, on_sent)?; }
+    if !files.is_empty() { send_files_api_tracked(api_base, token, chat_id, files, None, on_sent)?; }
+    Ok(())
+}
 
 pub fn deliver_proactive(api_base: &str, token: &str, chat_id: i64, reply: &str, files: &[String]) -> Result<()> {
-    if !is_silent_reply(reply) { send_proactive_text(api_base, token, chat_id, reply)?; }
-    if !files.is_empty() { send_files_api(api_base, token, chat_id, files, None)?; }
-    Ok(())
+    deliver_proactive_tracked(api_base, token, chat_id, reply, files, &mut |_| {})
 }
 
 pub fn send_reaction(api_base: &str, token: &str, chat_id: i64, message_id: i64, emoji: &str) -> Result<String> {

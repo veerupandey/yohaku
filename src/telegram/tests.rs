@@ -73,6 +73,8 @@ fn make_paired_test_bot(
         let mut tg = shared.tg.lock().unwrap();
         tg.state.owner = Some(TelegramOwner { user_id: owner_uid, chat_id: owner_uid });
         tg.state.active_session = active_session.to_owned();
+        tg.auth = Some((api_base.clone(), token.into()));
+        tg.loaded = true;
         tg.gen
     };
     TelegramBot {
@@ -661,4 +663,141 @@ fn telegram_strict_use_and_queued_messages_revoked_on_disconnect() {
     release.store(true, Ordering::SeqCst);
     thread::sleep(Duration::from_millis(150));
     assert_eq!(hits.load(Ordering::SeqCst), 1, "queued message must NOT execute after TelegramDisconnect");
+}
+
+#[test]
+fn telegram_reply_routing_switches_stickily_tracks_albums_and_scopes_reset() {
+    use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, sync::atomic::{AtomicI64, Ordering}};
+
+    let dir = TempDir::new("yh-tg-reply-route");
+    let px = SessionPaths::from_root(&dir, "sess-x"); px.ensure_dirs().unwrap();
+    let py = SessionPaths::from_root(&dir, "sess-y"); py.ensure_dirs().unwrap();
+
+    let seen_prompts = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let sp2 = seen_prompts.clone();
+    let llm_url = spawn_mock_http(move |_, req| {
+        let body = serde_json::to_string(&req).unwrap();
+        let sess = req["prompt_cache_key"].as_str().unwrap_or("").trim_start_matches("yohaku-").to_owned();
+        let last = req["messages"].as_array().and_then(|a| a.last()).and_then(|m| m["content"].as_str()).unwrap_or("").to_owned();
+        sp2.lock().unwrap().push((sess, last));
+        let reply = if body.contains("alert-trigger") { "ALERT_FROM_X" } else { "REPLY_OK" };
+        (200, json!({"choices":[{"message":{"role":"assistant","content": reply}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}))
+    });
+
+    let next_mid = Arc::new(AtomicI64::new(1000));
+    let sent_texts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (nm2, st2) = (next_mid.clone(), sent_texts.clone());
+    let tg_l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let tg_port = tg_l.local_addr().unwrap().port();
+    thread::spawn(move || for mut st in tg_l.incoming().flatten() {
+        let (nm, texts) = (nm2.clone(), st2.clone());
+        thread::spawn(move || {
+            let mut r = BufReader::new(st.try_clone().unwrap());
+            let (mut first, mut l, mut cl) = (String::new(), String::new(), 0usize);
+            let _ = r.read_line(&mut first);
+            while r.read_line(&mut l).unwrap_or(0) > 0 && !l.trim().is_empty() {
+                if let Some((k, v)) = l.trim().split_once(':') { if k.eq_ignore_ascii_case("content-length") { cl = v.trim().parse().unwrap_or(0); } }
+                l.clear();
+            }
+            let mut buf = vec![0u8; cl];
+            let _ = r.read_exact(&mut buf);
+            let resp = if first.contains("/sendMediaGroup") {
+                let a = nm.fetch_add(1, Ordering::SeqCst);
+                let b = nm.fetch_add(1, Ordering::SeqCst);
+                json!({"ok": true, "result": [{"message_id": a}, {"message_id": b}]})
+            } else {
+                if first.contains("/sendMessage") {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+                        if let Some(t) = v["text"].as_str() { texts.lock().unwrap().push(t.to_owned()); }
+                    }
+                }
+                let id = nm.fetch_add(1, Ordering::SeqCst);
+                json!({"ok": true, "result": {"message_id": id}})
+            };
+            let body = serde_json::to_vec(&resp).unwrap();
+            let _ = st.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+            let _ = st.write_all(&body);
+        });
+    });
+
+    let tg_base = format!("http://127.0.0.1:{tg_port}");
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider(llm_url, "mock"), AgentOptions::default(), "tok".into()));
+    let bot = Arc::new(make_paired_test_bot("T", tg_base.clone(), shared.clone(), 42, "sess-y"));
+
+    // 1. Proactive alert from sess-x (with 2-photo album) while active_session is sess-y.
+    let (p1, p2) = (dir.join("a.jpg"), dir.join("b.jpg"));
+    fs::write(&p1, b"\xff\xd8\xff\xd9").unwrap();
+    fs::write(&p2, b"\xff\xd8\xff\xd9").unwrap();
+    daemon::dispatch(Request::Notify { session: "sess-x".into(), text: "LinkedIn alert".into(), files: vec![p1.display().to_string(), p2.display().to_string()] }, &shared).unwrap();
+    // Receiving an alert must NOT flip active_session away from sess-y.
+    assert_eq!(bot.active_session(), "sess-y");
+    let alert_mid = 1000;
+    let album_mid_2 = 1002;
+    {
+        let tg = shared.tg.lock().unwrap();
+        assert_eq!(tg.state.session_for_message(alert_mid), Some("sess-x"));
+        assert_eq!(tg.state.session_for_message(1001), Some("sess-x"));
+        assert_eq!(tg.state.session_for_message(album_mid_2), Some("sess-x"));
+    }
+
+    // 2. First user message in sess-y gets inbound message_id 200 mapped to sess-y.
+    let mk = |id: i64, text: &str, reply_to: Option<i64>| {
+        let mut m = json!({"message_id": id, "from": {"id": 42, "is_bot": false}, "chat": {"id": 42, "type": "private"}, "text": text});
+        if let Some(rt) = reply_to { m["reply_to_message"] = json!({"message_id": rt, "text": "quoted"}); }
+        m
+    };
+    bot.dispatch_incoming(mk(200, "stay in y", None));
+
+    // 3. User swipes-to-reply to sess-x's album photo, then sends two plain follow-ups ("You do that man", "Submit").
+    bot.dispatch_incoming(mk(201, "check this", Some(album_mid_2)));
+    bot.dispatch_incoming(mk(202, "You do that man", None));
+    bot.dispatch_incoming(mk(203, "Submit", None));
+    assert_eq!(bot.active_session(), "sess-x");
+
+    let dl = Instant::now() + Duration::from_secs(5);
+    while seen_prompts.lock().unwrap().len() < 4 && Instant::now() < dl { thread::sleep(Duration::from_millis(20)); }
+    {
+        let log = seen_prompts.lock().unwrap();
+        assert!(log.iter().any(|(s, p)| s.starts_with("sess-y") && p.contains("stay in y")), "{log:?}");
+        assert!(log.iter().any(|(s, p)| s.starts_with("sess-x") && p.contains("check this")), "{log:?}");
+        assert!(log.iter().any(|(s, p)| s.starts_with("sess-x") && p.contains("You do that man")), "{log:?}");
+        assert!(log.iter().any(|(s, p)| s.starts_with("sess-x") && p.contains("Submit")), "{log:?}");
+    }
+    // Wait briefly for the switch notice thread and verify exactly one switch notice was sent.
+    thread::sleep(Duration::from_millis(80));
+    let switch_notices = sent_texts.lock().unwrap().iter().filter(|t| t.contains("Switched to session:") && t.contains("sess-x")).count();
+    assert_eq!(switch_notices, 1, "expected exactly 1 switch notice: {:?}", *sent_texts.lock().unwrap());
+
+    // 4. Replying `/reset` to sess-y's message 200 resets sess-y WITHOUT switching active_session (sess-x) or wiping sess-x!
+    assert!(!px.load_history().unwrap().is_empty() && !py.load_history().unwrap().is_empty());
+    bot.dispatch_incoming(mk(204, "/reset", Some(200)));
+    let dl2 = Instant::now() + Duration::from_secs(3);
+    while !py.load_history().unwrap().is_empty() && Instant::now() < dl2 { thread::sleep(Duration::from_millis(20)); }
+    assert!(py.load_history().unwrap().is_empty(), "sess-y must be reset by replied /reset");
+    assert!(!px.load_history().unwrap().is_empty(), "sess-x must stay intact");
+    assert_eq!(bot.active_session(), "sess-x", "/reset reply must not flip active_session");
+
+    // 5. Replying to own earlier message 200 in sess-y switches back to sess-y.
+    bot.dispatch_incoming(mk(205, "back to y", Some(200)));
+    assert_eq!(bot.active_session(), "sess-y");
+
+    // 6. Deleted session fallback: delete sess-x, reply to alert_mid -> stays on sess-y and prunes stale route.
+    fs::remove_dir_all(&px.session_dir).unwrap();
+    bot.dispatch_incoming(mk(206, "/reset", Some(alert_mid)));
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(bot.active_session(), "sess-y");
+    bot.dispatch_incoming(mk(207, "after delete", Some(alert_mid)));
+    assert_eq!(bot.active_session(), "sess-y");
+    assert_eq!(shared.tg.lock().unwrap().state.session_for_message(alert_mid), None, "stale route to deleted session should be pruned");
+
+    // 7. Stale epoch / wrong token receipt cannot record routes.
+    let stale_ctx = TelegramSendCtx { api_base: tg_base.clone(), token: "WRONG".into(), chat_id: 42, gen: bot.gen, epoch: 0 };
+    shared.record_telegram_messages(&stale_ctx, "sess-y", &[9999]);
+    assert_eq!(shared.tg.lock().unwrap().state.session_for_message(9999), None);
+
+    // 8. Partial delivery: text succeeds and records ID before a missing file causes send_files_api_tracked to error.
+    let mut recorded = Vec::new();
+    let err = deliver_proactive_tracked(&tg_base, "T", 42, "partial ok", &["/nonexistent/file.png".into()], &mut |ids| recorded.extend_from_slice(ids));
+    assert!(err.is_err());
+    assert_eq!(recorded.len(), 1, "text message ID must be recorded even when subsequent file send fails");
 }

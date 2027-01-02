@@ -534,6 +534,7 @@ fn make_user_msg(content: String, images: &[String], ack_items: &[(PathBuf, Stri
 
 fn record_usage(meter: &mut Meter, u: &model::Usage, cfg: &model::ProviderConfig) {
     meter.record_model_call_for_protocol(u.input_tokens, u.cache_creation_tokens, u.cached_tokens, u.output_tokens, u.duration_ms, Some(&cfg.pricing), cfg.protocol == Protocol::Anthropic);
+    if let Some(ctx) = u.context_tokens.filter(|&n| n > 0) { meter.last_context_tokens = ctx; }
 }
 
 #[allow(clippy::too_many_arguments)]

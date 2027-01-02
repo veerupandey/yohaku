@@ -190,7 +190,7 @@ Inside CLI chat, `/telegram`, `/telegram status`, and `/telegram unpair` run the
 
 **Telegram chat commands:** `/start`, `/help`, `/model [profile|model [effort]|@effort|default]`, `/new [name]`, `/use <name>`, `/sessions`, `/memory`, `/consolidate`, `/skills`, `/schedules`, `/secrets`, `/handoff <secret NAME | browser>`, `/reset`, `/stop [session|all]`, `/meter`, `/cdp`
 
-Distinct Telegram sessions run concurrently without blocking slash commands, and attachments are saved directly into `$YOHAKU_INBOX`.
+Distinct Telegram sessions run concurrently without blocking slash commands, and attachments are saved directly into `$YOHAKU_INBOX`. Swiping to reply to any tracked message (including proactive alerts, albums, ask keyboards, or your own earlier messages) automatically switches the active Telegram session to that message's originating session (while replied `/reset`, `/stop`, `/meter`, `/memory`, and `/consolidate` target the replied session without changing the active session). Routes persist across restarts (bounded to 512 messages) and clear automatically on unpair, re-pair, or bot switch.
 
 ## Session Layout
 

@@ -9,15 +9,25 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::HashMap, fs, path::{Path, PathBuf}, thread, time::{Duration, Instant}};
+use std::{collections::{HashMap, VecDeque}, fs, path::{Path, PathBuf}, thread, time::{Duration, Instant}};
 use subtle::ConstantTimeEq;
 
 pub const CODE_LEN: usize = 10;
 pub const PAIR_TTL: Duration = Duration::from_secs(600);
+pub const MESSAGE_ROUTE_CAP: usize = 512;
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TelegramOwner { pub user_id: i64, pub chat_id: i64 }
+
+#[derive(Debug, Clone)]
+pub struct TelegramSendCtx {
+    pub api_base: String,
+    pub token: String,
+    pub chat_id: i64,
+    pub gen: u64,
+    pub epoch: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,17 +44,48 @@ pub struct TelegramState {
     pub model_profile: Option<String>,
     pub next_offset: i64,
     pub paired_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub message_sessions: VecDeque<(i64, String)>,
 }
 
 impl Default for TelegramState {
     fn default() -> Self {
-        Self { version: 2, bot_id: None, bot_username: None, epoch: 0, owner: None, owner_id: None, active_session: "telegram".into(), model_override: None, model_profile: None, next_offset: 0, paired_at_ms: None }
+        Self { version: 2, bot_id: None, bot_username: None, epoch: 0, owner: None, owner_id: None, active_session: "telegram".into(), model_override: None, model_profile: None, next_offset: 0, paired_at_ms: None, message_sessions: VecDeque::new() }
+    }
+}
+
+impl TelegramState {
+    /// Records unique positive Telegram `message_id -> session_id` routes with bounded FIFO eviction.
+    pub fn remember_messages(&mut self, ids: &[i64], session: &str) -> bool {
+        let sid = sanitize_session_id(session);
+        if sid.is_empty() { return false; }
+        let mut changed = false;
+        for &id in ids {
+            if id <= 0 { continue; }
+            self.message_sessions.retain(|(existing, _)| *existing != id);
+            self.message_sessions.push_back((id, sid.clone()));
+            while self.message_sessions.len() > MESSAGE_ROUTE_CAP { self.message_sessions.pop_front(); }
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn session_for_message(&self, msg_id: i64) -> Option<&str> {
+        if msg_id <= 0 { return None; }
+        self.message_sessions.iter().rev().find(|(id, _)| *id == msg_id).map(|(_, s)| s.as_str())
+    }
+
+    pub fn forget_message(&mut self, msg_id: i64) -> bool {
+        let before = self.message_sessions.len();
+        self.message_sessions.retain(|(id, _)| *id != msg_id);
+        self.message_sessions.len() != before
     }
 }
 
 /// Shared persistent owner-revocation transition (used on bot switch, disconnect, and offline unpair).
 pub fn revoke_owner(state: &mut TelegramState, reset_offset: bool) -> Result<u64> {
     state.owner = None; state.owner_id = None; state.paired_at_ms = None;
+    state.message_sessions.clear();
     if reset_offset { state.next_offset = 0; }
     state.epoch = state.epoch.checked_add(1).context("telegram epoch overflow")?;
     Ok(state.epoch)
@@ -66,7 +107,7 @@ pub struct TelegramStatusView {
 }
 
 #[derive(Debug)]
-pub enum RedeemOutcome { Matched { next_state: TelegramState }, Ignored, Expired }
+pub enum RedeemOutcome { Matched { next_state: Box<TelegramState> }, Ignored, Expired }
 
 /// Single authoritative mutex payload for ALL Telegram state, transport, targets, generation fencing, and pairing.
 #[derive(Default)]
@@ -186,17 +227,22 @@ impl TelegramRuntime {
         let Some(ep) = self.state.epoch.checked_add(1) else { return RedeemOutcome::Ignored; };
         let mut next = self.state.clone();
         next.owner = Some(TelegramOwner { user_id: from_id, chat_id }); next.owner_id = None; next.epoch = ep; next.paired_at_ms = Some(now_ms());
-        RedeemOutcome::Matched { next_state: next }
+        next.message_sessions.clear();
+        RedeemOutcome::Matched { next_state: Box::new(next) }
     }
 
     pub fn authorize_owner(&self, is_private: bool, is_bot: bool, from_id: i64, chat_id: i64) -> Option<i64> {
         (is_private && !is_bot && self.state.owner.is_some_and(|o| o.user_id == from_id)).then_some(chat_id)
     }
 
-    pub fn resolve_chat(&self, session: &str) -> Option<(String, String, i64)> {
+    pub fn resolve_send_ctx(&self, session: &str) -> Option<TelegramSendCtx> {
         let (base, tok) = self.auth.as_ref()?;
         let cid = self.targets.get(&sanitize_session_id(session)).map(|&(c, _)| c).or_else(|| self.state.owner.map(|o| o.chat_id))?;
-        Some((base.clone(), tok.clone(), cid))
+        Some(TelegramSendCtx { api_base: base.clone(), token: tok.clone(), chat_id: cid, gen: self.gen, epoch: self.state.epoch })
+    }
+
+    pub fn resolve_chat(&self, session: &str) -> Option<(String, String, i64)> {
+        self.resolve_send_ctx(session).map(|c| (c.api_base, c.token, c.chat_id))
     }
 }
 
@@ -366,7 +412,7 @@ mod tests {
         let t = rt.begin_pair(now).unwrap();
         for _ in 0..50 { assert!(matches!(rt.try_redeem(true, false, 999, 999, "0000000000", now + Duration::from_secs(2)), RedeemOutcome::Ignored)); }
         assert!(matches!(rt.try_redeem(false, false, 42, -1, &t.code, now + Duration::from_secs(3)), RedeemOutcome::Ignored));
-        let next = match rt.try_redeem(true, false, 42, 42, &t.code, now + Duration::from_secs(4)) { RedeemOutcome::Matched { next_state } => next_state, o => panic!("{o:?}") };
+        let next = match rt.try_redeem(true, false, 42, 42, &t.code, now + Duration::from_secs(4)) { RedeemOutcome::Matched { next_state } => *next_state, o => panic!("{o:?}") };
         rt.state = next; rt.pending = None; rt.targets.clear();
         assert!(matches!(rt.try_redeem(true, false, 77, 77, &t.code, now + Duration::from_secs(5)), RedeemOutcome::Ignored));
         assert_eq!(rt.authorize_owner(true, false, 42, 42), Some(42));
@@ -383,5 +429,34 @@ mod tests {
         save_state(&dir, &st2).unwrap();
         let (st3, _) = load_and_reconcile(&dir, Some(200), Some("b"), Some("42"), None).unwrap();
         assert_eq!(st3.owner, None, "v2 unpaired state must never resurrect legacy env owner");
+
+        // Bounded persistent message_sessions routes: cap 512, dedup moves newest, cleared on revoke & re-pair.
+        let mut route_st = TelegramState { bot_id: Some(300), owner: Some(TelegramOwner { user_id: 42, chat_id: 42 }), ..Default::default() };
+        for id in 1..=(MESSAGE_ROUTE_CAP as i64 + 1) {
+            assert!(route_st.remember_messages(&[id], &format!("s-{id}")));
+        }
+        assert_eq!(route_st.message_sessions.len(), MESSAGE_ROUTE_CAP);
+        assert_eq!(route_st.session_for_message(1), None, "oldest entry evicted at cap + 1");
+        assert_eq!(route_st.session_for_message(2), Some("s-2"));
+        assert_eq!(route_st.session_for_message(MESSAGE_ROUTE_CAP as i64 + 1), Some("s-513"));
+        // Re-recording an existing ID updates its session without growing beyond cap.
+        assert!(route_st.remember_messages(&[2], "s-updated"));
+        assert_eq!(route_st.message_sessions.len(), MESSAGE_ROUTE_CAP);
+        assert_eq!(route_st.session_for_message(2), Some("s-updated"));
+        assert!(!route_st.remember_messages(&[0, -5], "s-bad"));
+        save_state(&dir, &route_st).unwrap();
+        let (reloaded, _) = load_and_reconcile(&dir, Some(300), None, None, None).unwrap();
+        assert_eq!(reloaded.session_for_message(2), Some("s-updated"));
+        // Re-pairing via try_redeem clears inherited routes.
+        let mut rt2 = TelegramRuntime { state: reloaded, ..Default::default() };
+        let t2 = rt2.begin_pair(now).unwrap();
+        let redeemed = match rt2.try_redeem(true, false, 77, 77, &t2.code, now + Duration::from_secs(1)) {
+            RedeemOutcome::Matched { next_state } => *next_state,
+            o => panic!("{o:?}"),
+        };
+        assert!(redeemed.message_sessions.is_empty(), "try_redeem must clear prior owner message routes");
+        let mut rev = route_st;
+        revoke_owner(&mut rev, false).unwrap();
+        assert!(rev.message_sessions.is_empty(), "revoke_owner must clear message routes");
     }
 }

@@ -1228,7 +1228,7 @@ fn agy_integrates_with_run_turn_reset_outbox_and_http_402_failover() {
     let mut opts = AgentOptions { active_spec: Some("primary".into()), failover_specs: vec![(crate::control::Tier::Frontier, "agy".into())], providers_dir: Some(pdir), ..Default::default() };
     opts.route_policy.mode = crate::control::RouteMode::Auto;
     let out = run_turn(&base, &paths, &opts, "make report", &[], &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
-    assert_eq!((out.reply.as_str(), out.files.len(), out.meter.input_tokens, out.meter.cached_tokens, out.meter.output_tokens), ("AGY_FO_OK", 1, 120, 30, 20));
+    assert_eq!((out.reply.as_str(), out.files.len(), out.meter.input_tokens, out.meter.cached_tokens, out.meter.output_tokens), ("AGY_FO_OK", 1, 150, 30, 20));
     assert!(out.files[0].ends_with("report.txt") && model::agy_state_path(&paths.session_dir).is_file() && paths.load_history().unwrap().iter().any(|m| m["content"] == "AGY_FO_OK"));
     paths.reset().unwrap();
     assert!(!model::agy_state_path(&paths.session_dir).exists());
