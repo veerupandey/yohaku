@@ -166,7 +166,7 @@ fn invoke_agy(cfg: &ProviderConfig, paths: &SessionPaths, prompt: &str, conv_id:
         if !p.iter().any(|x| x == &bin_dir) { p.push(bin_dir); if let Ok(j) = std::env::join_paths(p) { cmd.env("PATH", j); } }
     }
     for k in STRIP_ENV { cmd.env_remove(k); }
-    for (k, _) in std::env::vars() { if k.starts_with("YOHAKU_SECRET_") { cmd.env_remove(k); } }
+    for (k, _) in std::env::vars_os() { if k.to_string_lossy().starts_with("YOHAKU_SECRET_") { cmd.env_remove(k); } }
     #[cfg(unix)]
     unsafe { use std::os::unix::process::CommandExt; cmd.pre_exec(|| { libc::setpgid(0, 0); Ok(()) }); }
 
@@ -181,7 +181,7 @@ fn invoke_agy(cfg: &ProviderConfig, paths: &SessionPaths, prompt: &str, conv_id:
             String::from_utf8_lossy(&b).trim().to_owned()
         });
         let dref = &done;
-        scope.spawn(move || { while !dref.load(Ordering::Relaxed) { if cancelled.load(Ordering::Relaxed) { kill_child_pid(pid); break; } thread::sleep(Duration::from_millis(80)); } });
+        let w = scope.spawn(move || { while !dref.load(Ordering::Relaxed) { if cancelled.load(Ordering::Relaxed) { kill_child_pid(pid); break; } thread::park_timeout(Duration::from_millis(80)); } });
         let (mut line, mut rdr) = (String::new(), BufReader::new(stdout));
         while rdr.read_line(&mut line).unwrap_or(0) > 0 {
             if let Ok(ev) = serde_json::from_str::<Value>(line.trim()) {
@@ -208,6 +208,7 @@ fn invoke_agy(cfg: &ProviderConfig, paths: &SessionPaths, prompt: &str, conv_id:
             line.clear();
         }
         done.store(true, Ordering::Relaxed);
+        w.thread().unpark();
         eh.join().unwrap_or_default()
     });
     let status = child.wait().context("wait for agy")?;

@@ -116,7 +116,7 @@ fn resolve_readable_files(files: Vec<PathBuf>) -> Result<Vec<String>> {
 }
 
 fn main() -> Result<()> {
-    session::load_config_env();
+    config::reload_config_env();
     let cli = Cli::parse();
     anyhow::ensure!(cli.workspace.is_none() || cli.command.is_none(), "-w/--workspace is only valid with bare `yohaku` or `yohaku chat -w <dir>`");
     let state_dir = cli.state_dir.unwrap_or_else(session::default_state_dir);

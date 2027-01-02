@@ -322,8 +322,6 @@ pub fn run_first_run_onboarding(state_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn run_setup(state_dir: &Path) -> Result<()> { run_setup_with_options(state_dir, None, false) }
-
 pub fn run_setup_with_options(state_dir: &Path, only: Option<&str>, advanced: bool) -> Result<()> {
     ensure_private_dir(&session::default_config_dir())?;
     fs::create_dir_all(state_dir)?;
@@ -697,7 +695,7 @@ fn start_service_ready(state_dir: &Path, timeout: Duration) -> Result<Value> {
         ensure!(service_state(state_dir) != ServiceState::DifferentStateDir, "installed LaunchAgent uses a different state directory; run `yohaku serve` here or `yohaku service install` to rebind");
         let home = std::env::var("HOME").context("HOME not set")?;
         let ps = unix_service_file(&home).0.to_string_lossy().into_owned();
-        let uid = String::from_utf8_lossy(&Command::new("id").arg("-u").output()?.stdout).trim().to_owned();
+        let uid = unsafe { libc::geteuid() };
         let (domain, label) = (format!("gui/{uid}"), format!("gui/{uid}/com.yohaku.agent"));
         if !run_quiet("launchctl", &["kickstart", "-k", &label]) && !Command::new("launchctl").args(["bootstrap", &domain, &ps]).status()?.success() { bail!("run `yohaku service install` first"); }
     }
@@ -738,7 +736,7 @@ pub fn service_cmd(state_dir: &Path, action: &str) -> Result<()> {
     {
         let home = std::env::var("HOME").context("HOME not set")?;
         let plist = unix_service_file(&home).0;
-        let uid = String::from_utf8_lossy(&Command::new("id").arg("-u").output()?.stdout).trim().to_owned();
+        let uid = unsafe { libc::geteuid() };
         let (domain, ps) = (format!("gui/{uid}"), plist.to_string_lossy().into_owned());
         match action {
             "install" => {

@@ -249,7 +249,7 @@ pub fn ping(state_dir: &Path, timeout_ms: u64) -> Option<Value> {
 
 /// Readiness-driven wait on the listening socket (<0.1 ms wakeup on Unix via `poll`, 4 idle ticks/s).
 #[cfg(unix)]
-fn wait_listener_ready(listener: &TcpListener, timeout_ms: i32) {
+pub(crate) fn wait_listener_ready(listener: &TcpListener, timeout_ms: i32) {
     use std::os::unix::io::AsRawFd;
     let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     unsafe { libc::poll(&mut pfd, 1, timeout_ms); }
@@ -413,14 +413,14 @@ struct QueueCleanup<'a>(&'a Shared, String, u64);
 impl Drop for QueueCleanup<'_> { fn drop(&mut self) { self.0.turns.lock().unwrap().finish(&self.1, self.2); } }
 
 fn handle_connection(mut stream: TcpStream, shared: &Arc<Shared>) -> Result<()> {
-    const MAX_RPC_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_RPC_BYTES: u64 = 64 * 1024 * 1024;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut line = String::new();
     let n = BufReader::new(stream.try_clone()?.take(MAX_RPC_BYTES + 1)).read_line(&mut line)?;
     let _ = stream.set_read_timeout(None);
     if n == 0 { return Ok(()); }
     let response = if (line.len() as u64) > MAX_RPC_BYTES {
-        Response::Error { message: "request exceeds 16 MiB limit".into() }
+        Response::Error { message: "request exceeds 64 MiB limit".into() }
     } else {
         match serde_json::from_str::<Envelope>(&line) {
             Ok(env) if constant_time_eq(env.token.as_bytes(), shared.token.as_bytes()) => {
@@ -492,8 +492,7 @@ pub fn dispatch(req: Request, shared: &Shared) -> Result<Value> {
             shared.send_telegram(&ctx, &session, &text, &files)?;
             Ok(json!({ "ok": true, "files": files.len() }))
         }
-        Request::Handoff { mode, name, cdp, ttl, .. } => shared.register_handoff(&mode, name.as_deref(), cdp.as_deref(), ttl, None),
-        Request::Ask { .. } | Request::Emit { .. } => bail!("use daemon socket for ask/emit"),
+        Request::Handoff { .. } | Request::Ask { .. } | Request::Emit { .. } => bail!("use daemon socket for handoff/ask/emit"),
         Request::Status { session } => Ok(status_snapshot(&shared.state_dir, session.as_deref(), &shared.active_sessions(), Some(&shared.provider.model))),
         Request::Tail { session, limit } => {
             let filt = session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(session::sanitize_session_id);

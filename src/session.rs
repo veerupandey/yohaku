@@ -79,7 +79,7 @@ impl SessionPaths {
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {
-        for dir in [&self.root, &self.sessions_dir, &self.skills_dir, &self.memory_dir, &self.session_dir, &self.inbox, &self.outbox, &self.sent, &self.runs, &self.media, &self.events] {
+        for dir in [&self.skills_dir, &self.memory_dir, &self.inbox, &self.outbox, &self.sent, &self.runs, &self.media, &self.events] {
             fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
         if self.workspace.starts_with(&self.session_dir) {
@@ -246,13 +246,9 @@ impl Meter {
         s
     }
 
-    pub fn summary_line(&self) -> String { self.summary_line_with_window(0, 0) }
-
-    pub fn summary_line_with_window(&self, window: u64, msg_count: usize) -> String {
-        let ctx = if window > 0 { Self::fmt_ctx_window(self.last_context_tokens, window) } else { format!("ctx_tok={}", self.last_context_tokens) };
-        let msgs = if msg_count > 0 { format!(" msgs={msg_count}") } else { String::new() };
+    pub fn summary_line(&self) -> String {
         let cw = if self.cache_write_tokens > 0 { format!(" cw={}", self.cache_write_tokens) } else { String::new() };
-        let mut s = format!("turns={} calls={} tools={} {ctx}{msgs} total_in={} cached={}{cw} out={} wall={:.1}s", self.turns, self.model_calls, self.tool_calls, self.input_tokens, self.cached_tokens, self.output_tokens, self.elapsed_ms as f64 / 1000.0);
+        let mut s = format!("turns={} calls={} tools={} ctx_tok={} total_in={} cached={}{cw} out={} wall={:.1}s", self.turns, self.model_calls, self.tool_calls, self.last_context_tokens, self.input_tokens, self.cached_tokens, self.output_tokens, self.elapsed_ms as f64 / 1000.0);
         self.append_tail(&mut s);
         s
     }
@@ -274,7 +270,7 @@ pub fn list_sessions_filtered(state_dir: &Path, filter: Option<&str>) -> Result<
     Ok(list_sessions_meta(state_dir, filter)?.into_iter().map(|(_, _, n)| n).collect())
 }
 
-fn list_sessions_meta(state_dir: &Path, name_filter: Option<&str>) -> Result<Vec<(SystemTime, u64, String)>> {
+pub(crate) fn list_sessions_meta(state_dir: &Path, name_filter: Option<&str>) -> Result<Vec<(SystemTime, u64, String)>> {
     let dir = state_dir.join("sessions");
     if !dir.is_dir() { return Ok(Vec::new()); }
     let flt = name_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
@@ -316,7 +312,7 @@ pub fn clean_preview(raw: &str, max_chars: usize) -> String {
         out.push(ch); count += 1;
     }
     if !truncated { return out; }
-    while out.chars().count() >= max_chars { out.pop(); }
+    if count == max_chars { out.pop(); }
     out.push('…');
     out
 }
@@ -525,10 +521,6 @@ fn default_dir(override_env: &str, win_env: &str, xdg_env: &str, unix_rel: &str)
 pub fn default_state_dir() -> PathBuf { default_dir("YOHAKU_STATE_DIR", "LOCALAPPDATA", "XDG_DATA_HOME", ".local/share/yohaku") }
 pub fn default_config_dir() -> PathBuf { default_dir("YOHAKU_CONFIG_DIR", "APPDATA", "XDG_CONFIG_HOME", ".config/yohaku") }
 
-pub fn load_config_env() {
-    crate::config::reload_config_env();
-}
-
 pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
 pub fn random_token() -> String { format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()) }
 
@@ -678,7 +670,7 @@ mod tests {
         plain.record_model_call_for_protocol(0, 0, 0, 50, 100, None, false);
         assert_eq!(plain.last_context_tokens, 100_000);
         assert!(!plain.pricing_configured && plain.estimated_cost_usd == 0.0);
-        let s0 = plain.summary_line_with_window(200_000, 12);
+        let s0 = plain.compact_model_line_with_cache(Some(200_000), 12, None, None);
         assert!(s0.contains("ctx=100k/200k(50%)") && s0.contains("msgs=12") && !s0.contains("est_cost="));
         assert!(plain.compact_model_line_with_cache(None, 5, Some(0), None).contains("cache=0%"));
         assert!(!plain.compact_model_line_with_cache(None, 5, None, None).contains("cache="));
@@ -689,7 +681,7 @@ mod tests {
         assert!(m.pricing_configured && (m.estimated_cost_usd - 0.25).abs() < 1e-6);
         m.record_model_call_for_protocol(300_000, 0, 0, 0, 100, Some(&pricing), false);
         assert!((m.estimated_cost_usd - 1.75).abs() < 1e-6);
-        assert!(m.summary_line_with_window(272_000, 452).contains("est_cost=$1.7500"));
+        assert!(m.summary_line().contains("est_cost=$1.7500"));
     }
 
     #[test]

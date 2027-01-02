@@ -26,9 +26,11 @@ fn active_port_if_reachable(dir: &Path) -> Option<ChromeEndpoints> {
 }
 
 fn endpoint_for_dir(state_dir: Option<&Path>, dir: &Path) -> Option<ChromeEndpoints> {
-    active_port_if_reachable(dir).or_else(|| list_managed_browsers(state_dir?).into_iter()
-        .find(|b| b.profile_dir == dir)
-        .map(|b| ChromeEndpoints { ws_url: b.ws_url, http_url: b.http_url }))
+    active_port_if_reachable(dir).or_else(|| {
+        read_json::<Vec<ManagedBrowser>>(&browsers_path(state_dir?))?.into_iter()
+            .find(|b| b.profile_dir == dir && endpoint_alive(&b.http_url, &b.ws_url))
+            .map(|b| ChromeEndpoints { ws_url: b.ws_url, http_url: b.http_url })
+    })
 }
 
 pub fn discover(state_dir: Option<&Path>, explicit_cdp: Option<&str>, explicit_data_dir: Option<&Path>) -> Option<ChromeEndpoints> {

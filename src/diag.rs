@@ -110,9 +110,9 @@ impl DiagBasis {
         let (i1, i2) = ((h1 as usize) & (NOVELTY_W - 1), (h2 as usize) & (NOVELTY_W - 1));
         let est = self.sketch[0][i1].min(self.sketch[1][i2]);
         self.total_lines = self.total_lines.saturating_add(1);
-        let score = if self.total_lines <= 8 || norm.len() < 12 { 0 } else {
+        let score = if self.total_lines <= 8 || norm.len() < 12 || est > 2 { 0 } else {
             let bits = (((self.total_lines as f64) + 1.0) / ((est as f64) + 1.0)).log2().clamp(0.0, 16.0);
-            if est <= 2 && bits >= 4.0 { (bits * 2000.0).min(32_000.0) as u16 } else { 0 }
+            if bits >= 4.0 { (bits * 2000.0).min(32_000.0) as u16 } else { 0 }
         };
         if self.sketch[0][i1] == est { self.sketch[0][i1] = est.saturating_add(1); }
         if self.sketch[1][i2] == est { self.sketch[1][i2] = est.saturating_add(1); }

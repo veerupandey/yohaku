@@ -68,7 +68,7 @@ pub fn add(state_dir: &Path, id: Option<&str>, session: &str, prompt: &str, in_s
     edit_jobs(state_dir, |jobs| {
         let job_id = id.map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| format!("job-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]), str::to_owned);
         let generation = next_schedule_gen(state_dir, jobs)?;
-        jobs.retain(|j| j.id != job_id);
+        jobs.retain(|j| j.enabled && j.id != job_id);
         let job = Job {
             id: job_id, session: session.to_owned(), prompt: prompt.trim().to_owned(), next_run_unix_s: now_ms() / 1000 + delay, every_s,
             when: when.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
@@ -85,9 +85,8 @@ pub fn remove(state_dir: &Path, id: &str) -> Result<bool> {
 
 fn advance_entry(job: &mut Job, now: u64) {
     if let Some(every) = job.every_s.filter(|&e| e > 0) {
-        let mut next = job.next_run_unix_s.saturating_add(every);
-        while next <= now { next = next.saturating_add(every); }
-        job.next_run_unix_s = next;
+        let next = job.next_run_unix_s.saturating_add(every);
+        job.next_run_unix_s = if next > now { next } else { now.saturating_add(every - (now - next) % every) };
     } else { job.enabled = false; }
 }
 
@@ -204,6 +203,12 @@ mod tests {
         let after = load(&dir);
         assert!(!after.iter().find(|j| j.id == "once").unwrap().enabled);
         assert_eq!(after.iter().find(|j| j.id == "daily").unwrap().next_run_unix_s, 3700);
+        // Closed-form catch-up advances across large missed intervals in O(1), and add() prunes completed one-shots.
+        let mut missed = Job { id: "fast".into(), session: "s".into(), prompt: "p".into(), next_run_unix_s: 100, every_s: Some(7), when: None, workspace: None, enabled: true, generation: 1 };
+        advance_entry(&mut missed, 100 + 7 * 1_000_000 + 3);
+        assert_eq!(missed.next_run_unix_s, 100 + 7 * 1_000_001);
+        let _ = add(&dir, Some("keep"), "s", "p", Some(10), None, None, None).unwrap();
+        assert!(!load(&dir).iter().any(|j| j.id == "once"), "disabled one-shot should be pruned on add");
 
         // Generation fence: replacing OR deleting+recreating a job allocates a strictly higher generation and fences stale workers!
         let j1 = add(&dir, Some("rep"), "s", "old", Some(10), None, None, None).unwrap();

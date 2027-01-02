@@ -100,7 +100,7 @@ impl Shared {
             raw_pending.into_iter().filter(|(p, _)| !claimed.contains(p)).collect()
         };
         if unclaimed.is_empty() { return Vec::new(); }
-        let adopted: std::collections::HashSet<String> = events::adopted_ids(&self.state_dir, sid).into_iter().collect();
+        let adopted = events::adopted_ids(&self.state_dir, sid);
         let mut claimed = self.claimed_events.lock().unwrap();
         let all: Vec<_> = unclaimed.into_iter().filter(|(p, ev)| {
             if claimed.contains(p) { return false; }
@@ -147,8 +147,8 @@ impl Shared {
             let pending = { let _eg = self.events_lock.lock().unwrap(); self.claim_next_batch(&sid, false) };
             if pending.is_empty() { break; }
             let (ws, prompt, items, paths) = prep(pending);
-            let _cg = ClaimGuard(self, paths.clone());
-            if !self.dispatch_proactive_say(&sid, prompt, ws, items, &err_label) || paths.iter().any(|p| p.exists()) { break; }
+            let cg = ClaimGuard(self, paths);
+            if !self.dispatch_proactive_say(&sid, prompt, ws, items, &err_label) || cg.1.iter().any(|p| p.exists()) { break; }
         }
     }
 

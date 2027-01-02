@@ -520,13 +520,13 @@ pub fn run_supervisor(_state_dir: PathBuf, shared: Arc<Shared>, rx: mpsc::Receiv
             match rx.try_recv() { Ok(()) => break 'poll, Err(mpsc::TryRecvError::Disconnected) => return, Err(mpsc::TryRecvError::Empty) => {} }
             let timeout = if shared.tg.lock().unwrap().pending.is_some() { 5 } else { 25 };
             let err_msg = match tg_json_api_raw(&bot.api_base, &bot.token, "getUpdates", &json!({"offset": offset, "timeout": timeout, "allowed_updates": ["message", "callback_query"]})) {
-                Ok(o) if (200..300).contains(&o.status) && o.data["ok"].as_bool() == Some(true) => {
+                Ok(mut o) if (200..300).contains(&o.status) && o.data["ok"].as_bool() == Some(true) => {
                     if bot.is_stale() { break 'poll; }
                     backoff = 3; conflicts = 0;
                     let mut hi = offset;
-                    for u in o.data["result"].as_array().into_iter().flatten() {
-                        if let Some(m) = u.get("message").filter(|m| m.is_object()) { bot.dispatch_incoming(m.clone()); }
-                        else if let Some(c) = u.get("callback_query").filter(|c| c.is_object()) { bot.dispatch_callback(c.clone()); }
+                    for u in o.data.get_mut("result").and_then(Value::as_array_mut).into_iter().flatten() {
+                        if let Some(m) = u.get_mut("message").filter(|m| m.is_object()) { bot.dispatch_incoming(m.take()); }
+                        else if let Some(c) = u.get_mut("callback_query").filter(|c| c.is_object()) { bot.dispatch_callback(c.take()); }
                         if let Some(uid) = u["update_id"].as_i64() { hi = hi.max(uid + 1); }
                     }
                     if hi > offset {
@@ -562,7 +562,7 @@ pub fn run_supervisor(_state_dir: PathBuf, shared: Arc<Shared>, rx: mpsc::Receiv
 struct Attachment { kind: &'static str, id: String, size: Option<u64>, filename: String, mime: String }
 
 fn extract_attachment(msg: &Value) -> Option<Attachment> {
-    for (kind, item) in [("photo", msg["photo"].as_array().and_then(|a| a.last())), ("document", msg.get("document")), ("voice", msg.get("voice")), ("audio", msg.get("audio")), ("video", msg.get("video")), ("animation", msg.get("animation"))] {
+    for (kind, item) in [("photo", msg["photo"].as_array().and_then(|a| a.last())), ("document", msg.get("document")), ("voice", msg.get("voice")), ("audio", msg.get("audio")), ("video", msg.get("video")), ("video_note", msg.get("video_note")), ("animation", msg.get("animation"))] {
         if let Some(obj) = item {
             if let Some(id) = obj["file_id"].as_str().filter(|s| !s.is_empty()) {
                 return Some(Attachment { kind, id: id.into(), size: obj["file_size"].as_u64(), filename: obj["file_name"].as_str().unwrap_or("").into(), mime: obj["mime_type"].as_str().unwrap_or("").into() });

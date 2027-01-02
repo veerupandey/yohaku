@@ -165,8 +165,7 @@ impl AcMatcher {
         let mut q = VecDeque::new();
         for &(b, nxt) in &tmp_edges[0] { root[b as usize] = nxt; q.push_back(nxt as usize); }
         while let Some(u) = q.pop_front() {
-            let children = tmp_edges[u].clone();
-            for (b, v) in children {
+            for &(b, v) in &tmp_edges[u] {
                 let mut f = fail[u];
                 while f != 0 && !tmp_edges[f as usize].iter().any(|&(c, _)| c == b) { f = fail[f as usize]; }
                 let fv = if f == 0 { root[b as usize] } else { tmp_edges[f as usize].iter().find(|&&(c, _)| c == b).map_or(0, |&(_, x)| x) };
@@ -459,7 +458,7 @@ fn update_index(state_dir: &Path, name: &str, insert: bool) -> Result<bool> {
     let mut names = list_names(state_dir);
     let changed = if insert { let add = !names.iter().any(|n| n == name); if add { names.push(name.to_owned()); names.sort(); } add }
     else { let b = names.len(); names.retain(|n| n != name); names.len() != b };
-    if changed { write_json(&state_dir.join("secrets-index.json"), &names, true)?; }
+    if changed || insert { write_json(&state_dir.join("secrets-index.json"), &names, true)?; }
     Ok(changed)
 }
 

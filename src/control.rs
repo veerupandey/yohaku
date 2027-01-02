@@ -74,12 +74,7 @@ impl RoutePolicy {
 
 // ---- Cross-Process Kernel-Managed Session & Health Locks (RAII, thread-reentrant) ----
 
-enum LockHandle {
-    File(File),
-    #[cfg(not(unix))]
-    Sentinel(PathBuf),
-}
-struct HeldLock { refs: usize, handle: LockHandle }
+struct HeldLock { refs: usize, file: File }
 thread_local! { static HELD_LOCKS: RefCell<HashMap<PathBuf, HeldLock>> = RefCell::new(HashMap::new()); }
 pub struct SessionLockGuard { key: PathBuf, _not_send: PhantomData<*const ()> }
 
@@ -90,13 +85,7 @@ impl Drop for SessionLockGuard {
             if let Some(entry) = m.get_mut(&self.key) {
                 entry.refs = entry.refs.saturating_sub(1);
                 if entry.refs == 0 {
-                    if let Some(removed) = m.remove(&self.key) {
-                        match removed.handle {
-                            LockHandle::File(f) => { let _ = f.unlock(); drop(f); }
-                            #[cfg(not(unix))]
-                            LockHandle::Sentinel(p) => { let _ = fs::remove_file(p); }
-                        }
-                    }
+                    if let Some(h) = m.remove(&self.key) { let _ = h.file.unlock(); }
                 }
             }
         });
@@ -126,7 +115,7 @@ pub(crate) fn acquire_flock(lock_path: &Path, wait_ms: u64, busy_msg: &str) -> R
     loop {
         match file.try_lock() {
             Ok(()) => {
-                HELD_LOCKS.with(|m| { m.borrow_mut().insert(key.clone(), HeldLock { refs: 1, handle: LockHandle::File(file) }); });
+                HELD_LOCKS.with(|m| { m.borrow_mut().insert(key.clone(), HeldLock { refs: 1, file }); });
                 return Ok(SessionLockGuard { key, _not_send: PhantomData });
             }
             Err(fs::TryLockError::WouldBlock) => {
@@ -139,33 +128,7 @@ pub(crate) fn acquire_flock(lock_path: &Path, wait_ms: u64, busy_msg: &str) -> R
 }
 
 pub fn acquire_session_lock(paths: &SessionPaths, wait_ms: u64) -> Result<SessionLockGuard> {
-    acquire_lock_file(&paths.lock_path(), wait_ms, &format!("session '{}' is locked by another active turn", paths.session_id))
-}
-
-fn acquire_lock_file(lock_path: &Path, wait_ms: u64, busy_msg: &str) -> Result<SessionLockGuard> {
-    #[cfg(unix)]
-    { acquire_flock(lock_path, wait_ms, busy_msg) }
-    #[cfg(not(unix))]
-    {
-        use std::io::Write;
-        let key = lock_key(lock_path)?;
-        if let Some(g) = reenter_lock(&key) { return Ok(g); }
-        let deadline = Instant::now() + Duration::from_millis(wait_ms);
-        loop {
-            match OpenOptions::new().write(true).create_new(true).open(lock_path) {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "{}", std::process::id()); let _ = f.flush();
-                    HELD_LOCKS.with(|m| { m.borrow_mut().insert(key.clone(), HeldLock { refs: 1, handle: LockHandle::Sentinel(lock_path.to_path_buf()) }); });
-                    return Ok(SessionLockGuard { key, _not_send: PhantomData });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if Instant::now() >= deadline { bail!("{busy_msg}"); }
-                    thread::sleep(Duration::from_millis(15));
-                }
-                Err(e) => return Err(e).with_context(|| format!("acquire lock {}", lock_path.display())),
-            }
-        }
-    }
+    acquire_flock(&paths.lock_path(), wait_ms, &format!("session '{}' is locked by another active turn", paths.session_id))
 }
 
 // ---- Legacy v0.5.5-v0.6.1 Rewind Journal Crash Recovery ----
@@ -353,7 +316,7 @@ fn provider_health_seq_path(state_dir: &Path) -> PathBuf { state_dir.join(".prov
 pub fn profile_base_name(spec: &str) -> &str { spec.trim().split([':', '@']).next().unwrap_or("").trim() }
 pub fn format_health_key(key: &str) -> &str { key.strip_prefix("profile:").or_else(|| key.strip_prefix("spec:")).unwrap_or(key) }
 fn health_keys(spec: &str) -> [String; 2] { let t = spec.trim(); [format!("profile:{}", profile_base_name(t)), format!("spec:{t}")] }
-fn lock_health(state_dir: &Path) -> Result<SessionLockGuard> { acquire_lock_file(&state_dir.join(".provider-health.lock"), 1_000, "provider-health lock busy") }
+fn lock_health(state_dir: &Path) -> Result<SessionLockGuard> { acquire_flock(&state_dir.join(".provider-health.lock"), 1_000, "provider-health lock busy") }
 
 fn read_or_default<T: Default>(p: &Path, parse: impl FnOnce(&str) -> Result<T>) -> Result<T> {
     match fs::read_to_string(p) {

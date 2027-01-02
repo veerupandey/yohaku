@@ -25,7 +25,12 @@ fn run_accept_loop(listener: TcpListener, stop: &AtomicBool, deadline: Option<In
     while !stop.load(Ordering::Relaxed) && deadline.is_none_or(|d| Instant::now() < d) {
         match listener.accept() {
             Ok((stream, _)) => { let _ = stream.set_nonblocking(false); on_stream(stream); }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(35)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                #[cfg(unix)]
+                crate::daemon::wait_listener_ready(&listener, 250);
+                #[cfg(not(unix))]
+                thread::sleep(Duration::from_millis(35));
+            }
             Err(_) => break,
         }
     }

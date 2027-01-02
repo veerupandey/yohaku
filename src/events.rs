@@ -1,7 +1,7 @@
-use crate::session::{floor_char_boundary, now_ms, read_json, sanitize_session_id, write_json, SessionPaths};
+use crate::session::{floor_char_boundary, now_ms, read_json, sanitize_session_id, str_array, write_json, SessionPaths};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
+use std::{collections::HashSet, fs, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
 
 static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -81,14 +81,10 @@ pub fn ack(path: &Path) -> std::io::Result<()> {
     match fs::remove_file(path) { Ok(()) => Ok(()), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e) }
 }
 
-pub fn adopted_ids(state_dir: &Path, session: &str) -> Vec<String> {
+pub fn adopted_ids(state_dir: &Path, session: &str) -> HashSet<String> {
     let paths = SessionPaths::from_root(state_dir, session);
-    let mut ids: Vec<String> = read_json(&adopted_path(&paths)).unwrap_or_default();
-    for msg in paths.load_history().into_iter().flatten() {
-        for id in msg["event_ids"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) {
-            if !ids.iter().any(|x| x == id) { ids.push(id.to_owned()); }
-        }
-    }
+    let mut ids: HashSet<String> = read_json(&adopted_path(&paths)).unwrap_or_default();
+    for msg in paths.load_history().into_iter().flatten() { ids.extend(str_array(&msg["event_ids"])); }
     ids
 }
 

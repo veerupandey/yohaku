@@ -184,8 +184,7 @@ fn send_single_file_api(base: &str, token: &str, chat_id: i64, name: &str, bytes
 }
 
 /// RAII typing-indicator handle using interruptible `recv_timeout(4s)` (zero 10 Hz polling sleeps).
-pub struct TypingGuard(Option<mpsc::Sender<()>>);
-impl Drop for TypingGuard { fn drop(&mut self) { drop(self.0.take()); } }
+pub struct TypingGuard { _tx: mpsc::Sender<()> }
 
 pub fn start_typing(api_base: &str, token: &str, chat_id: i64) -> TypingGuard {
     let (tx, rx) = mpsc::channel();
@@ -194,7 +193,7 @@ pub fn start_typing(api_base: &str, token: &str, chat_id: i64) -> TypingGuard {
         let _ = http_fast().post(&url).json(&json!({"chat_id": chat_id, "action": "typing"})).send();
         if !matches!(rx.recv_timeout(Duration::from_secs(4)), Err(mpsc::RecvTimeoutError::Timeout)) { break; }
     });
-    TypingGuard(Some(tx))
+    TypingGuard { _tx: tx }
 }
 
 pub fn is_silent_reply(reply: &str) -> bool { matches!(reply.trim().to_ascii_lowercase().as_str(), "" | "no_reply" | "[no_reply]" | "[silent]" | "[empty]") }

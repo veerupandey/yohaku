@@ -1,4 +1,4 @@
-use crate::{agent::{self, AgentOptions}, daemon::Shared, model::{ModelClient, ProviderConfig}, secrets, session::{ceil_char_boundary, env_parse, env_str, floor_char_boundary, list_sessions, now_ms, sanitize_session_id, write_atomic, write_json, Meter, SessionPaths}};
+use crate::{agent::{self, AgentOptions}, daemon::Shared, model::{ModelClient, ProviderConfig}, secrets, session::{ceil_char_boundary, env_parse, env_str, floor_char_boundary, list_sessions_meta, now_ms, read_json, sanitize_session_id, write_atomic, write_json, Meter, SessionPaths}};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -203,18 +203,17 @@ pub fn archive_and_trim_history_mtr_with_map(
     let mut pref_sums = vec![0u64; history.len() + 1];
     for (i, &t) in msg_toks.iter().enumerate() { pref_sums[i + 1] = pref_sums[i] + t; }
 
-    type PrefixOut = (Vec<Value>, Vec<Option<usize>>, u64, Option<(usize, usize)>);
+    type PrefixOut = (Vec<Value>, Vec<Option<usize>>, Option<(usize, usize)>);
     let prefix_with_archive = |cut_idx: usize, obj_cap: Option<usize>| -> PrefixOut {
-        let (mut c, mut src, mut pref_tok, mut pinned) = (Vec::new(), Vec::new(), 0u64, false);
+        let (mut c, mut src, mut pinned) = (Vec::new(), Vec::new(), false);
         if let Some(oi) = active_owner.filter(|&i| i < cut_idx) {
             let mut obj = history[oi].clone();
-            let untouched = obj_cap.is_none_or(|cap| !bound_message_content(&mut obj, cap, &archive));
-            if oi == 0 && untouched { pref_tok = msg_toks[0]; }
+            if let Some(cap) = obj_cap { bound_message_content(&mut obj, cap, &archive); }
             c.push(obj); src.push(Some(oi)); pinned = true;
         }
         let dropped = cut_idx.saturating_sub(usize::from(pinned));
         let notice = (dropped > 0).then(|| { let ni = c.len(); c.push(json!({"role": "user", "content": long_notice(dropped)})); src.push(None); (ni, dropped) });
-        (c, src, pref_tok, notice)
+        (c, src, notice)
     };
     let score_prefix = |cut_idx: usize, obj_cap: Option<usize>| -> (u64, u64, usize, u64) {
         let (mut tok, mut pref_tok, mut pinned) = (0u64, 0u64, false);
@@ -257,15 +256,14 @@ pub fn archive_and_trim_history_mtr_with_map(
         (tok, pref_tok)
     };
     let materialize_baseline = || -> (Vec<Value>, Vec<Option<usize>>) {
-        let (mut h0, mut src, _, notice_meta) = prefix_with_archive(last_grp.0, Some(base_obj_cap));
+        let (mut h0, mut src, notice_meta) = prefix_with_archive(last_grp.0, Some(base_obj_cap));
         for (off, msg) in history[last_grp.0..last_grp.1].iter().enumerate() {
             let mut m = msg.clone();
             if let Some(c) = base_cap(last_grp.0 + off) { bound_message_content(&mut m, c, &archive); }
             h0.push(m); src.push(Some(last_grp.0 + off));
         }
-        if estimate_history_tokens(&h0) >= cap_tok {
-            if let Some((ni, dropped)) = notice_meta { h0[ni] = json!({"role": "user", "content": short_notice(dropped)}); }
-        }
+        if estimate_history_tokens(&h0) < cap_tok { return (h0, src); }
+        if let Some((ni, dropped)) = notice_meta { h0[ni] = json!({"role": "user", "content": short_notice(dropped)}); }
         if estimate_history_tokens(&h0) >= cap_tok {
             for m in &mut h0 {
                 if let Some(obj) = m.as_object_mut() { obj.remove("images"); }
@@ -326,7 +324,7 @@ pub fn archive_and_trim_history_mtr_with_map(
             (c, (0..history.len()).map(Some).collect())
         }
         TrimKind::SuffixGroups { cut_grp, cap_last_tools } => {
-            let (mut c, mut src, _, _) = prefix_with_archive(groups[cut_grp].0, None);
+            let (mut c, mut src, _) = prefix_with_archive(groups[cut_grp].0, None);
             for (gi, &(gs, ge)) in groups.iter().enumerate().skip(cut_grp) {
                 let cap_tools = cap_last_tools || gi + 1 < groups.len();
                 for (off, m) in history[gs..ge].iter().enumerate() {
@@ -394,22 +392,20 @@ pub fn clear_session_cursor(state_dir: &Path, session_id: &str) {
 pub fn find_eligible_sessions(state_dir: &Path, active: &[String], idle_s: u64, min_turns: u64, current_ms: u64) -> Vec<String> {
     let busy: HashSet<&str> = active.iter().map(String::as_str).collect();
     let state = load_state(state_dir);
-    list_sessions(state_dir).unwrap_or_default().into_iter().filter(|sid| {
+    list_sessions_meta(state_dir, None).unwrap_or_default().into_iter().filter(|(mtime, len, sid)| {
         if busy.contains(sid.as_str()) { return false; }
-        if idle_s > 0 && state.backoff.get(sid).is_some_and(|&(_, next_ms)| current_ms < next_ms) { return false; }
-        let p = SessionPaths::from_root(state_dir, sid);
         if idle_s > 0 {
-            let mtime = fs::metadata(&p.history).and_then(|m| m.modified()).ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(current_ms, |d| d.as_millis() as u64);
-            if current_ms.saturating_sub(mtime) < idle_s * 1000 { return false; }
+            if state.backoff.get(sid).is_some_and(|&(_, next_ms)| current_ms < next_ms) { return false; }
+            let mt = mtime.duration_since(UNIX_EPOCH).map_or(current_ms, |d| d.as_millis() as u64);
+            if *len == 0 || current_ms.saturating_sub(mt) < idle_s * 1000 { return false; }
         }
-        let turns = p.load_meter().turns;
+        let turns = read_json::<Meter>(&state_dir.join("sessions").join(sanitize_session_id(sid)).join("meter.json")).map_or(0, |m| m.turns);
         turns > 0 && turns >= state.cursors.get(sid).copied().unwrap_or(0).saturating_add(min_turns)
-    }).collect()
+    }).map(|(_, _, sid)| sid).collect()
 }
 
 pub fn consolidate(state_dir: &Path, base_provider: &ProviderConfig, base_options: &AgentOptions, requested: Option<&str>, active: &[String], trigger: &str, shared: Option<&Shared>) -> Result<String> {
-    let cap = env_parse("YOHAKU_CONSOLIDATE_MAX_ROUNDS", 50usize).clamp(1, 1000);
+    let cap = env_parse("YOHAKU_CONSOLIDATE_MAX_ROUNDS", 50usize);
     consolidate_with_max_rounds(state_dir, base_provider, base_options, requested, active, trigger, shared, cap)
 }
 
@@ -448,7 +444,7 @@ fn consolidate_with_max_rounds(state_dir: &Path, base_provider: &ProviderConfig,
     let mut provider = base_provider.clone();
     if let Some(m) = env_str("YOHAKU_MEMORY_MODEL") { provider.model = m; }
     let mut opts = base_options.clone();
-    opts.max_rounds = max_rounds.clamp(1, 1000);
+    opts.max_rounds = max_rounds.clamp(1, agent::MAX_ALLOWED_ROUNDS);
     opts.checkpoint_rounds = 0;
 
     let worker = SessionPaths::from_root(state_dir, CONSOLIDATOR_SESSION);
