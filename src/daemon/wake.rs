@@ -188,8 +188,9 @@ impl Shared {
 
     pub(crate) fn start_ask(self: &Arc<Self>, session: &str, question: String, options: Vec<String>, ttl: Option<u64>) -> Result<Value> {
         anyhow::ensure!(!question.trim().is_empty() && !options.is_empty(), "ask requires a question and at least one option");
-        let (sid, ttl_s, ask_id) = (session::sanitize_session_id(session), ttl.unwrap_or(300).clamp(30, 1800), format!("q-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        let (sid, ask_id) = (session::sanitize_session_id(session), format!("q-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
         if let Some(ctx) = self.resolve_telegram_send_ctx(&sid) {
+            let ttl_s = ttl.unwrap_or(86_400).clamp(30, 86_400);
             let msg_id = telegram::send_inline_keyboard(&ctx.api_base, &ctx.token, ctx.chat_id, &question, &ask_id, &options)?;
             if msg_id > 0 { self.record_telegram_messages(&ctx, &sid, &[msg_id]); }
             let mut map = self.pending_asks.lock().unwrap();
@@ -197,6 +198,7 @@ impl Shared {
             map.insert(ask_id.clone(), PendingAsk { session: sid, question, options, expires_at: Instant::now() + Duration::from_secs(ttl_s), chat_id: ctx.chat_id, message_id: msg_id });
             return Ok(json!({"id": ask_id, "status": "pending", "channel": "telegram", "expires_in_s": ttl_s}));
         }
+        let ttl_s = ttl.unwrap_or(300).clamp(30, 1800);
         let (sh, sid2, q2, id2) = (self.clone(), sid.clone(), question.clone(), ask_id.clone());
         let hook: handoff::DoneHook = Arc::new(move |choice| sh.wake_ask_answer(&sid2, &id2, &q2, choice));
         match self.handoff_hub.register_ask(&question, options, ttl_s, Some(hook))? {

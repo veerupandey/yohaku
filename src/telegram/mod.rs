@@ -320,9 +320,11 @@ impl TelegramBot {
     }
 
     fn prepare_prompt(&self, session: &str, msg_id: Option<i64>, msg: &Value, attachment: Option<Attachment>) -> Result<(String, Vec<String>)> {
-        let (mut saved, mut images) = (None, Vec::new());
-        if let Some(att) = attachment.filter(|a| a.size.is_none_or(|s| s as usize <= MAX_FILE_BYTES)) {
-            if let Some(fp) = tg_json_api(&self.api_base, &self.token, "getFile", &json!({"file_id": att.id}))?["file_path"].as_str() {
+        let (mut saved, mut images, mut oversized) = (None, Vec::new(), false);
+        if let Some(att) = attachment {
+            if att.size.is_some_and(|s| s as usize > MAX_FILE_BYTES) {
+                oversized = true;
+            } else if let Some(fp) = tg_json_api(&self.api_base, &self.token, "getFile", &json!({"file_id": att.id}))?["file_path"].as_str() {
                 let resp = http_client().get(format!("{}/file/bot{}/{fp}", self.api_base, self.token)).send().map_err(|e| anyhow::anyhow!("Telegram file download failed: {}", e.without_url()))?;
                 if !resp.status().is_success() { bail!("Telegram file download HTTP {}", resp.status()); }
                 let mut bytes = Vec::new();
@@ -339,7 +341,12 @@ impl TelegramBot {
                 saved = Some(dest.display().to_string());
             }
         }
-        Ok((build_user_prompt(msg, saved.as_deref()), images))
+        let mut prompt = build_user_prompt(msg, saved.as_deref());
+        if oversized {
+            if !prompt.is_empty() { prompt.push_str("\n\n"); }
+            prompt.push_str("[Attachment not downloaded: exceeds Telegram's 20 MiB bot limit]");
+        }
+        Ok((prompt, images))
     }
 
     #[cfg(test)]
@@ -567,8 +574,8 @@ fn extract_attachment(msg: &Value) -> Option<Attachment> {
 
 pub fn build_user_prompt(msg: &Value, saved_path: Option<&str>) -> String {
     let mut parts = Vec::new();
-    let quote = msg["reply_to_message"]["text"].as_str().or_else(|| msg["reply_to_message"]["caption"].as_str()).map_or("", str::trim);
-    if !quote.is_empty() { parts.push(format!("[Replying to: {}]", json!(&quote[..floor_char_boundary(quote, 600)]))); }
+    let quote = msg["quote"]["text"].as_str().or_else(|| msg["reply_to_message"]["text"].as_str()).or_else(|| msg["reply_to_message"]["caption"].as_str()).map_or("", str::trim);
+    if !quote.is_empty() { parts.push(format!("[Replying to: {}]", json!(&quote[..floor_char_boundary(quote, 4096)]))); }
     let text = msg["text"].as_str().or_else(|| msg["caption"].as_str()).map_or("", str::trim);
     if !text.is_empty() { parts.push(text.to_owned()); }
     if let Some(p) = saved_path { parts.push(format!("[Incoming attachment saved at: {p}]")); }

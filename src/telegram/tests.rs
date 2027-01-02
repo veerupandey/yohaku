@@ -12,6 +12,17 @@ fn markdown_to_html_formats_and_escapes() {
 fn build_user_prompt_includes_quote_and_attachment() {
     let p = build_user_prompt(&json!({"text": "123456", "reply_to_message": {"text": "Enter verification code"}}), Some("/tmp/audit-report.pdf"));
     assert!(p.contains("[Replying to:") && p.contains("123456") && p.contains("/tmp/audit-report.pdf"));
+    // Prefers highlighted quote.text over full reply_to_message, and keeps long quotes (>600 B up to 4096 B).
+    let long = "x".repeat(1200);
+    let q = build_user_prompt(&json!({"text": "why?", "quote": {"text": long}, "reply_to_message": {"text": "full"}}), None);
+    assert!(q.contains(&long) && !q.contains("full"));
+    // >20 MiB attachment produces explicit notice instead of silently vanishing.
+    let dir = TempDir::new("yh-tg-big");
+    let shared = Arc::new(Shared::new(dir.to_path_buf(), mock_provider("http://127.0.0.1:1", "m"), AgentOptions::default(), "tok".into()));
+    let bot = make_paired_test_bot("T", "http://127.0.0.1:1".into(), shared, 42, "s");
+    let big = Attachment { kind: "document", id: "fid".into(), size: Some((MAX_FILE_BYTES + 1) as u64), filename: "big.zip".into(), mime: "application/zip".into() };
+    let (out, imgs) = bot.prepare_prompt("s", Some(1), &json!({}), Some(big)).unwrap();
+    assert!(imgs.is_empty() && out.contains("20 MiB"));
 }
 
 fn make_test_png(color_type: u8, rgba_or_rgb_pixels: &[u8], trns: Option<&[u8]>) -> Vec<u8> {
@@ -205,9 +216,10 @@ fn telegram_inline_ask_callback_is_owner_gated_and_single_use() {
     shared.set_telegram_target("s-ask", 42, 1);
 
     let bot = Arc::new(make_paired_test_bot("T", format!("http://127.0.0.1:{tg_port}"), shared.clone(), 42, "s-ask"));
-    let res = shared.start_ask("s-ask", "Publish release?".into(), vec!["Ship".into(), "Hold".into()], Some(60)).unwrap();
+    let res = shared.start_ask("s-ask", "Publish release?".into(), vec!["Ship".into(), "Hold".into()], None).unwrap();
     assert_eq!(res["status"], "pending");
     assert_eq!(res["channel"], "telegram");
+    assert_eq!(res["expires_in_s"], 86_400);
     let ask_id = res["id"].as_str().unwrap().to_owned();
 
     // Unauthorized user click, wrong message_id, and out-of-range index must NOT burn the pending ask.

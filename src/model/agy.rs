@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{collections::BTreeMap, fs, io::{BufRead, BufReader, Read}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 
 const EFFORT_SUFFIXES: &[&str] = &["-xhigh", "-high", "-medium", "-low", "-max", "-minimal", "-none"];
-const STRIP_ENV: &[&str] = &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "TELEGRAM_BOT_TOKEN", "YOHAKU_MODEL_KEY"];
+const STRIP_ENV: &[&str] = &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "TELEGRAM_BOT_TOKEN", "YOHAKU_MODEL_KEY", "YOHAKU_ATIF_PATH"];
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -35,13 +35,48 @@ pub(crate) fn build_agy_prompt(paths: &SessionPaths, history: &[Value], resuming
         chunks.push(line);
     }
     chunks.reverse();
-    let mut out = if resuming { String::new() } else { format!("[Yohaku session '{}' | workspace: {} | outbox: {} | inbox: {}]\n", paths.session_id, paths.workspace.display(), paths.outbox.display(), paths.inbox.display()) };
+    let mut out = if resuming { String::new() } else {
+        let (_, red) = crate::secrets::resolve_with_redactor(&paths.root);
+        let (gm, sm) = (
+            crate::memory::load_bounded_memory_with_redactor(&paths.global_memory, crate::memory::MEMORY_MAX_BYTES, &red),
+            crate::memory::load_bounded_memory_with_redactor(&paths.memory, crate::memory::MEMORY_MAX_BYTES, &red),
+        );
+        let skills = crate::session::list_skills(&paths.root);
+        let skill_s = if skills.is_empty() { String::new() } else { format!(" | skills: {}", skills.join(", ")) };
+        let mut hdr = format!(
+            "[Yohaku session '{}' | workspace: {} | outbox: {} | inbox: {} | history: {}]\n\
+             [State env: $YOHAKU_STATE_DIR, $YOHAKU_GLOBAL_MEMORY, $YOHAKU_MEMORY, $YOHAKU_MEMORY_DIR, $YOHAKU_SKILLS{skill_s}. Host CLI: `yohaku notify|react|emit|schedule|browser|handoff browser|handoff ask|chat -s <worker>` (`--help`).]\n",
+            paths.session_id, paths.workspace.display(), paths.outbox.display(), paths.inbox.display(), paths.history.display(),
+        );
+        if !gm.trim().is_empty() { hdr.push_str(&format!("[Global memory]\n{}\n", gm.trim())); }
+        if !sm.trim().is_empty() { hdr.push_str(&format!("[Session memory]\n{}\n", sm.trim())); }
+        hdr
+    };
     if !chunks.is_empty() {
         let (h, f) = if resuming { ("[Turns on another model since last agy reply:]\n", "\n[End delta]\n\n") } else { ("[Prior conversation context:]\n", "\n[End prior context]\n\n") };
         out.push_str(h); out.push_str(&chunks.join("\n")); out.push_str(f);
     }
     out.push_str(cur);
     out
+}
+
+fn image_notes(paths: &SessionPaths, history: &[Value]) -> String {
+    use base64::Engine;
+    let Some(m) = history.last().filter(|m| !m["content"].as_str().unwrap_or("").contains("[Incoming attachment saved at:")) else { return String::new() };
+    let mut notes = String::new();
+    for (i, u) in m["images"].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate() {
+        if let Some((raw_ext, b64)) = u.strip_prefix("data:image/").and_then(|r| r.split_once(";base64,")) {
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else { continue };
+            let ext: String = match raw_ext { "jpeg" => "jpg".into(), s => s.chars().filter(char::is_ascii_alphanumeric).take(8).collect() };
+            let ext = if ext.is_empty() { "img" } else { &ext };
+            let _ = fs::create_dir_all(&paths.inbox);
+            let p = paths.inbox.join(format!("agy-{}-{i}.{ext}", crate::session::now_ms()));
+            if fs::write(&p, bytes).is_ok() { notes.push_str(&format!("\n[Attached image: {}]", p.display())); }
+        } else {
+            notes.push_str(&format!("\n[Attached image: {u}]"));
+        }
+    }
+    notes
 }
 
 fn kill_child_pid(pid: u32) {
@@ -115,8 +150,21 @@ fn invoke_agy(cfg: &ProviderConfig, paths: &SessionPaths, prompt: &str, conv_id:
     if let Some(e) = eff_arg { cmd.args(["--effort", e]); }
     if let Some(cid) = conv_id { cmd.args(["--conversation", cid]); }
     if cfg.agy_skip_permissions { cmd.arg("--dangerously-skip-permissions"); } else { cmd.args(["--mode", "auto"]); }
-    cmd.current_dir(&paths.workspace).env("YOHAKU_WORKSPACE", &paths.workspace).env("YOHAKU_OUTBOX", &paths.outbox).env("YOHAKU_INBOX", &paths.inbox).env("YOHAKU_SESSION", &paths.session_id)
+    cmd.current_dir(&paths.workspace)
+        .env("YOHAKU_WORKSPACE", &paths.workspace).env("YOHAKU_OUTBOX", &paths.outbox).env("YOHAKU_INBOX", &paths.inbox).env("YOHAKU_SESSION", &paths.session_id)
+        .env("YOHAKU_STATE_DIR", &paths.root).env("YOHAKU_HISTORY", &paths.history)
+        .env("YOHAKU_MEMORY", &paths.memory).env("YOHAKU_GLOBAL_MEMORY", &paths.global_memory)
+        .env("YOHAKU_MEMORY_DIR", &paths.memory_dir).env("YOHAKU_SKILLS", &paths.skills_dir)
+        .env("YOHAKU_SESSIONS", &paths.sessions_dir).env("YOHAKU_SCHEDULES", paths.root.join("schedules.json"))
+        .env("YOHAKU_CHROME_PROFILE", paths.root.join("chrome-profile"))
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(ep) = crate::chrome_cdp::discover(Some(&paths.root), None, None) {
+        cmd.env("YOHAKU_CHROME_CDP_URL", ep.ws_url).env("YOHAKU_CHROME_HTTP_URL", ep.http_url);
+    }
+    if let Some(bin_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        let mut p: Vec<PathBuf> = std::env::var_os("PATH").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default();
+        if !p.iter().any(|x| x == &bin_dir) { p.push(bin_dir); if let Ok(j) = std::env::join_paths(p) { cmd.env("PATH", j); } }
+    }
     for k in STRIP_ENV { cmd.env_remove(k); }
     for (k, _) in std::env::vars() { if k.starts_with("YOHAKU_SECRET_") { cmd.env_remove(k); } }
     #[cfg(unix)]
@@ -126,7 +174,12 @@ fn invoke_agy(cfg: &ProviderConfig, paths: &SessionPaths, prompt: &str, conv_id:
     let (pid, stdout, stderr, done) = (child.id(), child.stdout.take().context("capture agy stdout")?, child.stderr.take().context("capture agy stderr")?, AtomicBool::new(false));
     let (mut new_cid, mut steps, mut fallback_streamed, mut res_ev) = (conv_id.unwrap_or("").to_owned(), BTreeMap::<u64, AgyStep>::new(), String::new(), None::<Value>);
     let err_out = thread::scope(|scope| {
-        let eh = scope.spawn(move || { let mut b = Vec::new(); let _ = stderr.take(8192).read_to_end(&mut b); String::from_utf8_lossy(&b).trim().to_owned() });
+        let eh = scope.spawn(move || {
+            let (mut s, mut b) = (stderr, Vec::new());
+            let _ = s.by_ref().take(8192).read_to_end(&mut b);
+            let _ = std::io::copy(&mut s, &mut std::io::sink());
+            String::from_utf8_lossy(&b).trim().to_owned()
+        });
         let dref = &done;
         scope.spawn(move || { while !dref.load(Ordering::Relaxed) { if cancelled.load(Ordering::Relaxed) { kill_child_pid(pid); break; } thread::sleep(Duration::from_millis(80)); } });
         let (mut line, mut rdr) = (String::new(), BufReader::new(stdout));
@@ -177,12 +230,16 @@ pub fn run_agy_turn(cfg: &ProviderConfig, paths: &SessionPaths, history: &[Value
     let (start, state_path) = (Instant::now(), agy_state_path(&paths.session_dir));
     let mut st: AgyState = read_json(&state_path).unwrap_or_default();
     let resuming = !st.conversation_id.is_empty();
-    let prompt = build_agy_prompt(paths, history, resuming, st.synced_history_len);
+    let img_notes = image_notes(paths, history);
+    let mut prompt = build_agy_prompt(paths, history, resuming, st.synced_history_len);
+    prompt.push_str(&img_notes);
     let inv = match invoke_agy(cfg, paths, &prompt, resuming.then_some(st.conversation_id.as_str()), effort, cancelled, on_event) {
         Ok(r) => r,
         Err(e) if resuming && !cancelled.load(Ordering::Relaxed) && { let m = format!("{e:#}").to_ascii_lowercase(); m.contains("conversation") && (m.contains("not found") || m.contains("no such") || m.contains("does not exist")) } => {
             let _ = fs::remove_file(&state_path); st = AgyState::default();
-            invoke_agy(cfg, paths, &build_agy_prompt(paths, history, false, 0), None, effort, cancelled, on_event)?
+            let mut fresh = build_agy_prompt(paths, history, false, 0);
+            fresh.push_str(&img_notes);
+            invoke_agy(cfg, paths, &fresh, None, effort, cancelled, on_event)?
         }
         Err(e) => return Err(e),
     };
@@ -296,5 +353,39 @@ esac"#).unwrap();
         let r4 = run_agy_turn(&cfg, &paths, &[json!({"role":"user","content":"NO_REPLY_RUN"})], None, &cancel, &mut |_| {}).unwrap();
         assert_eq!(r4.text, "NO_REPLY");
         assert!(crate::telegram::is_silent_reply(&r4.text));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_receives_full_env_memory_skills_images_and_drains_large_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("yh-agy-free");
+        let paths = SessionPaths::from_root(&dir, "agy-free");
+        paths.ensure_dirs().unwrap();
+        fs::write(&paths.global_memory, "prefer concise answers").unwrap();
+        fs::write(&paths.memory, "session note alpha").unwrap();
+        fs::write(paths.skills_dir.join("deploy.md"), "# deploy").unwrap();
+        let (dump, bin) = (dir.join("dump.txt"), dir.join("fake-agy-free.sh"));
+        fs::write(&bin, format!(r#"#!/bin/sh
+printf 'ENV:%s|%s|%s|%s|%s\nARGS:%s\n' "$YOHAKU_STATE_DIR" "$YOHAKU_MEMORY_DIR" "$YOHAKU_SKILLS" "$YOHAKU_SCHEDULES" "${{YOHAKU_ATIF_PATH:-STRIPPED}}" "$*" > "{}"
+head -c 20000 /dev/zero | tr '\0' 'E' >&2
+printf '%s\n' '{{"event":"result","result":{{"conversation_id":"c-free","status":"SUCCESS","response":"FREE_OK\n","usage":{{"input_tokens":10,"cache_read_tokens":5,"output_tokens":3}}}}}}'
+"#, dump.display())).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = ProviderConfig { protocol: Protocol::Agy, url: bin.display().to_string(), api_key: String::new(), model: "m".into(), effort: None, context_window: None, pricing: Default::default(), agy_skip_permissions: true };
+        let hist = vec![json!({"role": "user", "content": "inspect image", "images": ["data:image/png;base64,iVBORw0KGgo="]})];
+        let r = run_agy_turn(&cfg, &paths, &hist, None, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(r.text, "FREE_OK");
+        let seen = fs::read_to_string(&dump).unwrap();
+        assert!(seen.contains(&paths.root.display().to_string()) && seen.contains(&paths.memory_dir.display().to_string()) && seen.contains(&paths.skills_dir.display().to_string()));
+        assert!(seen.contains("prefer concise answers") && seen.contains("session note alpha") && seen.contains("deploy.md"));
+        assert!(seen.contains("[Attached image:") && seen.contains(".png]"), "missing materialized image path: {seen}");
+        assert!(fs::read_dir(&paths.inbox).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|x| x == "png")));
+
+        // Telegram messages that already include [Incoming attachment saved at: ...] must not duplicate inbox files.
+        let before = fs::read_dir(&paths.inbox).unwrap().count();
+        assert!(image_notes(&paths, &[json!({"role":"user","content":"hi\n\n[Incoming attachment saved at: /x.jpg]","images":["data:image/jpeg;base64,/9j/"]})]).is_empty());
+        assert_eq!(fs::read_dir(&paths.inbox).unwrap().count(), before);
     }
 }

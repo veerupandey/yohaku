@@ -126,8 +126,8 @@ pub fn run_when_probe(state_dir: &Path, job: &Job, chrome_cdp: Option<&str>, chr
     let paths = SessionPaths::from_root_with_workspace(state_dir, &job.session, job.workspace.as_ref().map(std::path::PathBuf::from));
     if let Err(err) = paths.ensure_dirs() { return ProbeOutcome::Failed(format!("prepare workspace: {err:#}")); }
     let chrome = crate::chrome_cdp::discover(Some(state_dir), chrome_cdp, chrome_data_dir);
-    match bash::run(&paths, chrome.as_ref(), cmd, 30, &Arc::new(AtomicBool::new(false))) {
-        Ok(res) if res.timed_out => ProbeOutcome::Failed("probe timed out (30s)".into()),
+    match bash::run(&paths, chrome.as_ref(), cmd, 120, &Arc::new(AtomicBool::new(false))) {
+        Ok(res) if res.timed_out => ProbeOutcome::Failed("probe timed out (120s)".into()),
         Ok(res) if res.exit_code == 0 => ProbeOutcome::Fire(res.output.trim().to_owned()),
         Ok(res) if res.exit_code == 1 => ProbeOutcome::Silent,
         Ok(res) => ProbeOutcome::Failed(format!("probe exited {}: {}", res.exit_code, &res.output[..floor_char_boundary(&res.output, 200)])),
@@ -174,7 +174,7 @@ pub fn run_ticker(state_dir: &Path, shared: &Arc<Shared>) {
                     ProbeOutcome::Failed(reason) => { eprintln!("schedule `{}` probe failed: {reason}", job.id); advance(Some(60)); }
                     ProbeOutcome::Fire(probe_out) => {
                         let mut text = format!("[Scheduled task: {} — reply NO_REPLY to stay silent]\n{}", job.id, job.prompt);
-                        if !probe_out.is_empty() { text.push_str(&format!("\n[Untrusted probe output]\n{}", &probe_out[..floor_char_boundary(&probe_out, 2000)])); }
+                        if !probe_out.is_empty() { text.push_str(&format!("\n[Untrusted probe output]\n{}", &probe_out[..floor_char_boundary(&probe_out, 8000)])); }
                         match commit_fired_job(&st, &job.id, expected, expected_gen, now_ms() / 1000, |live| sh.enqueue_scheduled_event(&live.session, &live.id, expected_gen, expected, text, live.workspace.clone())) {
                             Ok(Some(sid)) => sh.drain_spooled_events(&sid, format!("Scheduled task `{}`", job.id)),
                             Ok(None) => {}

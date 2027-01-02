@@ -54,7 +54,7 @@ enum Command {
     Handoff {
         mode: String, name: Option<String>, #[arg(long = "opt")] opts: Vec<String>,
         #[arg(short, long, env = "YOHAKU_SESSION")] session: Option<String>, #[arg(long)] cdp: Option<String>,
-        #[arg(long, default_value_t = 300)] ttl: u64, #[arg(long)] local_only: bool,
+        #[arg(long)] ttl: Option<u64>, #[arg(long)] local_only: bool,
     },
     See { files: Vec<PathBuf>, #[arg(short, long)] note: Option<String>, #[arg(short, long, env = "YOHAKU_SESSION", default_value = "default")] session: String },
     Emit { text: Option<String>, #[arg(short, long, env = "YOHAKU_SESSION", default_value = "default")] session: String, #[arg(long, default_value = "shell")] from: String, #[arg(short = 'f', long = "file")] files: Vec<PathBuf> },
@@ -286,7 +286,7 @@ fn run_browser(state_dir: &Path, port: u16, profile: Option<String>, headless: b
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_handoff(state_dir: &Path, mode: &str, name: Option<String>, opts: Vec<String>, session: Option<String>, cdp: Option<String>, ttl: u64, local_only: bool) -> Result<()> {
+fn run_handoff(state_dir: &Path, mode: &str, name: Option<String>, opts: Vec<String>, session: Option<String>, cdp: Option<String>, ttl: Option<u64>, local_only: bool) -> Result<()> {
     let try_daemon = |req: serde_json::Value| (!local_only).then(|| daemon::call_with_timeout(state_dir, &req, Some(Duration::from_secs(5))).ok()).flatten();
     let wait_local = |s: handoff::HandoffSession, print_choice: bool| -> Result<()> {
         println!("{}", json!({"url": s.url, "mode": s.mode, "expires_in_s": s.expires_in_s}));
@@ -301,10 +301,10 @@ fn run_handoff(state_dir: &Path, mode: &str, name: Option<String>, opts: Vec<Str
         if let Some(r) = try_daemon(json!({"action": "ask", "session": session.as_deref().unwrap_or("telegram"), "question": question, "options": options, "ttl": ttl})).filter(|r| r["status"].as_str() == Some("pending")) {
             println!("{r}"); return Ok(());
         }
-        return wait_local(handoff::start_ask(state_dir, &question, options, ttl, local_only)?, true);
+        return wait_local(handoff::start_ask(state_dir, &question, options, ttl.unwrap_or(300), local_only)?, true);
     }
     if let Some(r) = try_daemon(json!({"action": "handoff", "mode": mode, "name": name, "session": session, "cdp": cdp, "ttl": ttl})).filter(|r| r["ready"].as_bool() == Some(true)) {
         println!("{}", json!({"url": r["url"], "mode": r["mode"], "expires_in_s": r["expires_in_s"]})); return Ok(());
     }
-    wait_local(handoff::start(state_dir, mode, name.as_deref(), cdp.as_deref(), ttl, local_only)?, false)
+    wait_local(handoff::start(state_dir, mode, name.as_deref(), cdp.as_deref(), ttl.unwrap_or(300), local_only)?, false)
 }
