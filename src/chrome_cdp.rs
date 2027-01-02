@@ -18,12 +18,22 @@ pub struct ManagedBrowser {
 
 fn active_port_if_reachable(dir: &Path) -> Option<ChromeEndpoints> { from_devtools_active_port(dir).filter(|ep| port_reachable(&ep.http_url)) }
 
+fn managed_browser_for_dir(state_dir: &Path, profile_dir: &Path) -> Option<ChromeEndpoints> {
+    list_managed_browsers(state_dir).into_iter()
+        .find(|b| b.profile_dir == profile_dir)
+        .map(|b| ChromeEndpoints { ws_url: b.ws_url, http_url: b.http_url })
+}
+
 pub fn discover(state_dir: Option<&Path>, explicit_cdp: Option<&str>, explicit_data_dir: Option<&Path>) -> Option<ChromeEndpoints> {
     if let Some(ep) = explicit_cdp.map(str::to_owned).or_else(|| env_str("YOHAKU_CHROME_CDP_URL")).and_then(|r| parse_cdp_url(&r)) { return Some(ep); }
-    explicit_data_dir.map(Path::to_path_buf).into_iter()
-        .chain(env_str("YOHAKU_CHROME_DATA_DIR").map(PathBuf::from))
-        .chain(state_dir.map(|s| s.join("chrome-profile")))
-        .chain(default_browser_data_dirs_for(cfg!(target_os = "macos"), cfg!(target_os = "windows"), env_str("HOME").map(PathBuf::from).as_deref(), env_str("LOCALAPPDATA").map(PathBuf::from).as_deref()))
+    let data_dir = explicit_data_dir.map(Path::to_path_buf).or_else(|| env_str("YOHAKU_CHROME_DATA_DIR").map(PathBuf::from));
+    if let Some(ep) = data_dir.as_deref().and_then(|d| active_port_if_reachable(d).or_else(|| state_dir.and_then(|sd| managed_browser_for_dir(sd, d)))) { return Some(ep); }
+    if let Some(sd) = state_dir {
+        let def_dir = sd.join("chrome-profile");
+        if let Some(ep) = active_port_if_reachable(&def_dir).or_else(|| managed_browser_for_dir(sd, &def_dir)) { return Some(ep); }
+    }
+    default_browser_data_dirs_for(cfg!(target_os = "macos"), cfg!(target_os = "windows"), env_str("HOME").map(PathBuf::from).as_deref(), env_str("LOCALAPPDATA").map(PathBuf::from).as_deref())
+        .into_iter()
         .find_map(|d| active_port_if_reachable(&d))
         .or_else(|| probe_http_cdp("http://127.0.0.1:9222"))
 }
@@ -31,7 +41,10 @@ pub fn discover(state_dir: Option<&Path>, explicit_cdp: Option<&str>, explicit_d
 pub fn launch_browser_with_profile(state_dir: &Path, profile: Option<&str>, port: u16, headless: bool, initial_url: Option<&str>) -> Result<ChromeLaunch> {
     let profile_dir = resolve_profile_dir(state_dir, profile);
     fs::create_dir_all(&profile_dir)?;
-    if let Some(ep) = active_port_if_reachable(&profile_dir).or_else(|| (profile.is_none() && port > 0).then(|| probe_http_cdp(&format!("http://127.0.0.1:{port}"))).flatten()) {
+    if let Some(ep) = active_port_if_reachable(&profile_dir)
+        .or_else(|| managed_browser_for_dir(state_dir, &profile_dir))
+        .or_else(|| (profile.is_none() && port > 0).then(|| probe_http_cdp(&format!("http://127.0.0.1:{port}"))).flatten())
+    {
         if let Some(url) = initial_url {
             let enc: String = url::form_urlencoded::byte_serialize(url.as_bytes()).collect();
             let _ = http_fast().put(format!("{}/json/new?{enc}", ep.http_url.trim_end_matches('/'))).send();
@@ -267,6 +280,16 @@ mod tests {
 
         let dir = crate::test_util::TempDir::new("yh-breg");
         fs::create_dir_all(&dir).unwrap();
+        record_managed_browser(&dir, ManagedBrowser {
+            profile: "default".into(), profile_dir: dir.join("chrome-profile"), pid: Some(12345),
+            ws_url: ws_url.clone(), http_url: format!("http://127.0.0.1:{http_port}"), started_at_ms: now_ms(),
+        }).unwrap();
+        // discover() and launch_browser_with_profile() find live managed browsers in browsers.json even without DevToolsActivePort.
+        let found = discover(Some(&dir), None, None).unwrap();
+        assert_eq!(found.ws_url, ws_url);
+        let reused = launch_browser_with_profile(&dir, None, 9222, false, None).unwrap();
+        assert_eq!(reused.endpoints.ws_url, ws_url);
+
         record_managed_browser(&dir, ManagedBrowser {
             profile: "research".into(), profile_dir: dir.join("p"), pid: Some(12345),
             ws_url, http_url: format!("http://127.0.0.1:{http_port}"), started_at_ms: now_ms(),
