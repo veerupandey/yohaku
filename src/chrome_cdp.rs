@@ -16,22 +16,22 @@ pub struct ManagedBrowser {
     pub ws_url: String, pub http_url: String, pub started_at_ms: u64,
 }
 
-fn active_port_if_reachable(dir: &Path) -> Option<ChromeEndpoints> { from_devtools_active_port(dir).filter(|ep| port_reachable(&ep.http_url)) }
+// A stale port file may name a port another browser now owns; no HTTP reply is OK (WebSocket-only mode).
+fn active_port_if_reachable(dir: &Path) -> Option<ChromeEndpoints> {
+    from_devtools_active_port(dir).filter(|ep| port_reachable(&ep.http_url) && probe_http_cdp(&ep.http_url).is_none_or(|p| p.ws_url == ep.ws_url))
+}
 
-fn managed_browser_for_dir(state_dir: &Path, profile_dir: &Path) -> Option<ChromeEndpoints> {
-    list_managed_browsers(state_dir).into_iter()
-        .find(|b| b.profile_dir == profile_dir)
-        .map(|b| ChromeEndpoints { ws_url: b.ws_url, http_url: b.http_url })
+fn endpoint_for_dir(state_dir: Option<&Path>, dir: &Path) -> Option<ChromeEndpoints> {
+    active_port_if_reachable(dir).or_else(|| list_managed_browsers(state_dir?).into_iter()
+        .find(|b| b.profile_dir == dir)
+        .map(|b| ChromeEndpoints { ws_url: b.ws_url, http_url: b.http_url }))
 }
 
 pub fn discover(state_dir: Option<&Path>, explicit_cdp: Option<&str>, explicit_data_dir: Option<&Path>) -> Option<ChromeEndpoints> {
     if let Some(ep) = explicit_cdp.map(str::to_owned).or_else(|| env_str("YOHAKU_CHROME_CDP_URL")).and_then(|r| parse_cdp_url(&r)) { return Some(ep); }
     let data_dir = explicit_data_dir.map(Path::to_path_buf).or_else(|| env_str("YOHAKU_CHROME_DATA_DIR").map(PathBuf::from));
-    if let Some(ep) = data_dir.as_deref().and_then(|d| active_port_if_reachable(d).or_else(|| state_dir.and_then(|sd| managed_browser_for_dir(sd, d)))) { return Some(ep); }
-    if let Some(sd) = state_dir {
-        let def_dir = sd.join("chrome-profile");
-        if let Some(ep) = active_port_if_reachable(&def_dir).or_else(|| managed_browser_for_dir(sd, &def_dir)) { return Some(ep); }
-    }
+    let own = state_dir.map(|sd| sd.join("chrome-profile"));
+    if let Some(ep) = data_dir.into_iter().chain(own).find_map(|d| endpoint_for_dir(state_dir, &d)) { return Some(ep); }
     default_browser_data_dirs_for(cfg!(target_os = "macos"), cfg!(target_os = "windows"), env_str("HOME").map(PathBuf::from).as_deref(), env_str("LOCALAPPDATA").map(PathBuf::from).as_deref())
         .into_iter()
         .find_map(|d| active_port_if_reachable(&d))
@@ -41,8 +41,7 @@ pub fn discover(state_dir: Option<&Path>, explicit_cdp: Option<&str>, explicit_d
 pub fn launch_browser_with_profile(state_dir: &Path, profile: Option<&str>, port: u16, headless: bool, initial_url: Option<&str>) -> Result<ChromeLaunch> {
     let profile_dir = resolve_profile_dir(state_dir, profile);
     fs::create_dir_all(&profile_dir)?;
-    if let Some(ep) = active_port_if_reachable(&profile_dir)
-        .or_else(|| managed_browser_for_dir(state_dir, &profile_dir))
+    if let Some(ep) = endpoint_for_dir(Some(state_dir), &profile_dir)
         .or_else(|| (profile.is_none() && port > 0).then(|| probe_http_cdp(&format!("http://127.0.0.1:{port}"))).flatten())
     {
         if let Some(url) = initial_url {
@@ -158,7 +157,7 @@ pub fn resolve_profile_dir(state_dir: &Path, profile: Option<&str>) -> PathBuf {
 pub fn find_chrome_binary() -> Result<PathBuf> {
     if let Some(p) = env_str("YOHAKU_CHROME_BIN").map(PathBuf::from).filter(|p| p.is_file()) { return Ok(p); }
     let list: Vec<PathBuf> = if cfg!(target_os = "macos") {
-        ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"].into_iter().map(PathBuf::from).collect()
+        ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "/Applications/Comet.app/Contents/MacOS/Comet", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"].into_iter().map(PathBuf::from).collect()
     } else if cfg!(target_os = "windows") {
         let mut v: Vec<PathBuf> = [r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe", r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"].into_iter().map(PathBuf::from).collect();
         if let Some(l) = env_str("LOCALAPPDATA") { v.extend([PathBuf::from(&l).join(r"Google\Chrome\Application\chrome.exe"), PathBuf::from(&l).join(r"BraveSoftware\Brave-Browser\Application\brave.exe")]); }
@@ -201,7 +200,7 @@ fn port_reachable(http_url: &str) -> bool {
 fn default_browser_data_dirs_for(is_macos: bool, is_windows: bool, home: Option<&Path>, local_appdata: Option<&Path>) -> Vec<PathBuf> {
     if is_windows { return local_appdata.map(|l| ["Google/Chrome/User Data", "Microsoft/Edge/User Data", "BraveSoftware/Brave-Browser/User Data"].iter().map(|p| l.join(p)).collect()).unwrap_or_default(); }
     let Some(home) = home else { return Vec::new() };
-    let (base, list): (PathBuf, &[&str]) = if is_macos { (home.join("Library/Application Support"), &["Google/Chrome", "Google/Chrome Canary", "Chromium", "BraveSoftware/Brave-Browser", "Arc/User Data"]) } else { (home.join(".config"), &["google-chrome", "chromium", "BraveSoftware/Brave-Browser"]) };
+    let (base, list): (PathBuf, &[&str]) = if is_macos { (home.join("Library/Application Support"), &["Google/Chrome", "Google/Chrome Canary", "Chromium", "Comet", "Microsoft Edge", "BraveSoftware/Brave-Browser", "Arc/User Data"]) } else { (home.join(".config"), &["google-chrome", "chromium", "BraveSoftware/Brave-Browser"]) };
     list.iter().map(|p| base.join(p)).collect()
 }
 
@@ -284,11 +283,15 @@ mod tests {
             profile: "default".into(), profile_dir: dir.join("chrome-profile"), pid: Some(12345),
             ws_url: ws_url.clone(), http_url: format!("http://127.0.0.1:{http_port}"), started_at_ms: now_ms(),
         }).unwrap();
-        // discover() and launch_browser_with_profile() find live managed browsers in browsers.json even without DevToolsActivePort.
-        let found = discover(Some(&dir), None, None).unwrap();
+        // Live managed browsers are found via browsers.json without DevToolsActivePort (not via discover(): it reads env).
+        let found = endpoint_for_dir(Some(&dir), &dir.join("chrome-profile")).unwrap();
         assert_eq!(found.ws_url, ws_url);
         let reused = launch_browser_with_profile(&dir, None, 9222, false, None).unwrap();
         assert_eq!(reused.endpoints.ws_url, ws_url);
+        // Stale DevToolsActivePort whose ws_url disagrees with the live CDP server on that port must be rejected.
+        fs::create_dir_all(dir.join("stale")).unwrap();
+        fs::write(dir.join("stale/DevToolsActivePort"), format!("{http_port}\n/devtools/browser/other\n")).unwrap();
+        assert!(active_port_if_reachable(&dir.join("stale")).is_none());
 
         record_managed_browser(&dir, ManagedBrowser {
             profile: "research".into(), profile_dir: dir.join("p"), pid: Some(12345),

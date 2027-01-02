@@ -338,7 +338,9 @@ find_chrome_bin() {
   if [ "$OS" = "macos" ]; then
     for _p in "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
       "/Applications/Chromium.app/Contents/MacOS/Chromium" \
-      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"; do
+      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" \
+      "/Applications/Comet.app/Contents/MacOS/Comet" \
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"; do
       [ -x "$_p" ] && { printf '%s' "$_p"; return 0; }
     done
     for _p in "$HOME"/Library/Caches/ms-playwright/chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium; do
