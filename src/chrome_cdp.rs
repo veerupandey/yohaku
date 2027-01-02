@@ -16,9 +16,13 @@ pub struct ManagedBrowser {
     pub ws_url: String, pub http_url: String, pub started_at_ms: u64,
 }
 
+fn endpoint_alive(http_url: &str, ws_url: &str) -> bool {
+    port_reachable(http_url) && fetch_http_cdp(http_url).is_none_or(|p| p.ws_url == ws_url)
+}
+
 // A stale port file may name a port another browser now owns; no HTTP reply is OK (WebSocket-only mode).
 fn active_port_if_reachable(dir: &Path) -> Option<ChromeEndpoints> {
-    from_devtools_active_port(dir).filter(|ep| port_reachable(&ep.http_url) && probe_http_cdp(&ep.http_url).is_none_or(|p| p.ws_url == ep.ws_url))
+    from_devtools_active_port(dir).filter(|ep| endpoint_alive(&ep.http_url, &ep.ws_url))
 }
 
 fn endpoint_for_dir(state_dir: Option<&Path>, dir: &Path) -> Option<ChromeEndpoints> {
@@ -103,7 +107,7 @@ pub fn list_managed_browsers(state_dir: &Path) -> Vec<ManagedBrowser> {
 
 fn list_managed_browsers_unlocked(state_dir: &Path) -> Vec<ManagedBrowser> {
     let raw: Vec<ManagedBrowser> = read_json(&browsers_path(state_dir)).unwrap_or_default();
-    let live: Vec<ManagedBrowser> = raw.iter().filter(|b| port_reachable(&b.http_url) && probe_http_cdp(&b.http_url).is_none_or(|ep| ep.ws_url == b.ws_url)).cloned().collect();
+    let live: Vec<ManagedBrowser> = raw.iter().filter(|b| endpoint_alive(&b.http_url, &b.ws_url)).cloned().collect();
     if live.len() != raw.len() { let _ = write_json(&browsers_path(state_dir), &live, true); }
     live
 }
@@ -168,11 +172,14 @@ pub fn find_chrome_binary() -> Result<PathBuf> {
     list.into_iter().find(|p| p.is_file()).context("No Chrome/Chromium binary found (set YOHAKU_CHROME_BIN)")
 }
 
-pub fn probe_http_cdp(http_base: &str) -> Option<ChromeEndpoints> {
-    if !port_reachable(http_base) { return None; }
+fn fetch_http_cdp(http_base: &str) -> Option<ChromeEndpoints> {
     let base = http_base.trim_end_matches('/');
     let payload: Value = http_fast().get(format!("{base}/json/version")).send().ok()?.json().ok()?;
     Some(ChromeEndpoints { ws_url: payload["webSocketDebuggerUrl"].as_str()?.to_owned(), http_url: base.to_owned() })
+}
+
+pub fn probe_http_cdp(http_base: &str) -> Option<ChromeEndpoints> {
+    port_reachable(http_base).then(|| fetch_http_cdp(http_base)).flatten()
 }
 
 pub fn from_devtools_active_port(dir: &Path) -> Option<ChromeEndpoints> {

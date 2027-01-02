@@ -160,8 +160,10 @@ impl Shared {
     pub fn set_telegram_model_state(&self, ov: Option<String>, profile: Option<String>) { let mut tg = self.tg.lock().unwrap(); tg.state.model_override = ov; tg.state.model_profile = profile; }
     pub fn telegram_model_state(&self) -> (Option<String>, Option<String>) { let tg = self.tg.lock().unwrap(); (tg.state.model_override.clone(), tg.state.model_profile.clone()) }
     pub fn set_telegram_target(&self, session: &str, chat_id: i64, message_id: i64) { self.tg.lock().unwrap().targets.insert(session::sanitize_session_id(session), (chat_id, message_id)); }
-    pub fn resolve_telegram_chat(&self, session: &str) -> Option<(String, String, i64)> { self.tg.lock().unwrap().resolve_chat(session) }
     pub fn resolve_telegram_send_ctx(&self, session: &str) -> Option<telegram::TelegramSendCtx> { self.tg.lock().unwrap().resolve_send_ctx(session) }
+    pub fn send_telegram(&self, ctx: &telegram::TelegramSendCtx, session: &str, text: &str, files: &[String]) -> Result<()> {
+        telegram::deliver_proactive(&ctx.api_base, &ctx.token, ctx.chat_id, text, files, &mut |ids| self.record_telegram_messages(ctx, session, ids))
+    }
     pub fn record_telegram_messages(&self, ctx: &telegram::TelegramSendCtx, session: &str, ids: &[i64]) {
         if ids.is_empty() { return; }
         if let Err(e) = self.tg_mutate(|tg, next| {
@@ -487,7 +489,7 @@ pub fn dispatch(req: Request, shared: &Shared) -> Result<Value> {
         }
         Request::Notify { session, text, files } => {
             let ctx = shared.resolve_telegram_send_ctx(&session).context("no Telegram chat configured")?;
-            telegram::deliver_proactive_tracked(&ctx.api_base, &ctx.token, ctx.chat_id, &text, &files, &mut |ids| shared.record_telegram_messages(&ctx, &session, ids))?;
+            shared.send_telegram(&ctx, &session, &text, &files)?;
             Ok(json!({ "ok": true, "files": files.len() }))
         }
         Request::Handoff { mode, name, cdp, ttl, .. } => shared.register_handoff(&mode, name.as_deref(), cdp.as_deref(), ttl, None),

@@ -139,7 +139,7 @@ fn deliver_proactive_suppresses_silent_sentinels_only() {
     for s in ["", "  ", "[empty]", "NO_REPLY", " no_reply ", "[SILENT]", "[no_reply]"] {
         assert!(api::is_silent_reply(s), "expected silent: {s:?}");
         // Unreachable URL proves no HTTP call is attempted for silent replies without files.
-        deliver_proactive("http://127.0.0.1:1", "T", 42, s, &[]).unwrap();
+        deliver_proactive("http://127.0.0.1:1", "T", 42, s, &[], &mut |_| {}).unwrap();
     }
     for real in ["Done.", "None found", "NO_REPLY: actually found 1 item", "New order #123"] {
         assert!(!api::is_silent_reply(real), "must not suppress real reply: {real:?}");
@@ -242,9 +242,9 @@ fn telegram_http_errors_strip_bot_token_url() {
     let (f1, f2) = (dir.join("a.jpg"), dir.join("b.jpg"));
     fs::write(&f1, b"\xff\xd8\xff\xd9").unwrap();
     fs::write(&f2, b"\xff\xd8\xff\xd9").unwrap();
-    let e_single = format!("{:#}", api::send_files_api("http://127.0.0.1:1", secret, 42, &[f1.display().to_string()], None).unwrap_err());
+    let e_single = format!("{:#}", api::send_files_api("http://127.0.0.1:1", secret, 42, &[f1.display().to_string()], None, &mut |_| {}).unwrap_err());
     assert!(!e_single.contains(secret) && e_single.contains("Telegram sendPhoto failed"), "bad single error: {e_single}");
-    let e_group = format!("{:#}", api::send_files_api("http://127.0.0.1:1", secret, 42, &[f1.display().to_string(), f2.display().to_string()], None).unwrap_err());
+    let e_group = format!("{:#}", api::send_files_api("http://127.0.0.1:1", secret, 42, &[f1.display().to_string(), f2.display().to_string()], None, &mut |_| {}).unwrap_err());
     assert!(!e_group.contains(secret) && e_group.contains("Telegram sendMediaGroup failed"), "bad group error: {e_group}");
 
     // Mock getFile returning a path, then fail on file download (port closed on 2nd connection).
@@ -589,7 +589,7 @@ fn telegram_pairing_redeems_once_ignores_wrong_codes_and_clears_stale_targets_on
     let good = json!({"from": {"id": 42, "is_bot": false}, "chat": {"id": 42, "type": "private"}, "text": format!("/start {}", ticket.code)});
     assert!(bot.try_handle_pairing(&good));
     assert_eq!(bot.authorize(&good), Some(42));
-    assert_eq!(shared.resolve_telegram_chat("telegram").map(|(_, _, c)| c), Some(42));
+    assert_eq!(shared.resolve_telegram_send_ctx("telegram").map(|c| c.chat_id), Some(42));
 
     // Replay by another user fails.
     let replay = json!({"from": {"id": 777, "is_bot": false}, "chat": {"id": 777, "type": "private"}, "text": format!("/start {}", ticket.code)});
@@ -599,7 +599,7 @@ fn telegram_pairing_redeems_once_ignores_wrong_codes_and_clears_stale_targets_on
     // Disconnect revokes owner AND clears outbound targets (Outbound Ownership Invariant) without deadlock.
     let disc = daemon::dispatch(Request::TelegramDisconnect, &shared).unwrap();
     assert_eq!(disc["disconnected"], true);
-    assert!(shared.resolve_telegram_chat("telegram").is_none());
+    assert!(shared.resolve_telegram_send_ctx("telegram").is_none());
     assert_eq!(bot.authorize(&good), None);
 
     // C2 + Generation fencing: switching bot bumps gen -> old `bot` is stale and cannot resurrect owner or persist!
@@ -797,7 +797,7 @@ fn telegram_reply_routing_switches_stickily_tracks_albums_and_scopes_reset() {
 
     // 8. Partial delivery: text succeeds and records ID before a missing file causes send_files_api_tracked to error.
     let mut recorded = Vec::new();
-    let err = deliver_proactive_tracked(&tg_base, "T", 42, "partial ok", &["/nonexistent/file.png".into()], &mut |ids| recorded.extend_from_slice(ids));
+    let err = deliver_proactive(&tg_base, "T", 42, "partial ok", &["/nonexistent/file.png".into()], &mut |ids| recorded.extend_from_slice(ids));
     assert!(err.is_err());
     assert_eq!(recorded.len(), 1, "text message ID must be recorded even when subsequent file send fails");
 }

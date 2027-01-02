@@ -82,7 +82,7 @@ fn extract_message_ids(res: &Value) -> Vec<i64> {
     }
 }
 
-pub(super) fn send_text_api_tracked(api_base: &str, token: &str, chat_id: i64, text: &str, reply_to: Option<i64>, on_sent: &mut dyn FnMut(&[i64])) -> Result<()> {
+pub(super) fn send_text_api(api_base: &str, token: &str, chat_id: i64, text: &str, reply_to: Option<i64>, on_sent: &mut dyn FnMut(&[i64])) -> Result<()> {
     let clean = text.replace('\0', "");
     let clean = if clean.trim().is_empty() { "Done." } else { clean.trim() };
     for (i, chunk) in split_chunks(clean, 3900).iter().enumerate() {
@@ -93,10 +93,6 @@ pub(super) fn send_text_api_tracked(api_base: &str, token: &str, chat_id: i64, t
         if !ids.is_empty() { on_sent(&ids); }
     }
     Ok(())
-}
-
-pub(super) fn send_text_api(api_base: &str, token: &str, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> {
-    send_text_api_tracked(api_base, token, chat_id, text, reply_to, &mut |_| {})
 }
 
 fn tg_get_raw(api_base: &str, token: &str, method: &str) -> std::result::Result<TgApiOutcome, VerifyError> {
@@ -146,7 +142,7 @@ fn post_multipart(base: &str, token: &str, method: &str, mut form: multipart::Fo
     Ok(extract_message_ids(&data["result"]))
 }
 
-pub(super) fn send_files_api_tracked(api_base: &str, token: &str, chat_id: i64, paths: &[String], mut reply_to: Option<i64>, on_sent: &mut dyn FnMut(&[i64])) -> Result<()> {
+pub(super) fn send_files_api(api_base: &str, token: &str, chat_id: i64, paths: &[String], mut reply_to: Option<i64>, on_sent: &mut dyn FnMut(&[i64])) -> Result<()> {
     let base = api_base.trim_end_matches('/');
     let mut photo_batch: Vec<(String, Vec<u8>)> = Vec::new();
     let flush_photos = |batch: &mut Vec<(String, Vec<u8>)>, rt: &mut Option<i64>, cb: &mut dyn FnMut(&[i64])| -> Result<()> {
@@ -181,23 +177,10 @@ pub(super) fn send_files_api_tracked(api_base: &str, token: &str, chat_id: i64, 
     flush_photos(&mut photo_batch, &mut reply_to, on_sent)
 }
 
-#[cfg(test)]
-pub(super) fn send_files_api(api_base: &str, token: &str, chat_id: i64, paths: &[String], reply_to: Option<i64>) -> Result<()> {
-    send_files_api_tracked(api_base, token, chat_id, paths, reply_to, &mut |_| {})
-}
-
 fn send_single_file_api(base: &str, token: &str, chat_id: i64, name: &str, bytes: Vec<u8>, as_photo: bool, reply_to: Option<i64>) -> Result<Vec<i64>> {
     let (method, field) = if as_photo { ("sendPhoto", "photo") } else if name.to_ascii_lowercase().ends_with(".mp4") { ("sendVideo", "video") } else { ("sendDocument", "document") };
     let form = multipart::Form::new().text("chat_id", chat_id.to_string()).part(field, multipart::Part::bytes(bytes).file_name(name.to_owned()));
     post_multipart(base, token, method, form, reply_to)
-}
-
-pub fn send_proactive_text_tracked(api_base: &str, token: &str, chat_id: i64, text: &str, on_sent: &mut dyn FnMut(&[i64])) -> Result<()> {
-    if text.trim().is_empty() { Ok(()) } else { send_text_api_tracked(api_base, token, chat_id, text, None, on_sent) }
-}
-
-pub fn send_proactive_text(api_base: &str, token: &str, chat_id: i64, text: &str) -> Result<()> {
-    send_proactive_text_tracked(api_base, token, chat_id, text, &mut |_| {})
 }
 
 /// RAII typing-indicator handle using interruptible `recv_timeout(4s)` (zero 10 Hz polling sleeps).
@@ -216,14 +199,10 @@ pub fn start_typing(api_base: &str, token: &str, chat_id: i64) -> TypingGuard {
 
 pub fn is_silent_reply(reply: &str) -> bool { matches!(reply.trim().to_ascii_lowercase().as_str(), "" | "no_reply" | "[no_reply]" | "[silent]" | "[empty]") }
 
-pub fn deliver_proactive_tracked(api_base: &str, token: &str, chat_id: i64, reply: &str, files: &[String], on_sent: &mut dyn FnMut(&[i64])) -> Result<()> {
-    if !is_silent_reply(reply) { send_proactive_text_tracked(api_base, token, chat_id, reply, on_sent)?; }
-    if !files.is_empty() { send_files_api_tracked(api_base, token, chat_id, files, None, on_sent)?; }
+pub fn deliver_proactive(api_base: &str, token: &str, chat_id: i64, reply: &str, files: &[String], on_sent: &mut dyn FnMut(&[i64])) -> Result<()> {
+    if !is_silent_reply(reply) { send_text_api(api_base, token, chat_id, reply, None, on_sent)?; }
+    if !files.is_empty() { send_files_api(api_base, token, chat_id, files, None, on_sent)?; }
     Ok(())
-}
-
-pub fn deliver_proactive(api_base: &str, token: &str, chat_id: i64, reply: &str, files: &[String]) -> Result<()> {
-    deliver_proactive_tracked(api_base, token, chat_id, reply, files, &mut |_| {})
 }
 
 pub fn send_reaction(api_base: &str, token: &str, chat_id: i64, message_id: i64, emoji: &str) -> Result<String> {

@@ -4,9 +4,8 @@ pub mod pairing;
 mod tests;
 
 pub use api::{
-    answer_callback_query, deliver_proactive, deliver_proactive_tracked, edit_message_text,
-    get_webhook_info, is_silent_reply, markdown_to_telegram_html, png_has_transparency,
-    send_inline_keyboard, send_proactive_text, send_proactive_text_tracked, send_reaction,
+    answer_callback_query, deliver_proactive, edit_message_text, get_webhook_info, is_silent_reply,
+    markdown_to_telegram_html, png_has_transparency, send_inline_keyboard, send_reaction,
     set_my_commands, start_typing, telegram_api_base, verify_telegram_token_at, BotIdentity,
     VerifyError,
 };
@@ -22,7 +21,7 @@ use crate::{
     setup,
 };
 use anyhow::{bail, Result};
-use api::{send_files_api_tracked, send_text_api, send_text_api_tracked, tg_json_api, tg_json_api_raw};
+use api::{send_files_api, send_text_api, tg_json_api, tg_json_api_raw};
 use pairing::{bot_id_from_token, bot_poll_lock_path, load_and_reconcile, save_state, RedeemOutcome};
 use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, fs, io::Read, path::PathBuf, sync::{mpsc, Arc, Mutex}, thread, time::{Duration, Instant}};
@@ -75,14 +74,14 @@ impl TelegramBot {
     fn send_ctx(&self, chat_id: i64, epoch: u64) -> TelegramSendCtx {
         TelegramSendCtx { api_base: self.api_base.clone(), token: self.token.clone(), chat_id, gen: self.gen, epoch }
     }
-    fn send_text(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> { send_text_api(&self.api_base, &self.token, chat_id, text, reply_to) }
+    fn send_text(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> { send_text_api(&self.api_base, &self.token, chat_id, text, reply_to, &mut |_| {}) }
     fn send_text_tracked(&self, chat_id: i64, epoch: u64, session: &str, text: &str, reply_to: Option<i64>) -> Result<()> {
         let ctx = self.send_ctx(chat_id, epoch);
-        send_text_api_tracked(&self.api_base, &self.token, chat_id, text, reply_to, &mut |ids| self.shared.record_telegram_messages(&ctx, session, ids))
+        send_text_api(&self.api_base, &self.token, chat_id, text, reply_to, &mut |ids| self.shared.record_telegram_messages(&ctx, session, ids))
     }
     fn send_files_tracked(&self, chat_id: i64, epoch: u64, session: &str, files: &[String], reply_to: Option<i64>) -> Result<()> {
         let ctx = self.send_ctx(chat_id, epoch);
-        send_files_api_tracked(&self.api_base, &self.token, chat_id, files, reply_to, &mut |ids| self.shared.record_telegram_messages(&ctx, session, ids))
+        send_files_api(&self.api_base, &self.token, chat_id, files, reply_to, &mut |ids| self.shared.record_telegram_messages(&ctx, session, ids))
     }
 
     fn session_exists(&self, sid: &str) -> bool { self.shared.state_dir.join("sessions").join(sanitize_session_id(sid)).is_dir() }

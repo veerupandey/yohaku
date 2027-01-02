@@ -39,15 +39,8 @@ impl Shared {
     pub fn deliver_proactive_result(&self, session: &str, tg: Option<telegram::TelegramSendCtx>, res: Result<Value>, err_label: &str) {
         let target = tg.or_else(|| self.resolve_telegram_send_ctx(session));
         match res {
-            Ok(res) => if let Some(ctx) = target {
-                let _ = telegram::deliver_proactive_tracked(&ctx.api_base, &ctx.token, ctx.chat_id, res["reply"].as_str().unwrap_or("").trim(), &session::str_array(&res["files"]), &mut |ids| self.record_telegram_messages(&ctx, session, ids));
-            }
-            Err(err) => {
-                eprintln!("{err_label} failed: {err:#}");
-                if let Some(ctx) = target {
-                    let _ = telegram::send_proactive_text_tracked(&ctx.api_base, &ctx.token, ctx.chat_id, &format!("{err_label} error: {err:#}"), &mut |ids| self.record_telegram_messages(&ctx, session, ids));
-                }
-            }
+            Ok(res) => if let Some(ctx) = target { let _ = self.send_telegram(&ctx, session, res["reply"].as_str().unwrap_or("").trim(), &session::str_array(&res["files"])); }
+            Err(err) => { eprintln!("{err_label} failed: {err:#}"); if let Some(ctx) = target { let _ = self.send_telegram(&ctx, session, &format!("{err_label} error: {err:#}"), &[]); } }
         }
     }
 
@@ -184,9 +177,7 @@ impl Shared {
         };
         let (sh, src) = (self.clone(), format!("handoff-{mode}"));
         Some(Arc::new(move |_| {
-            if let Some(ctx) = sh.resolve_telegram_send_ctx(&sid) {
-                let _ = telegram::send_proactive_text_tracked(&ctx.api_base, &ctx.token, ctx.chat_id, ack, &mut |ids| sh.record_telegram_messages(&ctx, &sid, ids));
-            }
+            if let Some(ctx) = sh.resolve_telegram_send_ctx(&sid) { let _ = sh.send_telegram(&ctx, &sid, ack, &[]); }
             sh.wake_session(&sid, Event::new(Origin::Internal, src.clone(), text.clone(), Vec::new()), format!("Handoff resume ({sid})"));
         }))
     }

@@ -72,9 +72,7 @@ struct AgyInvocation {
 }
 
 fn parse_step_context(u: &Value) -> Option<u64> {
-    let (in_opt, cache_opt) = (u["input_tokens"].as_u64(), u["cache_read_tokens"].as_u64());
-    if in_opt.is_none() && cache_opt.is_none() { return None; }
-    let sum = in_opt.unwrap_or(0).saturating_add(cache_opt.unwrap_or(0));
+    let sum = u["input_tokens"].as_u64().unwrap_or(0).saturating_add(u["cache_read_tokens"].as_u64().unwrap_or(0));
     (sum > 0).then_some(sum)
 }
 
@@ -96,21 +94,16 @@ fn is_trivial_ack(s: &str) -> bool {
 
 fn select_final_text(steps: &BTreeMap<u64, AgyStep>, fallback_streamed: &str, response: &str) -> String {
     let segs: Vec<&str> = steps.values().map(|s| s.text.as_str()).filter(|s| !s.trim().is_empty()).collect();
-    if response.trim().is_empty() {
-        if segs.len() >= 2 {
-            let last = segs.last().copied().unwrap().trim();
-            if crate::telegram::is_silent_reply(last) || !is_trivial_ack(last) { return last.to_owned(); }
-            return segs.join("\n").trim_end().to_owned();
-        }
-        return segs.first().copied().unwrap_or(fallback_streamed).trim_end().to_owned();
-    }
+    let take_last = |last: &str| crate::telegram::is_silent_reply(last) || !is_trivial_ack(last);
     if segs.len() >= 2 {
-        let squash = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
-        let all: String = segs.iter().copied().collect();
         let last = segs.last().copied().unwrap().trim();
-        if squash(&all) == squash(response) && (crate::telegram::is_silent_reply(last) || !is_trivial_ack(last)) {
+        let blank = response.trim().is_empty();
+        if take_last(last) && (blank || segs.iter().flat_map(|s| s.chars()).filter(|c| !c.is_whitespace()).eq(response.chars().filter(|c| !c.is_whitespace()))) {
             return last.to_owned();
         }
+        if blank { return segs.join("\n").trim_end().to_owned(); }
+    } else if response.trim().is_empty() {
+        return segs.first().copied().unwrap_or(fallback_streamed).trim_end().to_owned();
     }
     response.trim_end().to_owned()
 }
@@ -143,20 +136,15 @@ fn invoke_agy(cfg: &ProviderConfig, paths: &SessionPaths, prompt: &str, conv_id:
                     Some("init") => if let Some(c) = ev["conversation_id"].as_str().filter(|s| !s.is_empty()) { new_cid = c.to_owned(); },
                     Some("step_update") => {
                         let su = &ev["step_update"];
-                        let (st, state) = (su["step_type"].as_str(), su["state"].as_str());
-                        if st == Some("agent_response") {
-                            if let Some(idx) = su["step_index"].as_u64() {
+                        let (st, state, delta) = (su["step_type"].as_str(), su["state"].as_str(), su["text_delta"].as_str());
+                        match (st, su["step_index"].as_u64()) {
+                            (Some("agent_response"), Some(idx)) => {
                                 let entry = steps.entry(idx).or_default();
-                                if let Some(d) = su["text_delta"].as_str() { entry.text.push_str(d); }
-                                if state == Some("DONE") {
-                                    entry.done = true;
-                                    entry.context_tokens = parse_step_context(&su["usage"]);
-                                }
-                            } else if let Some(d) = su["text_delta"].as_str() {
-                                fallback_streamed.push_str(d);
+                                if let Some(d) = delta { entry.text.push_str(d); }
+                                if state == Some("DONE") { entry.done = true; entry.context_tokens = parse_step_context(&su["usage"]); }
                             }
-                        } else if st.is_none() {
-                            if let Some(d) = su["text_delta"].as_str() { fallback_streamed.push_str(d); }
+                            (Some("agent_response") | None, _) => if let Some(d) = delta { fallback_streamed.push_str(d); },
+                            _ => {}
                         }
                         if let (Some(st), Some("ACTIVE")) = (st, state) { on_event(&format!("agy: {st}")); }
                     }

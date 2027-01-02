@@ -240,10 +240,6 @@ impl TelegramRuntime {
         let cid = self.targets.get(&sanitize_session_id(session)).map(|&(c, _)| c).or_else(|| self.state.owner.map(|o| o.chat_id))?;
         Some(TelegramSendCtx { api_base: base.clone(), token: tok.clone(), chat_id: cid, gen: self.gen, epoch: self.state.epoch })
     }
-
-    pub fn resolve_chat(&self, session: &str) -> Option<(String, String, i64)> {
-        self.resolve_send_ctx(session).map(|c| (c.api_base, c.token, c.chat_id))
-    }
 }
 
 pub fn bot_poll_lock_path(bot_id: i64) -> PathBuf {
