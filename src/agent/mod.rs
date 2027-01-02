@@ -743,16 +743,10 @@ fn parse_opt_u64(v: &Value) -> Option<u64> {
 }
 
 /// Resolves `(hard_timeout_s, yield_ms)` for a fresh managed bash call.
-/// Explicit `timeout_s` always caps the hard deadline; omitted `timeout_s` is lifted to accommodate
-/// large `wait_ms` (`+30s` grace, clamped `300..=3600`); explicit `timeout_s > 60` without `wait_ms`
-/// uses a 120s first-yield window so medium builds finish synchronously without job-control churn.
+/// Only an omitted timeout grows to accommodate a long wait.
 fn shell_timing(timeout_s: Option<u64>, wait_ms: Option<u64>) -> (u64, u64) {
-    let hard = timeout_s.filter(|&s| s > 0).map(|s| s.min(3600));
-    let wait = wait_ms.filter(|&ms| ms > 0).map(|ms| ms.min(3_600_000));
-    let timeout = hard.unwrap_or_else(|| {
-        wait.map_or(300, |ms| ms.div_ceil(1000).saturating_add(30).clamp(300, 3600))
-    });
-    let yield_ms = wait.unwrap_or_else(|| if hard.is_some_and(|s| s > 60) { 120_000 } else { 60_000 });
+    let yield_ms = wait_ms.filter(|&ms| ms > 0).unwrap_or(bash::DEFAULT_YIELD_MS).min(3_600_000);
+    let timeout = timeout_s.filter(|&s| s > 0).unwrap_or_else(|| (yield_ms.div_ceil(1000) + 30).max(300)).min(3600);
     (timeout, yield_ms)
 }
 

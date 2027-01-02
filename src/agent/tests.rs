@@ -1179,12 +1179,14 @@ fn v064_reasoning_heavy_truncation_recovery_and_opt_in_wall_budget() {
 }
 
 #[test]
-fn v066_shell_timing_and_execute_call_validation() {
-    assert_eq!(shell_timing(None, None), (300, 60_000));
-    assert_eq!(shell_timing(Some(0), Some(0)), (300, 60_000));
-    assert_eq!(shell_timing(Some(30), None), (30, 60_000));
+fn shell_timing_and_execute_call_validation() {
+    assert_eq!(shell_timing(None, None), (300, 120_000));
+    assert_eq!(shell_timing(Some(0), Some(0)), (300, 120_000));
+    assert_eq!(shell_timing(Some(30), None), (30, 120_000));
     assert_eq!(shell_timing(Some(90), None), (90, 120_000));
     assert_eq!(shell_timing(Some(600), None), (600, 120_000));
+    assert_eq!(shell_timing(None, Some(500)), (300, 500));
+    assert_eq!(shell_timing(None, Some(270_001)), (301, 270_001));
     assert_eq!(shell_timing(None, Some(430_000)), (460, 430_000));
     assert_eq!(shell_timing(Some(300), Some(430_000)), (300, 430_000));
     assert_eq!(shell_timing(None, Some(3_600_000)), (3600, 3_600_000));

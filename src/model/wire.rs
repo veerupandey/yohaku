@@ -257,36 +257,21 @@ pub(super) fn assemble_responses_sse<R: BufRead>(reader: R) -> Result<Value> {
     result.context("incomplete responses SSE stream")
 }
 
-pub(super) const DEFAULT_COMPAT_MAX_OUTPUT_TOKENS: u64 = 24_576;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OutputCap { Unset, Explicit(u64), Default(u64) }
-impl OutputCap {
-    pub(super) fn tokens(self) -> Option<u64> { match self { Self::Unset => None, Self::Explicit(n) | Self::Default(n) => Some(n) } }
-    pub(super) fn is_default(self) -> bool { matches!(self, Self::Default(_)) }
-}
 pub(super) fn parse_max_output_tokens(raw: Option<&str>) -> Option<u64> { raw.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0) }
 pub(super) fn max_output_tokens() -> Option<u64> { parse_max_output_tokens(env_str("YOHAKU_MAX_OUTPUT_TOKENS").as_deref()) }
-pub(super) fn resolve_output_cap(no_default: bool) -> OutputCap {
-    match env_str("YOHAKU_MAX_OUTPUT_TOKENS").and_then(|v| v.trim().parse::<u64>().ok()) {
-        Some(0) => OutputCap::Unset,
-        Some(n) => OutputCap::Explicit(n),
-        None if !no_default => OutputCap::Default(DEFAULT_COMPAT_MAX_OUTPUT_TOKENS),
-        None => OutputCap::Unset,
-    }
-}
 pub(super) fn bash_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "command": {"type": "string", "description": "Shell command to run in YOHAKU_WORKSPACE (required for fresh shells; omit when awaiting or killing yielded job-N)"},
-            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Optional hard-kill timeout in seconds for fresh calls (default 300; lifted if wait_ms exceeds it)"},
-            "session": {"type": "string", "description": "Optional persistent shell session name, or yielded job-N returned by a still-running command"},
-            "stdin": {"type": "string", "description": "Optional verbatim text written to an active persistent session's stdin"},
-            "wait_ms": {"type": "integer", "minimum": 0, "maximum": 3600000, "description": "Optional wait duration in ms (fresh call: default 60000 before yielding, or 120000 when timeout_s>60; job-N: default 60000, 30000 with until, 0 polls immediately; persistent session: default 30000 with until else 2000)"},
-            "until": {"description": "Optional substring or array of up to 16 substrings to wake on matching session or job output"},
-            "kill": {"type": "boolean", "description": "Optional: terminate the named persistent session or yielded job-N and return remaining output"},
-            "max_output_bytes": {"type": "integer", "minimum": 1024, "maximum": 65536, "description": "Optional preview size cap in bytes (default 32768)"},
-            "pipefail": {"type": "boolean", "description": "Optional: enable bash pipefail so pipeline exit status reflects failing commands"}
+            "command": {"type": "string", "description": "Shell command. Required for fresh shells. Omit for job-N."},
+            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Hard deadline for fresh commands in seconds. If omitted, ceil(wait_ms/1000) + 30, clamped to 300–3600 (default 300)."},
+            "session": {"type": "string", "description": "Persistent shell name or job-N from a running command."},
+            "stdin": {"type": "string", "description": "Verbatim input for a persistent shell."},
+            "wait_ms": {"type": "integer", "minimum": 0, "maximum": 3600000, "description": "Fresh commands yield after 120000 ms if omitted or 0. For sessions, 0 polls immediately. Defaults are 120000 for job-N, 2000 for named shells, or 30000 with until."},
+            "until": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Wake on any of up to 16 substrings in session or job output."},
+            "kill": {"type": "boolean", "description": "Terminate the session or job and return remaining output."},
+            "max_output_bytes": {"type": "integer", "minimum": 1024, "maximum": 65536, "description": "Preview size in bytes (default 32768)."},
+            "pipefail": {"type": "boolean", "description": "Enable bash pipefail to preserve pipeline failures."}
         }
     })
 }
@@ -473,6 +458,7 @@ pub(super) fn to_compat_msg(msg: &Value) -> Value {
                 out["reasoning_details"] = Value::Array(rd.clone());
             }
             if let Some(calls) = msg["tool_calls"].as_array().filter(|a| !a.is_empty()) {
+                if out["content"] == "" { out["content"] = Value::Null; }
                 let sigs = msg["reasoning"].as_array();
                 out["tool_calls"] = json!(calls.iter().map(|c| {
                     let mut w = json!({"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": normalize_tool_args(&c["arguments"]).to_string()}});

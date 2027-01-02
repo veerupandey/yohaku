@@ -37,10 +37,28 @@ fn resolves_provider_from_env() {
     assert_eq!(cdx.resolve_override_in("prov:org/model-a:free@low", &dir, |_| None).unwrap().effort.as_deref(), Some("low"));
     assert_eq!(cdx.resolve_override_in("@high", &dir, |_| None).unwrap().effort.as_deref(), Some("high"));
     assert_eq!(cdx.resolve_override_in("other-model@default", &dir, |_| None).unwrap().effort, None);
-    assert_eq!(parse_max_output_tokens(Some(" 4096 ")), Some(4096));
-    assert_eq!(parse_max_output_tokens(Some("0")), None);
-    assert_eq!(parse_max_output_tokens(Some("abc")), None);
-    assert_eq!(parse_max_output_tokens(None), None);
+}
+
+#[test]
+fn compat_wire_limits_tool_choice_and_content() {
+    let client = super::ModelClient::new(crate::test_util::mock_provider("http://localhost", "m")).unwrap();
+    for raw in [None, Some("0"), Some("abc")] {
+        let body = client.compat_body("sys", &[], true, parse_max_output_tokens(raw));
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(body["tool_choice"], "auto");
+    }
+    let body = client.compat_body("sys", &[], false, parse_max_output_tokens(Some(" 4096 ")));
+    assert_eq!(body["max_tokens"], 4096);
+    assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
+    assert_eq!(bash_schema()["properties"]["until"]["anyOf"],
+        json!([{"type": "string"}, {"type": "array", "items": {"type": "string"}}]));
+
+    let mut msg = json!({"role": "assistant", "content": "", "tool_calls": []});
+    assert_eq!(to_compat_msg(&msg)["content"], "");
+    msg["tool_calls"] = json!([{"id": "c", "name": "bash", "arguments": {"command": "pwd"}}]);
+    assert_eq!(to_compat_msg(&msg).get("content"), Some(&serde_json::Value::Null));
+    msg["content"] = json!("Checking");
+    assert_eq!(to_compat_msg(&msg)["content"], "Checking");
 }
 
 #[test]
@@ -1260,41 +1278,6 @@ fn retry_effort_ladder_and_override_safe_fallback() {
     let c4 = client_with(None, url4);
     assert_eq!(c4.complete_with_controls("s4", "sys", &msg, None, None, false, Some(Some("low")), false, None).unwrap().text, "WRAP_OK");
     assert_eq!(*effs4.lock().unwrap(), vec![Some("low".into()), None]);
-
-    // 6. Default OpenAiCompat output cap (24,576) handles symbolic <=, pydantic 422, TGI max_new_tokens, and vLLM completion overflow cleanly.
-    for (status, err_msg) in [
-        (400, "max_tokens: must be <= 8192"),
-        (422, "max_tokens: Input should be less than or equal to 8192"),
-        (422, "`inputs` tokens + `max_new_tokens` must be <= 8193"),
-    ] {
-        let seen_caps = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
-        let sc = seen_caps.clone();
-        let em = err_msg.to_owned();
-        let url5 = spawn_mock_http(move |_, req| {
-            let cap = req.get("max_tokens").and_then(|v| v.as_u64());
-            sc.lock().unwrap().push(cap);
-            if cap == Some(24_576) { (status, json!({"error": {"message": em}})) }
-            else { (200, json!({"choices": [{"message": {"role": "assistant", "content": "CAP_OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}})) }
-        });
-        let c5 = client_with(None, url5);
-        assert_eq!(c5.complete_with_controls("s5", "sys", &msg, None, None, false, None, true, None).unwrap().text, "CAP_OK");
-        assert_eq!(c5.complete_with_controls("s5", "sys", &msg, None, None, false, None, true, None).unwrap().text, "CAP_OK");
-        assert_eq!(*seen_caps.lock().unwrap(), vec![Some(24_576), None, None], "case: {err_msg}");
-    }
-
-    // Context-specific completion overflow (vLLM style without naming max_tokens) strips cap for that call WITHOUT permanently disabling it!
-    let seen_ctx = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
-    let sctx = seen_ctx.clone();
-    let url6 = spawn_mock_http(move |step, req| {
-        let cap = req.get("max_tokens").and_then(|v| v.as_u64());
-        sctx.lock().unwrap().push(cap);
-        if step == 0 && cap == Some(24_576) { (400, json!({"error": {"message": "This model's maximum context length is 32768 tokens. However, you requested 40000 tokens (15424 in the messages, 24576 in the completion)."}})) }
-        else { (200, json!({"choices": [{"message": {"role": "assistant", "content": "CTX_CAP_OK"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}})) }
-    });
-    let c6 = client_with(None, url6);
-    assert_eq!(c6.complete_with_controls("s6", "sys", &msg, None, None, false, None, true, None).unwrap().text, "CTX_CAP_OK");
-    assert_eq!(c6.complete_with_controls("s6", "sys", &msg, None, None, false, None, true, None).unwrap().text, "CTX_CAP_OK");
-    assert_eq!(*seen_ctx.lock().unwrap(), vec![Some(24_576), None, Some(24_576)]);
 }
 
 #[test]

@@ -49,10 +49,12 @@ fn system_prompt_for(
 
     // Static, path-free core first so prefix bytes stay identical across sessions/trials and rounds.
     let mut prompt = format!(
-        "You are Yohaku, an autonomous agent.\n\
-         - Tool: {shell_line} in `YOHAKU_WORKSPACE` (`timeout_s` 1–3600, 300s default; `max_output_bytes`, `pipefail`). Fresh shells run concurrently (`&&` chains), yielding as still-running `job-N` (`wait_ms` 60s; 120s if `timeout_s>60`). Await/kill `job-N` via `session` before dependents (or stateful shells); `{bg_example}` outlives exit (sessions/jobs exit too).\n\
-         - Output & Completion: Slice truncated logs over rerunning; use `pipefail` filtering tests. Plain text ends the run; solve independently. Before finishing, recheck original requirements, run existing tests, probe edge cases/defaults/errors/interactions, fix gaps, report outcomes.\n\
-         - Context: Editable `{hist_var}` (early edits bust cache; invalid revert); `yohaku see <files...>` views images; `[meter]` usage/cache, `[jobs]` events."
+        "You are Yohaku, an autonomous agent.\n\n\
+         - {shell_line} runs commands in `YOHAKU_WORKSPACE`. Independent calls may run concurrently. Chain dependent commands with `&&`.\n\
+         - Long commands may yield a running `job-N`. Await it via `session` before using its result. Named shells retain state. To detach, use `{bg_example}`.\n\
+         - Large output includes log paths. Preserve test exit status when filtering output. `yohaku see <files...>` views images.\n\
+         - Edit history via `{hist_var}`. Earlier edits invalidate the cached prefix. `[meter]` reports usage. `[jobs]` announces completions.\n\
+         - A plain-text reply finishes the task. Verify the actual deliverables against the requirements, relevant edge cases, and existing behavior."
     );
     if has_mem_or_skills {
         prompt.push_str("\n- Memory/Skills: `YOHAKU_GLOBAL_MEMORY`, `YOHAKU_MEMORY`, `YOHAKU_MEMORY_DIR`, `YOHAKU_SESSIONS`, `YOHAKU_SKILLS`.");
@@ -69,7 +71,7 @@ fn system_prompt_for(
     if has_workers {
         prompt.push_str("\n- Workers: `yohaku chat -s <w> --fresh [--detach] [--workspace <dir>] -p \"<task>\" --json`.");
     }
-    prompt.push_str("\nNothing else is prescribed.");
+    prompt.push_str("\n\nChoose your own approach.");
 
     for (tag, body) in [("global_memory", global_memory), ("session_memory", session_memory)] {
         if !body.trim().is_empty() {
@@ -118,8 +120,8 @@ mod tests {
         let paths = SessionPaths::from_root_with_workspace(&PathBuf::from("/tmp/yh"), "default", None);
         // 1. Standalone headless prompt omits dead daemon/handoff/worker/outbox noise and states completion contract.
         let headless = system_prompt_for(&paths, None, "", "", &[], 0, &[], &[], false, false, false, true);
-        assert!(headless.contains("Plain text ends the run") && headless.contains("Nothing else is prescribed."));
-        assert!(headless.contains("`job-N`") && headless.contains("`pipefail`") && headless.contains("recheck original requirements") && headless.contains("[jobs]") && headless.contains("setsid nohup cmd") && headless.contains("yohaku see <files...>"));
+        assert!(headless.contains("A plain-text reply finishes the task") && headless.contains("Choose your own approach."));
+        assert!(headless.contains("`job-N`") && headless.contains("[jobs]") && headless.contains("setsid nohup cmd") && headless.contains("yohaku see <files...>"));
         assert!(!headless.contains("yohaku react") && !headless.contains("yohaku handoff") && !headless.contains("yohaku chat -s <w>"));
         assert!(headless.split_whitespace().count() < 130, "headless prompt was {} words", headless.split_whitespace().count());
 

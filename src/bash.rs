@@ -15,7 +15,7 @@ static DETACHED_DRAINERS: AtomicUsize = AtomicUsize::new(0);
 const MAX_DETACHED_DRAINERS: usize = 16;
 
 const MAX_OUTPUT_BYTES: usize = 32 * 1024;
-const DEFAULT_YIELD_MS: u64 = 60_000;
+pub(crate) const DEFAULT_YIELD_MS: u64 = 120_000;
 const MAX_LIVE_JOBS: usize = 16;
 const STREAM_HEAD_CAP: usize = 16 * 1024;
 const STREAM_TAIL_CAP: usize = 24 * 1024;
@@ -52,14 +52,8 @@ impl BashResult {
         if paths_safe && compact_receipts_enabled() {
             let cleaned = clean_terminal_preview(&self.output);
             if Self::is_compact_safe(&cleaned) {
-                let is_live_job = self.bg_process_alive
-                    && self.session_tag.as_deref().is_some_and(|t| {
-                        t.strip_prefix("job-")
-                            .and_then(|r| r.split_once(' ').map(|(n, _)| n))
-                            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                            && t.contains("alive=true")
-                    });
-                let mut compact = if is_live_job { "running".to_owned() } else { format!("exit={}", self.exit_code) };
+                let running = self.bg_process_alive && self.session_tag.as_deref().is_some_and(|t| t.contains("alive=true"));
+                let mut compact = if running { "running".to_owned() } else { format!("exit={}", self.exit_code) };
                 if let Some(sig) = self.killed_by_signal.and_then(signal_name) { compact.push_str(" sig="); compact.push_str(sig); }
                 if let Some(tag) = &self.session_tag { compact.push_str(" session="); compact.push_str(tag); }
                 if self.bg_process_alive && self.session_tag.is_none() { compact.push_str(" bg=alive"); }
@@ -1340,14 +1334,14 @@ mod tests {
         let cmd1 = if cfg!(windows) { "Set-Location sub; Write-Output ('READY_1 ' + $env:YOHAKU_SECRET_API_TOK)" } else { "cd sub && echo \"READY_1 $YOHAKU_SECRET_API_TOK\"" };
         let r1 = run_session_call(&pool, &paths, None, None, "s1", "work", cmd1, None, Some(5_000), &["READY_1".into()], false, None, &cancel).unwrap();
         assert!(r1.output.contains("READY_1") && !r1.output.contains("MyTopSecret#42"), "until must wake with blind secret active and redact: {}", r1.output);
-        assert!(r1.session_tag.as_deref().is_some_and(|t| t.contains("matched=READY_1")));
+        assert!(r1.format_for_model().starts_with("running session=work alive=true matched=READY_1"));
         let cmd2 = if cfg!(windows) { "Get-Location; Write-Output 'DONE_2!'" } else { "pwd && echo 'DONE_2!'" };
         let r2 = run_session_call(&pool, &paths, None, None, "s2", "work", cmd2, None, Some(5_000), &["DONE_2!".into()], false, None, &cancel).unwrap();
         assert!(r2.output.contains("sub") && r2.output.contains("DONE_2!"), "persistent session must keep cwd: {}", r2.output);
         // Invalid session names rejected (no silent sanitization collisions):
         assert!(run_session_call(&pool, &paths, None, None, "s_bad", "build/a", "echo x", None, None, &[], false, None, &cancel).is_err());
         let r3 = run_session_call(&pool, &paths, None, None, "s3", "work", "", None, None, &[], true, None, &cancel).unwrap();
-        assert!(r3.session_tag.as_deref().is_some_and(|t| t.contains("killed=true")));
+        assert!(r3.format_for_model().starts_with(&format!("exit={} session=work alive=false killed=true", r3.exit_code)));
         assert!(run_dir_for(&paths, "s1").join("meta.json").is_file(), "closed session must write meta.json for run pruning");
     }
 
@@ -1450,10 +1444,6 @@ mod tests {
         secrets::set(&dir, "pin", "Z9!").unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let pool = SessionPool::default();
-
-        // 0. Persistent session named `job-build` is NOT a numeric managed job and keeps `exit=0`.
-        let fake_job_sess = BashResult { exit_code: 0, bg_process_alive: true, session_tag: Some("job-build alive=true".into()), ..BashResult::default() };
-        assert!(fake_job_sess.format_for_model().starts_with("exit=0 session=job-build alive=true"));
 
         // 1. Fast call returns ordinary BashResult with no session_tag.
         let fast_cmd = if cfg!(windows) { "Write-Output FAST_OK" } else { "echo FAST_OK" };

@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, fmt, io::BufReader, path::Path, sync::atomic::{AtomicBool, AtomicU8, Ordering}, thread, time::{Duration, Instant}};
 use wire::{
     assemble_compat_sse, assemble_responses_sse, bash_schema, max_output_tokens, parse_tool_args_checked,
-    resolve_images_for_request, resolve_output_cap, str_or_uuid, to_anthropic_msgs, to_compat_msg, to_responses_items,
+    resolve_images_for_request, str_or_uuid, to_anthropic_msgs, to_compat_msg, to_responses_items,
 };
 
 #[derive(Debug, Clone)]
@@ -55,12 +55,6 @@ impl ModelApiError {
     pub fn is_failover_eligible(&self) -> bool {
         !self.is_context_overflow() && !self.is_image_error() && !self.is_reasoning_error() && !self.is_policy_rejection()
             && (self.is_quota_exhausted() || self.is_rate_limited() || self.is_auth_error() || matches!(self.status, 502 | 503 | 504 | 529))
-    }
-    pub fn is_default_max_tokens_error(&self) -> bool {
-        matches!(self.status, 400 | 422) && (
-            self.has(&["max_tokens", "max_output_tokens", "max_completion_tokens", "max_new_tokens"])
-            || (self.is_context_overflow() && self.has(&["completion", "in the output", "24576"]))
-        )
     }
     pub fn is_transcript_rejection(&self) -> bool { matches!(self.status, 400 | 422) && !self.is_context_overflow() && !self.is_quota_exhausted() && !self.is_policy_rejection() && !self.has(&["authentication", "api_key", "unauthorized", "permission", "rate_limit", "quota", "model_not_found"]) }
 }
@@ -152,7 +146,7 @@ pub struct Usage { pub input_tokens: u64, pub cache_creation_tokens: u64, pub ca
 pub struct ModelReply { pub text: String, pub tool_calls: Vec<ToolCall>, pub reasoning: Vec<Value>, pub usage: Usage, pub truncated: bool, pub incomplete: bool }
 pub struct ModelClient {
     config: ProviderConfig, http: &'static Client,
-    no_cache_key: AtomicBool, compat_no_stream_options: AtomicBool, no_default_max_tokens: AtomicBool,
+    no_cache_key: AtomicBool, compat_no_stream_options: AtomicBool,
     effort_fallback: AtomicU8, // 0=configured, 1=step_high, 2=disabled
 }
 
@@ -250,7 +244,7 @@ impl<'a> OrderedReplyBuilder<'a> {
 
 impl ModelClient {
     pub fn new(config: ProviderConfig) -> Result<Self> {
-        Ok(Self { config, http: http_model(), no_cache_key: AtomicBool::new(false), compat_no_stream_options: AtomicBool::new(false), no_default_max_tokens: AtomicBool::new(false), effort_fallback: AtomicU8::new(0) })
+        Ok(Self { config, http: http_model(), no_cache_key: AtomicBool::new(false), compat_no_stream_options: AtomicBool::new(false), effort_fallback: AtomicU8::new(0) })
     }
     pub fn model_name(&self) -> &str { &self.config.model }
     pub fn config(&self) -> &ProviderConfig { &self.config }
@@ -372,27 +366,32 @@ impl ModelClient {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("model HTTP request failed")))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn call_compat(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>, fast_failover: bool, tools_enabled: bool, cancelled: Option<&AtomicBool>) -> Result<ModelReply> {
+    fn compat_body(&self, system: &str, history: &[Value], tools_enabled: bool, max_tokens: Option<u64>) -> Value {
         let mut messages = Vec::with_capacity(history.len() + 1);
         messages.push(json!({"role": "system", "content": system}));
         messages.extend(coalesce_compat_messages(history));
         let mut body = json!({"model": self.config.model, "messages": messages});
         if tools_enabled {
             body["tools"] = json!([{"type": "function", "function": {"name": "bash", "description": "Run bash in YOHAKU_WORKSPACE.", "parameters": bash_schema()}}]);
+            body["tool_choice"] = json!("auto");
         }
+        if let Some(n) = max_tokens { body["max_tokens"] = json!(n); }
+        body
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_compat(&self, session_id: &str, system: &str, history: &[Value], effort: Option<&str>, fast_failover: bool, tools_enabled: bool, cancelled: Option<&AtomicBool>) -> Result<ModelReply> {
+        let mut body = self.compat_body(system, history, tools_enabled, max_output_tokens());
         let sent_cache_key = !self.no_cache_key.load(Ordering::Relaxed) && !url_has_host(&self.config.url, "generativelanguage.googleapis.com");
         if sent_cache_key { body["prompt_cache_key"] = json!(conversation_id(session_id)); }
         if let Some(effort) = effort { body["reasoning_effort"] = json!(effort); }
-        let out_cap = resolve_output_cap(self.no_default_max_tokens.load(Ordering::Relaxed));
-        if let Some(max_tok) = out_cap.tokens() { body["max_tokens"] = json!(max_tok); }
         let stream = (env_str("YOHAKU_NO_STREAM").as_deref() != Some("1")).then_some(assemble_compat_sse as SseAssembler);
         let sent_stream_opts = stream.is_some() && !self.compat_no_stream_options.load(Ordering::Relaxed);
         if stream.is_some() {
             body["stream"] = json!(true);
             if sent_stream_opts { body["stream_options"] = json!({"include_usage": true}); }
         }
-        let (mut retried_without_cache_key, mut retried_without_stream_opts, mut retried_without_max_tok, mut cache_no_default_cap) = (false, false, false, false);
+        let (mut retried_without_cache_key, mut retried_without_stream_opts) = (false, false);
         let mut p = loop {
             match self.post(session_id, &body, false, stream, fast_failover, cancelled) {
                 Ok(v) => break v,
@@ -407,11 +406,6 @@ impl ModelClient {
                     if let Some(obj) = body.as_object_mut() { obj.remove("prompt_cache_key"); }
                     retried_without_cache_key = true;
                 }
-                Err(e) if out_cap.is_default() && !retried_without_max_tok && e.downcast_ref::<ModelApiError>().is_some_and(ModelApiError::is_default_max_tokens_error) => {
-                    if let Some(obj) = body.as_object_mut() { obj.remove("max_tokens"); }
-                    retried_without_max_tok = true;
-                    cache_no_default_cap = e.downcast_ref::<ModelApiError>().is_some_and(|ae| !ae.is_context_overflow());
-                }
                 Err(e) => return Err(e),
             }
         };
@@ -422,6 +416,7 @@ impl ModelClient {
         }
         let choice = p["choices"].get(0).context("missing choices[0]")?;
         let (msg, finish_reason) = (&choice["message"], choice["finish_reason"].as_str());
+        ensure!(stream.is_some() || finish_reason.is_some(), "incomplete compat response: missing finish_reason");
         let truncated = finish_reason == Some("length");
         let incomplete = truncated || finish_reason.is_some_and(|r| !matches!(r, "stop" | "tool_calls" | "function_call"));
         let (mut calls, mut reasoning) = (Vec::new(), Vec::new());
@@ -441,7 +436,6 @@ impl ModelClient {
         ensure!(finish_reason != Some("tool_calls") || !calls.is_empty(), "empty tool_calls with finish_reason=tool_calls");
         if retried_without_cache_key { self.no_cache_key.store(true, Ordering::Relaxed); }
         if retried_without_stream_opts { self.compat_no_stream_options.store(true, Ordering::Relaxed); }
-        if retried_without_max_tok && cache_no_default_cap { self.no_default_max_tokens.store(true, Ordering::Relaxed); }
         let details_cached = p["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64();
         let hit_cached = p["usage"]["prompt_cache_hit_tokens"].as_u64();
         let cache_reported = details_cached.is_some() || hit_cached.is_some();
